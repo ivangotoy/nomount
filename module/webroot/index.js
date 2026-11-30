@@ -1356,11 +1356,12 @@ function renderNextAppBatch() {
 async function removeExclusion(uid, name, domItem) {
     showToast(translate('unblocking_name', { name }));
     try {
-        const unblockResult = await exec(`${NM_BIN} uid del ${shellNum(uid)}`);
-        if (unblockResult.errno !== 0) throw new Error(unblockResult.stderr || 'Failed to unblock UID');
         const currentData = await readExclusionsJson();
         const newData = currentData.filter(app => String(app.uid) !== String(uid));
-        await writeExclusionsJson(newData);
+        const persistResult = await writeExclusionsJson(newData);
+        if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to save exclusion metadata');
+        const unblockResult = await exec(`${NM_BIN} uid del ${shellNum(uid)}`);
+        if (unblockResult.errno !== 0) throw new Error(unblockResult.stderr || 'Failed to unblock UID');
         domItem.remove();
         const listContainer = document.getElementById('exclusions-list');
         if (listContainer.children.length === 0)
@@ -1610,12 +1611,17 @@ function initOptionsUI() {
     const btnClearAll = document.getElementById('btn-clear-all');
 
     if (swSafe)
-        swSafe.onchange = e => exec(e.target.checked ? `touch ${FILES.disable}` : `rm ${FILES.disable}`);
+        swSafe.onchange = async e => {
+            const on = e.target.checked;
+            const r = await exec(on ? `touch ${FILES.disable}` : `rm -f ${FILES.disable}`);
+            if (r.errno !== 0) { e.target.checked = !on; showToast(translate('save_failed')); }
+        };
 
     if (swDumpRules)
         swDumpRules.onchange = async e => {
             const on = e.target.checked;
-            await exec(on ? `touch ${FILES.dump_rules}` : `rm ${FILES.dump_rules}`);
+            const r = await exec(on ? `touch ${FILES.dump_rules}` : `rm -f ${FILES.dump_rules}`);
+            if (r.errno !== 0) { e.target.checked = !on; showToast(translate('save_failed')); return; }
             setDumpNowVisible(on);
         };
 
@@ -1635,8 +1641,12 @@ function initOptionsUI() {
         swIso.onchange = async (e) => {
             const isChecked = e.target.checked;
             swIsoCard.dataset.busy = 'true';
-            await exec(`${NM_BIN} uid block_isolated ${isChecked ? 'on' : 'off'}`);
-            await exec(isChecked ? `touch ${FILES.isolated}` : `rm ${FILES.isolated}`);
+            const r = await exec(`${NM_BIN} uid block_isolated ${isChecked ? 'on' : 'off'}`);
+            if (r.errno !== 0) { e.target.checked = !isChecked; showToast(translate('save_failed')); }
+            else {
+                const w = await exec(isChecked ? `touch ${FILES.isolated}` : `rm -f ${FILES.isolated}`);
+                if (w.errno !== 0) showToast(translate('save_failed'));
+            }
             delete swIsoCard.dataset.busy;
         };
     }
@@ -1849,8 +1859,11 @@ function initDelegationAndAttach() {
         const isChecked = toggle.checked;
 
         try {
-            if (isChecked) { await exec(`rm -f ${shellQuote(`${MOD_DIR}/${modId}/disable`)}`); await loadModule(modId); }
-            else { await unloadModule(modId); await exec(`touch ${shellQuote(`${MOD_DIR}/${modId}/disable`)}`); }
+            const disableFile = `${MOD_DIR}/${modId}/disable`;
+            let r;
+            if (isChecked) { r = await exec(`rm -f ${shellQuote(disableFile)}`); if (r.errno === 0) await loadModule(modId); }
+            else { await unloadModule(modId); r = await exec(`touch ${shellQuote(disableFile)}`); }
+            if (r.errno !== 0) throw new Error(r.stderr || 'Failed to write the disable marker');
             await updateModuleCardDOM(card, modId);
         } catch (err) {
             showToast(`Error: ${err.message}`);
@@ -1896,7 +1909,8 @@ function initDelegationAndAttach() {
         const skipFile = `${MOD_DIR}/${modId}/skip_mount`;
 
         try {
-            await exec(wasSkipped ? `rm -f ${shellQuote(skipFile)}` : `touch ${shellQuote(skipFile)}`);
+            const r = await exec(wasSkipped ? `rm -f ${shellQuote(skipFile)}` : `touch ${shellQuote(skipFile)}`);
+            if (r.errno !== 0) throw new Error(r.stderr || 'Failed to write skip_mount');
             skipBtn.classList.toggle('unskip', !wasSkipped);
             skipBtn.querySelector('span').textContent = translate(!wasSkipped ? 'modules_unskip' : 'modules_skip');
             await updateModuleCardDOM(card, modId);
@@ -2004,9 +2018,10 @@ function initDelegationAndAttach() {
                         uidsBash.push(uid);
                     });
 
-                    await writeExclusionsJson(currentData);
-                    await exec(`${NM_BIN} uid add ${uidsBash.map(shellNum).join(' ')}`);
-                    showToast(`${appsToSave.size} apps added`);
+                    const persistResult = await writeExclusionsJson(currentData);
+                    if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to save exclusion metadata');
+                    const blockResult = await exec(`${NM_BIN} uid add ${uidsBash.map(shellNum).join(' ')}`);
+                    showToast(blockResult.errno !== 0 ? translate('blocked_saved') : `${appsToSave.size} apps added`);
                 } catch { showToast(translate('error_blocking') || 'Error'); }
                 await loadExclusions();
             }

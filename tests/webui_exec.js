@@ -25,7 +25,7 @@ let shellLiterals = 0;
 src.split('\n').forEach((line, n) => {
     if (!/exec\(|\$\{(NM_BIN|MOD_DIR|NM_DATA|FILES\.)/.test(line)) return;
     if (/^\s*const (NM_BIN|MOD_DIR|NM_DATA|FILES) =/.test(line)) return;
-    if (/^\s*const (modPath|skipFile) = `/.test(line)) return; // paths, shellQuote()d where used
+    if (/^\s*const (modPath|skipFile|disableFile) = `/.test(line)) return; // paths, shellQuote()d where used
     shellLiterals++;
     for (const e of exprs(line)) {
         if (CONST.test(e) || SAFE.test(e) || /^isChecked \? 'on' : 'off'$/.test(e)) continue;
@@ -99,6 +99,23 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
     const tr = mk({ only_here: 'H' }, { en: { only_en: 'E', only_here: 'h' } }, String);
     if (tr('only_en') !== 'E' || tr('only_here') !== 'H' || tr('nowhere') !== 'nowhere')
         fail(`translate fallback: only_en=${tr('only_en')} only_here=${tr('only_here')} nowhere=${tr('nowhere')}`);
+
+    // a state write whose result is dropped shows a change that was not made: every exec() and
+    // writeExclusionsJson() statement uses its result (allowed: a .then() chain, a Promise.all() member, and
+    // syncThemeToDisk, whose values localStorage keeps as well)
+    const lines = src.split('\n'), theme = extract('syncThemeToDisk') || '';
+    lines.forEach((line, n) => {
+        if (!/(^|[{;]|=>)\s*(await\s+)?(exec|writeExclusionsJson)\(/.test(line)) return;
+        if (line.includes('.then(') || (n && lines[n - 1].includes('Promise.all(')) || theme.includes(line)) return;
+        fail(`result of a state write dropped at line ${n + 1}: ${line.trim().slice(0, 80)}`);
+    });
+    // removeExclusion: a failed write of the exclusion list is reported and the entry stays
+    const toasts = [];
+    let removed = false;
+    const apiFail = run(async () => ({ errno: 0, stdout: '', stderr: '' }), async () => [{ uid: '10123' }], async () => ({ errno: 1, stderr: 'full' }),
+        (t) => toasts.push(t), (k) => k, async () => {}, () => {}, { getElementById: () => ({ children: [] }) }, '/nm');
+    await apiFail.removeExclusion('10123', 'x', { remove() { removed = true; }, style: {} });
+    if (removed || !toasts.includes('error_unblocking')) fail(`removeExclusion with a failed write: removed=${removed} toasts=${toasts}`);
 
     // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language
     const lm = src.match(/await setAppLocale\((.+), false\);/);
