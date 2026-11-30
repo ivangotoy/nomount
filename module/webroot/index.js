@@ -1869,17 +1869,29 @@ function initDelegationAndAttach() {
         labelContainer.dataset.busy = 'true';
         labelContainer.classList.add('switch-busy');
         const isChecked = toggle.checked;
+        let markerKept = false;
 
         try {
             const disableFile = `${MOD_DIR}/${modId}/disable`;
             let r;
             if (isChecked) { r = await exec(`rm -f ${shellQuote(disableFile)}`); if (r.errno === 0) await loadModule(modId); }
-            else { await unloadModule(modId); r = await exec(`touch ${shellQuote(disableFile)}`); }
+            else {
+                // the marker first: a failed write unloads nothing; a failed unload takes the marker back
+                r = await exec(`touch ${shellQuote(disableFile)}`);
+                if (r.errno === 0) {
+                    try { await unloadModule(modId); } catch (err) {
+                        const back = await exec(`rm -f ${shellQuote(disableFile)}`);
+                        markerKept = back.errno !== 0;
+                        throw err;
+                    }
+                }
+            }
             if (r.errno !== 0) throw new Error(r.stderr || 'Failed to write the disable marker');
             await updateModuleCardDOM(card, modId);
         } catch (err) {
             showToast(`Error: ${err.message}`);
-            toggle.checked = !isChecked;
+            // the switch shows what the next boot does: off only while the marker stayed
+            toggle.checked = markerKept ? isChecked : !isChecked;
         } finally {
             labelContainer.classList.remove('switch-busy');
             delete labelContainer.dataset.busy;
