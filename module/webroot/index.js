@@ -1869,19 +1869,28 @@ function initDelegationAndAttach() {
         labelContainer.dataset.busy = 'true';
         labelContainer.classList.add('switch-busy');
         const isChecked = toggle.checked;
-        let markerKept = false;
+        let rollbackFailed = false;
 
         try {
             const disableFile = `${MOD_DIR}/${modId}/disable`;
             let r;
-            if (isChecked) { r = await exec(`rm -f ${shellQuote(disableFile)}`); if (r.errno === 0) await loadModule(modId); }
-            else {
+            if (isChecked) {
+                // a failed load puts the marker back, so the next boot does not load what failed here
+                r = await exec(`rm -f ${shellQuote(disableFile)}`);
+                if (r.errno === 0) {
+                    try { await loadModule(modId); } catch (err) {
+                        const back = await exec(`touch ${shellQuote(disableFile)}`);
+                        rollbackFailed = back.errno !== 0;
+                        throw err;
+                    }
+                }
+            } else {
                 // the marker first: a failed write unloads nothing; a failed unload takes the marker back
                 r = await exec(`touch ${shellQuote(disableFile)}`);
                 if (r.errno === 0) {
                     try { await unloadModule(modId); } catch (err) {
                         const back = await exec(`rm -f ${shellQuote(disableFile)}`);
-                        markerKept = back.errno !== 0;
+                        rollbackFailed = back.errno !== 0;
                         throw err;
                     }
                 }
@@ -1890,8 +1899,8 @@ function initDelegationAndAttach() {
             await updateModuleCardDOM(card, modId);
         } catch (err) {
             showToast(`Error: ${err.message}`);
-            // the switch shows what the next boot does: off only while the marker stayed
-            toggle.checked = markerKept ? isChecked : !isChecked;
+            // the switch shows what the next boot does: it stays where it was moved only when the marker could not be taken back
+            toggle.checked = rollbackFailed ? isChecked : !isChecked;
         } finally {
             labelContainer.classList.remove('switch-busy');
             delete labelContainer.dataset.busy;

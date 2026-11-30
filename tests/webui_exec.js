@@ -173,25 +173,31 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
             fail(`isolated off with a failing nm: cmds=${JSON.stringify(cmdsIso)} checked=${input.checked} toasts=${toastsIso}`);
     }
 
-    // module switch turned off: the disable marker is written before the unload; a failed write unloads nothing,
-    // a failed unload takes the marker back; either way the switch goes back on
-    for (const [name, failOn, want] of [['failed marker write', 'touch', ['touch']],
-                                        ['failed unload', 'unload', ['touch', 'unload', 'rm']]]) {
+    // module switch: off writes the disable marker before the unload (a failed write unloads nothing, a failed
+    // unload takes the marker back); on removes it before the load (a failed load puts it back). The switch then
+    // shows what the next boot does: back where it was, unless the marker could not be taken back
+    for (const [name, turnOn, failOn, want, wantChecked] of [
+        ['off, failed marker write', false, ['touch'], ['touch'], true],
+        ['off, failed unload', false, ['unload'], ['touch', 'unload', 'rm'], true],
+        ['off, failed unload and marker kept', false, ['unload', 'rm'], ['touch', 'unload', 'rm'], false],
+        ['on, failed load', true, ['load'], ['rm', 'load', 'touch'], false],
+        ['on, failed load and marker not put back', true, ['load', 'touch'], ['rm', 'load', 'touch'], true]]) {
         const listeners = {}, steps = [], toastsMod = [];
         const node = (id) => ({ addEventListener: (type, fn) => { listeners[`${id}:${type}`] = (listeners[`${id}:${type}`] || []).concat(fn); } });
         const doc = { getElementById: node, querySelectorAll: () => [] };
         new Function('document', 'window', 'exec', 'shellQuote', 'MOD_DIR', 'showToast', 'loadModule', 'unloadModule', 'attachPullToRefresh', 'openAppSelector',
             extract('initDelegationAndAttach') + '\nreturn initDelegationAndAttach;')(
-            doc, {}, async (c) => { const k = c.split(' ')[0]; steps.push(k); return { errno: k === failOn ? 1 : 0, stdout: '', stderr: k }; },
-            (v) => `'${v}'`, '/m', (t) => toastsMod.push(t), async () => {},
-            async () => { steps.push('unload'); if (failOn === 'unload') throw new Error('unload failed'); }, () => {}, () => {})();
+            doc, {}, async (c) => { const k = c.split(' ')[0]; steps.push(k); return { errno: failOn.includes(k) ? 1 : 0, stdout: '', stderr: k }; },
+            (v) => `'${v}'`, '/m', (t) => toastsMod.push(t),
+            async () => { steps.push('load'); if (failOn.includes('load')) throw new Error('load failed'); },
+            async () => { steps.push('unload'); if (failOn.includes('unload')) throw new Error('unload failed'); }, () => {}, () => {})();
         const handler = (listeners['modules-list:change'] || [])[0];
         if (!handler) { fail('module switch handler not found'); break; }
         const label = { dataset: {}, classList: { add() {}, remove() {} } };
-        const toggle = { checked: false, closest: (sel) => (sel === '.custom-switch' ? label : sel === '.module-card' ? { dataset: { moduleId: 'x' } } : null) };
+        const toggle = { checked: turnOn, closest: (sel) => (sel === '.custom-switch' ? label : sel === '.module-card' ? { dataset: { moduleId: 'x' } } : null) };
         await handler({ target: { closest: () => toggle }, preventDefault() {} });
-        if (JSON.stringify(steps) !== JSON.stringify(want) || toggle.checked !== true || !toastsMod.length)
-            fail(`module off, ${name}: steps=${JSON.stringify(steps)} checked=${toggle.checked} toasts=${toastsMod}`);
+        if (JSON.stringify(steps) !== JSON.stringify(want) || toggle.checked !== wantChecked || !toastsMod.length)
+            fail(`module ${name}: steps=${JSON.stringify(steps)} checked=${toggle.checked} toasts=${toastsMod}`);
     }
 
     // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language
