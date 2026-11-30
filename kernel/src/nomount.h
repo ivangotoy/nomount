@@ -456,6 +456,23 @@ static inline int nm_call_orig_revalidate(const struct dentry_operations *dops, 
 #endif
 }
 
+/* page-cache reads on a virtual file pass the virtual struct file to the backing a_ops: FUSE takes its fuse_file
+ * from file->private_data; tmpfs and overlayfs mappings have no readpage/read_folio at all */
+static bool nm_backing_mapping_unsafe(struct super_block *sb)
+{
+    switch (sb->s_magic) {
+    case 0x65735546: /* FUSE_SUPER_MAGIC, not in every kernel's magic.h */
+    case TMPFS_MAGIC:
+    case OVERLAYFS_SUPER_MAGIC:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* the virtual inode kept its own (empty) mapping: there is no page cache to map */
+static inline bool nm_own_mapping(struct inode *inode) { return inode->i_mapping == &inode->i_data; }
+
 static inline bool nm_inode_is_virtual(struct inode *inode) {
     return inode->i_op == &nm_file_iops || inode->i_op == &nm_dir_iops;
 }

@@ -431,7 +431,7 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
 
     if (r_inode) {
         nm_sync_inode_times(inode, r_inode);
-        inode->i_mapping = r_inode->i_mapping;
+        if (!nm_backing_mapping_unsafe(r_inode->i_sb)) inode->i_mapping = r_inode->i_mapping;
     }
     inode->i_flags |= S_PRIVATE | S_NOATIME | S_NOCMTIME | S_NOSEC;
     if (!S_ISLNK(inode->i_mode)) inode->i_opflags |= IOP_NOFOLLOW;
@@ -885,7 +885,9 @@ static inline void nm_clear_inode_private(struct inode *inode)
 
 static int nm_mmap(struct file *file, struct vm_area_struct *vma)
 {
-    int ret = generic_file_mmap(file, vma);
+    int ret;
+    if (nm_own_mapping(file_inode(file))) return -ENODEV;
+    ret = generic_file_mmap(file, vma);
     if (!ret) nm_clear_inode_private(file_inode(file));
     return ret;
 }
@@ -893,7 +895,9 @@ static int nm_mmap(struct file *file, struct vm_area_struct *vma)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
 static int nm_mmap_prepare(struct vm_area_desc *desc)
 {
-    int ret = generic_file_mmap_prepare(desc);
+    int ret;
+    if (nm_own_mapping(file_inode(desc->file))) return -ENODEV;
+    ret = generic_file_mmap_prepare(desc);
     if (!ret) nm_clear_inode_private(file_inode(desc->file));
     return ret;
 }

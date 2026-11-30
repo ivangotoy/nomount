@@ -131,6 +131,13 @@ awk '/^static int nm_setattr\(/,/^}$/' "$K_SRC" | awk '/attr->ia_valid &= ~ATTR_
 awk '/^static inline void nm_destroy_hijacked_inode\(/,/^}$/' "$K_SRC" | grep -q 'cmpxchg(&nm_sop->retired_dir_ops, head, ops)' &&
     awk '/^static void nm_sop_rcu_free\(/,/^}$/' "$K_SRC" | grep -q 'retired_next' &&
     ok "driver: dentry ops a moved dentry can hold live as long as the superblock" || bad "driver: dentry ops freed with the dir inode while a moved dentry can hold them"
+# page-cache I/O on a virtual file hands the backing filesystem the virtual struct file: the backing mapping is
+# shared only where the filesystem's read path can take that (FUSE reads its own data from the file, tmpfs and
+# overlayfs have no readpage), and mmap needs the shared mapping (static check, both mmap entry points)
+awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'if (!nm_backing_mapping_unsafe(r_inode->i_sb)) inode->i_mapping = r_inode->i_mapping;' &&
+    grep -A6 '^static bool nm_backing_mapping_unsafe(' "$R/kernel/src/nomount.h" | grep -q 'case 0x65735546:' &&
+    [ "$(grep -c 'if (nm_own_mapping(file_inode(desc->file))) return -ENODEV;\|if (nm_own_mapping(file_inode(file))) return -ENODEV;' "$K_SRC")" -eq 2 ] &&
+    ok "driver: no backing mapping shared with FUSE, tmpfs or overlayfs, no mmap without it" || bad "driver: backing mapping shared with a filesystem that misuses the virtual file"
 # a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
 # for a real directory: shared for iterate_shared, exclusive otherwise (static check)
 awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"
