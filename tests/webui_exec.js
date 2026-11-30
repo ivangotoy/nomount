@@ -99,5 +99,16 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
     const tr = mk({ only_here: 'H' }, { en: { only_en: 'E', only_here: 'h' } }, String);
     if (tr('only_en') !== 'E' || tr('only_here') !== 'H' || tr('nowhere') !== 'nowhere')
         fail(`translate fallback: only_en=${tr('only_en')} only_here=${tr('only_here')} nowhere=${tr('nowhere')}`);
+
+    // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language
+    const lm = src.match(/await setAppLocale\((.+), false\);/);
+    if (!lm) fail('start-up setAppLocale call not found');
+    else {
+        const pickLocale = (saved, lang) => new Function('localStorage', 'navigator', 'return ' + lm[1])(
+            { getItem: (k) => (k === 'nm_locale' ? saved : null) }, { language: lang });
+        if (pickLocale('ar-dz', 'de-DE') !== 'ar-dz') fail(`saved ar-dz starts as ${pickLocale('ar-dz', 'de-DE')}`);
+        if (pickLocale(null, 'de-DE') !== 'de') fail(`browser de-DE starts as ${pickLocale(null, 'de-DE')}`);
+        if (pickLocale(null, undefined) !== 'en') fail(`no saved or browser locale starts as ${pickLocale(null, undefined)}`);
+    }
     process.exit(failures ? 1 : 0);
 })().catch((e) => { console.log('FAIL ' + e.stack); process.exit(1); });

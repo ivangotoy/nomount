@@ -2068,7 +2068,7 @@ function initScrollListener() {
 
 // Init
 document.addEventListener('DOMContentLoaded', async () => {
-    await setAppLocale((localStorage.getItem('nm_locale') || navigator.language || 'en').split('-')[0], false);
+    await setAppLocale(localStorage.getItem('nm_locale') || (navigator.language || 'en').split('-')[0], false);
     applyIcons();
     initNavigation();
     initDelegationAndAttach();
