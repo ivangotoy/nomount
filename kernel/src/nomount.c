@@ -214,6 +214,7 @@ static inline void nm_destroy_hijacked_inode(struct inode *inode)
 {
     struct nm_dir_ops *ops = nm_get_nm_iop(smp_load_acquire(&inode->i_op));
     struct nm_dir_node *node;
+    struct nm_sop *nm_sop;
 
     if (!ops && !(ops = nm_get_nm_fop(smp_load_acquire(&inode->i_fop)))) return;
     if (!(node = xchg(&ops->dir_node, NULL))) return;
@@ -221,6 +222,21 @@ static inline void nm_destroy_hijacked_inode(struct inode *inode)
     if (inode->i_op == &ops->fake_iop) smp_store_release(&inode->i_op, ops->orig_iop);
     if (inode->i_fop == &ops->fake_fop) smp_store_release(&inode->i_fop, ops->orig_fop);
     nm_dir_put(node);
+    /* a renamed dentry leaves this dir still holding ops->fake_dops: such ops stay until the superblock goes
+     * (pushed under RCU: an unhook frees nm_sop and this list after a grace period) */
+    if (smp_load_acquire(&ops->orig_dops)) {
+        rcu_read_lock();
+        if ((nm_sop = nm_get_nm_sop(smp_load_acquire(&inode->i_sb->s_op)))) {
+            struct nm_dir_ops *head;
+            do {
+                head = READ_ONCE(nm_sop->retired_dir_ops);
+                ops->retired_next = head;
+            } while (cmpxchg(&nm_sop->retired_dir_ops, head, ops) != head);
+            rcu_read_unlock();
+            return;
+        }
+        rcu_read_unlock();
+    }
     kfree_rcu(ops, rcu);
 }
 
@@ -1554,7 +1570,14 @@ static void nm_clear_dops_sb(struct super_block *sb)
 static void nm_sop_rcu_free(struct rcu_head *head)
 {
     struct nm_sop *nm_sop = container_of(head, struct nm_sop, rcu);
+    struct nm_dir_ops *ops, *next;
+
     kfree(nm_sop->fake_xattr);
+    /* the superblock's dentries are gone (put_super) or reset (nm_clear_dops_sb at exit) */
+    for (ops = nm_sop->retired_dir_ops; ops; ops = next) {
+        next = ops->retired_next;
+        kfree(ops);
+    }
     kfree(nm_sop);
 }
 

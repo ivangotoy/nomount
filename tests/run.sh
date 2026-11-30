@@ -126,6 +126,11 @@ awk '/^static int nm_setattr\(/,/^}$/' "$K_SRC" | awk '/MNT_READONLY/ && /sb_rdo
 # the virtual file is not the backing filesystem's file: an ftruncate's ATTR_FILE is not passed on (static check)
 awk '/^static int nm_setattr\(/,/^}$/' "$K_SRC" | awk '/attr->ia_valid &= ~ATTR_FILE;/ { c = NR } /notify_change\(/ { n = NR } END { exit !(c && n && c < n) }' &&
     ok "driver: setattr does not hand the virtual file to the backing filesystem" || bad "driver: setattr hands the virtual file to the backing filesystem"
+# a hijacked dir's ops whose fake_dops dentries may carry (a rename moves them out of the dir) are kept with the
+# superblock and freed with it, never with the dir inode (static check)
+awk '/^static inline void nm_destroy_hijacked_inode\(/,/^}$/' "$K_SRC" | grep -q 'cmpxchg(&nm_sop->retired_dir_ops, head, ops)' &&
+    awk '/^static void nm_sop_rcu_free\(/,/^}$/' "$K_SRC" | grep -q 'retired_next' &&
+    ok "driver: dentry ops a moved dentry can hold live as long as the superblock" || bad "driver: dentry ops freed with the dir inode while a moved dentry can hold them"
 # a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
 # for a real directory: shared for iterate_shared, exclusive otherwise (static check)
 awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"

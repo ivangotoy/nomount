@@ -63,6 +63,7 @@ struct nm_dir_ops {
     struct file_operations fake_fop;
     struct dentry_operations fake_dops;
     struct rcu_head rcu;
+    struct nm_dir_ops *retired_next;
 };
 
 struct nm_sop {
@@ -75,6 +76,7 @@ struct nm_sop {
     struct super_block *sb;
     struct rcu_head rcu;
     struct list_head list;
+    struct nm_dir_ops *retired_dir_ops; /* evicted dirs' ops whose fake_dops a dentry may still hold */
 };
 
 struct nm_inode_info {
