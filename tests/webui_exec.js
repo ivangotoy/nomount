@@ -117,6 +117,19 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
     await apiFail.removeExclusion('10123', 'x', { remove() { removed = true; }, style: {} });
     if (removed || !toasts.includes('error_unblocking')) fail(`removeExclusion with a failed write: removed=${removed} toasts=${toasts}`);
 
+    // readExclusionsJson: a missing list is [], a failed read or an unparsable list is an error (its callers
+    // write the list back, so [] there would wipe every saved exclusion)
+    const reader = (r) => new Function('exec', 'FILES', 'parseExclusionsJson',
+        extract('readExclusionsJson') + '\nreturn readExclusionsJson;')(async () => r, { exclusions: '/x' }, (t) => JSON.parse(t));
+    const outcome = async (r) => { try { return JSON.stringify(await reader(r)()); } catch (e) { return 'error'; } };
+    for (const [name, r, want] of [['missing list', { errno: 0, stdout: '[]\n' }, '[]'],
+                                   ['saved list', { errno: 0, stdout: '[{"uid":"10123"}]' }, '[{"uid":"10123"}]'],
+                                   ['failed read', { errno: 1, stdout: '' }, 'error'],
+                                   ['unparsable list', { errno: 0, stdout: '[{"uid":' }, 'error']]) {
+        const got = await outcome(r);
+        if (got !== want) fail(`readExclusionsJson ${name}: ${got}, want ${want}`);
+    }
+
     // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language
     const lm = src.match(/await setAppLocale\((.+), false\);/);
     if (!lm) fail('start-up setAppLocale call not found');

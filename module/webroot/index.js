@@ -977,11 +977,13 @@ let allAppsCache = [], showSystemApps = localStorage.getItem('nm_show_system_app
     currentlyDisplayedApps = [], listObserver = null, filterTimeout, exclusionsLoadId = 0,
     isMultiSelectMode = false, selectedAppsMap = new Map();
 
+// callers write the list back: a list that cannot be read is an error, never an empty list
 async function readExclusionsJson() {
-    try {
-        const { stdout } = await exec(`cat ${FILES.exclusions} 2>/dev/null || echo "[]"`);
-        return parseExclusionsJson(stdout);
-    } catch (e) { return []; }
+    const { errno, stdout } = await exec(`if [ -e ${FILES.exclusions} ]; then cat ${FILES.exclusions}; else echo "[]"; fi`);
+    if (errno !== 0) throw new Error('Failed to read the exclusion list');
+    const parsed = JSON.parse(stdout.trim());
+    if (!Array.isArray(parsed)) throw new Error('The exclusion list is not a list');
+    return parsed;
 }
 
 function parseExclusionsJson(text) {
