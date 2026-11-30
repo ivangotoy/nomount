@@ -60,6 +60,8 @@
   "clear_all_done": "All rules and UIDs cleared!",
   "refresh_failed": "Refresh failed",
   "load_failed": "Error loading apps",
+  "loading": "Loading...",
+  "save_failed": "Failed",
   "status_version": "Version: {{version}}",
   "add_exclusion": "Add exclusion",
   "mode_lkm": "LKM",

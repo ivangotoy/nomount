@@ -89,5 +89,15 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
             if (ok.status !== 0 || !parsed) fail(`write: exit ${ok.status}, files ${JSON.stringify(files)} ${ok.stderr}: ${c.slice(0, 60)}`);
         }
     } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+
+    // every key the WebUI translates is in the source locale, and a key the active locale lacks
+    // falls back to the source locale instead of showing the raw key
+    const en = JSON.parse(fs.readFileSync(path.join(path.dirname(process.argv[2]), 'locales', 'en.json'), 'utf8'));
+    for (const m of src.matchAll(/translate\('([A-Za-z0-9_]+)'/g)) if (!(m[1] in en)) fail(`translate('${m[1]}'): key missing from locales/en.json`);
+    const tStart = src.indexOf('const TPL_RE = '), tEnd = src.indexOf('\n};\n', tStart);
+    const mk = new Function('translations', 'translationsCache', 'formatNumber', src.slice(tStart, tEnd + 3) + '\nreturn translate;');
+    const tr = mk({ only_here: 'H' }, { en: { only_en: 'E', only_here: 'h' } }, String);
+    if (tr('only_en') !== 'E' || tr('only_here') !== 'H' || tr('nowhere') !== 'nowhere')
+        fail(`translate fallback: only_en=${tr('only_en')} only_here=${tr('only_here')} nowhere=${tr('nowhere')}`);
     process.exit(failures ? 1 : 0);
 })().catch((e) => { console.log('FAIL ' + e.stack); process.exit(1); });

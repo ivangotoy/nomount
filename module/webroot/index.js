@@ -63,7 +63,7 @@ let activeLocale = 'en', translations = {};
 
 const TPL_RE = /{{\s*([^\s}]+(?:[ \t]+[^\s}]+)*)\s*}}/g;
 const translate = (key, reps) => {
-    const str = translations[key] ?? key;
+    const str = translations[key] ?? translationsCache.en?.[key] ?? key;
 
     return reps
         ? String(str).replace(TPL_RE, (_, n) => {
