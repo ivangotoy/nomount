@@ -474,6 +474,8 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
 
     if (rule_info->flags & NM_FLAG_WHITEOUT) goto negative_dentry;
     if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }
+    /* kernfs keeps its own s_op: its evict_inode would kernfs_put() a virtual inode's i_private */
+    if (!nm_get_nm_sop(smp_load_acquire(&dir->i_sb->s_op))) { res = ERR_PTR(-EOPNOTSUPP); goto out; }
     if (rule_info->r_path.dentry) {
         int err = nm_rebind_path(rule_info);
         if (err) goto negative_dentry;
