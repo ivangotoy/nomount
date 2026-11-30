@@ -1188,7 +1188,8 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
             whiteout = true;
         else if (inode && nm_inode_is_virtual(inode)) {
             if (rule->flags & NM_FLAG_IS_DIR)
-                match_rule = nm_inode_matches_binding(inode, &rule->r_path, leaf->this_dir, rule->flags & NM_FLAG_OPAQUE);
+                match_rule = nm_inode_matches_binding(inode, &rule->r_path, leaf->this_dir, rule->flags & NM_FLAG_OPAQUE) &&
+                             (!rule->r_path.dentry || !nm_backing_gone(rule->r_path.dentry));
             else
                 match_rule = nm_binding_matches_rule(inode, rule);
         }

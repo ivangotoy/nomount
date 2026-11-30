@@ -117,6 +117,9 @@ grep -q 'struct dentry \*res = ERR_PTR(-ENOMEM);' "$W/materialize" && ! grep -q 
 # kernfs_evict_inode() would kernfs_put() the inode's i_private (static check: the refusal comes before iget5_locked)
 awk '/nm_get_nm_sop\(smp_load_acquire\(&dir->i_sb->s_op\)\)/ { g = NR } /iget5_locked\(/ { i = NR } END { exit !(g && i && g < i) }' "$W/materialize" &&
     ok "driver: no virtual inode on a superblock NoMount does not evict from" || bad "driver: virtual inodes on superblocks whose eviction NoMount does not hook"
+# a cached directory rule whose backing dir was deleted is dropped, as a file rule's is (static check)
+awk '/^static int nm_d_revalidate_common\(/,/^}$/' "$K_SRC" | grep -A2 'if (rule->flags & NM_FLAG_IS_DIR)' | grep -q 'nm_backing_gone(rule->r_path.dentry)' &&
+    ok "driver: a directory rule with a deleted backing is looked up again" || bad "driver: a directory rule keeps serving a deleted backing dir"
 
 # --- nm with the three zig command lines of build() in .forgejo/module-ci.conf
 if have zig; then
