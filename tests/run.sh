@@ -654,6 +654,27 @@ EOF
     }
     build_step ok
     build_step failed
+    # the build user owns .ci-out until the kill: a link it leaves there must stop the build step before
+    # root reads or writes through it (desc is written after the check)
+    # build_link <case> <build() body> <expected error>
+    build_link() {
+        _b="$BW/link-$1"; mkdir -p "$_b/.forgejo"
+        cp "$R/.forgejo/module-ci.sh" "$_b/.forgejo/"
+        printf 'build() { %s; }\n' "$2" > "$_b/.forgejo/module-ci.conf"
+        (cd "$_b" && git init -q && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm t) > /dev/null 2>&1
+        echo keep > "$_b/target"; : > "$_b/setpriv.log"
+        _rc=0
+        (cd "$_b" && env PATH="$BW/bin:$PATH" SETPRIV_LOG="$_b/setpriv.log" SERVER_URL=https://forge.invalid \
+            REPOSITORY=owner/repo BASE_SHA="$(git rev-parse HEAD)" bash .forgejo/module-ci.sh build "$_b") > "$_b/out.log" 2>&1 || _rc=$?
+        if [ "$_rc" -ne 0 ] && grep -q "$3" "$_b/out.log" && ! grep -q 'build done' "$_b/out.log" && [ "$(cat "$_b/target")" = keep ]; then
+            ok "module-ci.sh build step: $1 is refused, nothing written through it"
+        else
+            bad "module-ci.sh build step $1 (rc=$_rc, target: $(cat "$_b/target")): $(tail -n 2 "$_b/out.log" | tr '\n' ' ')"
+        fi
+    }
+    build_link "symlinked module.zip" 'ln -s "$PWD/target" "$OUT/module.zip"' 'module.zip is not a regular file'
+    build_link "symlinked desc" 'echo zip > "$OUT/module.zip"; ln -s "$PWD/target" "$OUT/desc"' 'desc is not a regular file'
+    build_link "symlinked .ci-out" 'mv "$OUT" "$OUT.real"; ln -s "$OUT.real" "$OUT"; echo zip > "$OUT/module.zip"' 'is not a directory'
 fi
 
 # --- release mode end to end against an offline fake forge: the versionCode it ships must exceed the one main's
