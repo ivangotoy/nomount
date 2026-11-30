@@ -206,6 +206,11 @@ reset_state; echo '[{"uid":"10123"}]' > "$D/.exclusion_list.json"; touch "$D/.bl
 run_script service.sh; rc=$?
 if [ "$rc" -eq 0 ] && ! grep -q '^uid' "$L"; then ok "service.sh: disabled module sends nothing"
 else bad "service.sh disabled (rc=$rc)"; cat "$W/script.out" "$L"; fi
+# a failing nm call is logged and the next one still runs; the script ends with the last call's status
+reset_state; echo '[{"uid":"10123"}]' > "$D/.exclusion_list.json"; touch "$D/.block_isolated_uids"; export NM_STUB_RC=1
+run_script service.sh; rc=$?
+if [ "$rc" -eq 1 ] && [ "$(grep '^uid' "$L")" = "$(printf 'uid add 10123\nuid block_isolated on')" ]; then ok "service.sh: a failing nm call does not stop the next one"
+else bad "service.sh failing nm (rc=$rc)"; cat "$W/script.out" "$L"; fi
 
 # file locks (nm --try-lock on fd 9): a free lock is taken, a held one is polled until the timeout
 reset_state
