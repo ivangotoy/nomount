@@ -424,18 +424,37 @@ done
 rm -f "$M/lkm/nomount.ko"
 
 # bootloop_check runs twice per boot (metamount.sh and post-fs-data.sh); here boot_id is unreadable
-# and the wall clock ticks between the calls
+# and the wall clock ticks between the calls: the fallback is the boot time from /proc/stat
 printf '#!/bin/sh\nn=$(cat "$NM_DATE_FILE" 2>/dev/null || echo 1000); echo $((n + 1)) > "$NM_DATE_FILE"; echo "$n"\n' > "$S/date"
 chmod +x "$S/date"
 mkdir -p "$W/catstub"; printf '#!/bin/sh\n[ "$1" = /proc/sys/kernel/random/boot_id ] && exit 1\nexec /bin/cat "$@"\n' > "$W/catstub/cat"; chmod +x "$W/catstub/cat"
 no_boot_id_check() { PATH="$W/catstub:$PATH" NM_DATE_FILE="$W/date.n" sh -c 'MODDIR=$1; . "$MODDIR/common.sh"; bootloop_check && bootloop_check' sh "$M" > "$W/script.out" 2>&1; }
 reset_state; no_boot_id_check; rc=$?
-if [ "$rc" -eq 0 ] && [ ! -e "$D/disable" ] && grep -q '^btime-' "$D/.booting"; then ok "bootloop_check: two calls in one boot without boot_id"
+if [ "$rc" -eq 0 ] && [ ! -e "$D/disable" ] && grep -qx 'fallback-[0-9][0-9]*' "$D/.booting"; then ok "bootloop_check: two calls in one boot without boot_id"
 else bad "bootloop_check without boot_id, same boot (rc=$rc)"; cat "$W/script.out"; fi
 reset_state; echo other-boot > "$D/.booting"; no_boot_id_check; rc=$?
 if [ "$rc" -eq 1 ] && [ -e "$D/disable" ]; then ok "bootloop_check: unfinished previous boot detected without boot_id"
 else bad "bootloop_check without boot_id, previous boot (rc=$rc)"; cat "$W/script.out"; fi
 rm -f "$S/date"
+# a module disabled after the boot script checked the flag (the other script disabled it) is not a bootloop;
+# no return path keeps the boot lock (fd 9) open
+lock_check() { MODDIR=$M sh -c '. "$MODDIR/common.sh"; bootloop_check; rc=$?; ( : >&9 ) 2>/dev/null && echo fd9-open; exit $rc' > "$W/script.out" 2>&1; }
+reset_state; echo other-boot > "$D/.booting"; touch "$D/disable"; lock_check; rc=$?
+if [ "$rc" -eq 1 ] && ! grep -q 'Bootloop Prevented' "$M/module.prop" && [ "$(cat "$D/.booting")" = other-boot ] && ! grep -q fd9-open "$W/script.out"; then
+    ok "bootloop_check: disabled module is not a bootloop, lock released"
+else bad "bootloop_check disabled module (rc=$rc)"; cat "$W/script.out"; fi
+reset_state; echo other-boot > "$D/.booting"; lock_check; rc=$?
+if [ "$rc" -eq 1 ] && [ -e "$D/disable" ] && grep -q 'Bootloop Prevented' "$M/module.prop" && ! grep -q fd9-open "$W/script.out"; then
+    ok "bootloop_check: bootloop disables the module, lock released"
+else bad "bootloop_check bootloop lock (rc=$rc)"; cat "$W/script.out"; fi
+reset_state; lock_check; rc=$?
+if [ "$rc" -eq 0 ] && [ -s "$D/.booting" ] && ! grep -q fd9-open "$W/script.out"; then ok "bootloop_check: first call of a boot, lock released"
+else bad "bootloop_check first call lock (rc=$rc)"; cat "$W/script.out"; fi
+# the rules dump with no driver answering logs that and sends no rule list; boot-completed.sh still ends 0
+reset_state; echo some-boot > "$D/.booting"; touch "$D/dump_rules"
+NM_STUB_NO_DRIVER=1 run_script boot-completed.sh; rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$D/.booting" ] && ! grep -q '^rule' "$L" && grep -q '^log .*rules dump aborted' "$L"; then ok "boot-completed.sh: rules dump without a driver is skipped"
+else bad "boot-completed.sh dump without driver (rc=$rc)"; cat "$W/script.out" "$L"; fi
 
 # --- metainstall.sh hot install of another module: when the update cannot be moved into place it must stay
 # for the next boot (the old module is already deleted). The script's /data/adb paths are hardcoded, so

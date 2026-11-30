@@ -74,17 +74,24 @@ bootloop_check() {
         return 1
     fi
 
+    if [ -f "$NOMOUNT_DATA/disable" ]; then
+        _lock_release
+        return 1
+    fi
+
     local current prev
     current=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
-    [ -z "$current" ] && current=$(sed -n 's/^btime /btime-/p' /proc/stat 2>/dev/null)
-    [ -z "$current" ] && current="fallback-$(date +%s)"
+    if [ -z "$current" ]; then
+        current=$(grep '^btime ' /proc/stat 2>/dev/null | cut -d' ' -f2)
+        current="fallback-${current:-unknown}"
+    fi
 
     if [ -f "$BOOT_SEMAPHORE" ] && [ -s "$BOOT_SEMAPHORE" ]; then
         prev=$(cat "$BOOT_SEMAPHORE" 2>/dev/null || echo "MISSING")
         if [ "$prev" != "$current" ]; then
             klogerr "Bootloop detected (prev=$prev current=$current)"
-            _lock_release
             disable_module "🚨 Bootloop Prevented"
+            _lock_release
             return 1
         fi
     else
@@ -129,7 +136,12 @@ ensure_lkm_loaded() {
 dump_all_rules_logcat() {
     log -t nomount -p i "rules dump started (triggered $*)"
 
-    "$LOADER" rule list 2>&1 | {
+    if ! "$LOADER" version >/dev/null 2>&1; then
+        log -t nomount -p e "rules dump aborted: driver unavailable"
+        return 1
+    fi
+
+    "$LOADER" rule list 2>/dev/null | {
         buf=""
         n=0
         while IFS= read -r line; do
