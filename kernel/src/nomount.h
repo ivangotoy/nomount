@@ -61,9 +61,14 @@ struct nm_dir_ops {
 
     struct inode_operations fake_iop;
     struct file_operations fake_fop;
-    struct dentry_operations fake_dops;
     struct rcu_head rcu;
-    struct nm_dir_ops *retired_next;
+};
+
+/* the d_op NoMount gives a real dentry: its original table with nm_d_revalidate, one per table and superblock */
+struct nm_fake_dops {
+    struct dentry_operations fake;
+    const struct dentry_operations *orig;
+    struct nm_fake_dops *next;
 };
 
 struct nm_sop {
@@ -76,7 +81,7 @@ struct nm_sop {
     struct super_block *sb;
     struct rcu_head rcu;
     struct list_head list;
-    struct nm_dir_ops *retired_dir_ops; /* evicted dirs' ops whose fake_dops a dentry may still hold */
+    struct nm_fake_dops *fake_dops_list; /* a dentry may hold one until the superblock goes */
 };
 
 struct nm_inode_info {
@@ -436,13 +441,9 @@ static inline struct nm_sop *nm_get_nm_sop(const struct super_operations *sop) {
     return NULL;
 }
 
-#define NM_DOP_INITIALIZING ((const struct dentry_operations *)1L)
 static inline const struct dentry_operations *nm_get_orig_dops(struct nm_dir_ops *iop)
 {
-    const struct dentry_operations *dops;
-    if (!iop) return NULL;
-    dops = smp_load_acquire(&iop->orig_dops);
-    return (dops == NM_DOP_INITIALIZING) ? NULL : dops;
+    return iop ? smp_load_acquire(&iop->orig_dops) : NULL;
 }
 
 static inline int nm_call_orig_revalidate(const struct dentry_operations *dops, struct inode *parent_inode,

@@ -214,7 +214,6 @@ static inline void nm_destroy_hijacked_inode(struct inode *inode)
 {
     struct nm_dir_ops *ops = nm_get_nm_iop(smp_load_acquire(&inode->i_op));
     struct nm_dir_node *node;
-    struct nm_sop *nm_sop;
 
     if (!ops && !(ops = nm_get_nm_fop(smp_load_acquire(&inode->i_fop)))) return;
     if (!(node = xchg(&ops->dir_node, NULL))) return;
@@ -222,21 +221,6 @@ static inline void nm_destroy_hijacked_inode(struct inode *inode)
     if (inode->i_op == &ops->fake_iop) smp_store_release(&inode->i_op, ops->orig_iop);
     if (inode->i_fop == &ops->fake_fop) smp_store_release(&inode->i_fop, ops->orig_fop);
     nm_dir_put(node);
-    /* a renamed dentry leaves this dir still holding ops->fake_dops: such ops stay until the superblock goes
-     * (pushed under RCU: an unhook frees nm_sop and this list after a grace period) */
-    if (smp_load_acquire(&ops->orig_dops)) {
-        rcu_read_lock();
-        if ((nm_sop = nm_get_nm_sop(smp_load_acquire(&inode->i_sb->s_op)))) {
-            struct nm_dir_ops *head;
-            do {
-                head = READ_ONCE(nm_sop->retired_dir_ops);
-                ops->retired_next = head;
-            } while (cmpxchg(&nm_sop->retired_dir_ops, head, ops) != head);
-            rcu_read_unlock();
-            return;
-        }
-        rcu_read_unlock();
-    }
     kfree_rcu(ops, rcu);
 }
 
@@ -1181,7 +1165,7 @@ static int nm_shutdown_sync_fs(struct super_block *sb, int wait)
 
 static bool nm_is_our_dops(struct nm_dir_ops *iop, const struct dentry_operations *dop)
 {
-    return dop == &nm_dops || (iop && dop == &iop->fake_dops);
+    return dop == &nm_dops || (iop && dop && dop->d_revalidate == nm_dops.d_revalidate);
 }
 
 static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr *name,
@@ -1489,10 +1473,49 @@ static inline int nm_hijack_dir_ops(struct nm_dir_node *dir_node, struct inode *
     return 0;
 }
 
+/* the superblock's copy of @orig with nm_d_revalidate; copies are never freed before the superblock is unhooked,
+ * so a dentry renamed out of a hijacked dir keeps a valid d_op, and there is one copy per original table */
+static const struct dentry_operations *nm_sb_fake_dops(struct super_block *sb, const struct dentry_operations *orig)
+{
+    struct nm_fake_dops *f, *head, *n;
+    struct nm_sop *nm_sop;
+
+    rcu_read_lock();
+    nm_sop = nm_get_nm_sop(smp_load_acquire(&sb->s_op));
+    for (f = nm_sop ? smp_load_acquire(&nm_sop->fake_dops_list) : NULL; f; f = f->next)
+        if (f->orig == orig) break;
+    rcu_read_unlock();
+    if (f || !nm_sop) return f ? &f->fake : NULL;
+
+    if (!(n = kmalloc(sizeof(*n), GFP_KERNEL))) return NULL;
+    n->fake = *orig;
+    n->fake.d_revalidate = nm_d_revalidate;
+    n->orig = orig;
+    rcu_read_lock();
+    if (!(nm_sop = nm_get_nm_sop(smp_load_acquire(&sb->s_op)))) {
+        rcu_read_unlock();
+        kfree(n);
+        return NULL;
+    }
+    do {
+        head = smp_load_acquire(&nm_sop->fake_dops_list);
+        for (f = head; f; f = f->next)
+            if (f->orig == orig) break;
+        if (f) break;
+        n->next = head;
+    } while (cmpxchg(&nm_sop->fake_dops_list, head, n) != head);
+    rcu_read_unlock();
+    if (f) {
+        kfree(n);
+        return &f->fake;
+    }
+    return &n->fake;
+}
+
 static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool injected)
 {
 #define DCACHE_OPS (DCACHE_OP_HASH | DCACHE_OP_COMPARE | DCACHE_OP_DELETE | DCACHE_OP_PRUNE | DCACHE_OP_REAL)
-    const struct dentry_operations *orig, *current_orig;
+    const struct dentry_operations *orig, *fake = NULL;
     struct nm_dir_ops *iop;
     typeof(dentry->d_flags) new_flags;
 
@@ -1500,6 +1523,8 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
     iop = nm_get_nm_iop(smp_load_acquire(&dir->i_op));
     orig = READ_ONCE(dentry->d_op);
     if (unlikely(!injected && !iop && orig) || nm_is_our_dops(iop, orig)) return;
+    /* allocated before d_lock; a failed allocation leaves the dentry's own d_op */
+    if (!injected && orig && !(fake = nm_sb_fake_dops(dir->i_sb, orig))) return;
 
     spin_lock(&dentry->d_lock);
     orig = dentry->d_op;
@@ -1513,22 +1538,11 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
         new_flags |= (DCACHE_OP_REVALIDATE | DCACHE_OP_WEAK_REVALIDATE);
         dentry->d_op = &nm_dops;
         smp_store_release(&dentry->d_flags, new_flags);
-    } else if (iop) {
-        if (unlikely((current_orig = smp_load_acquire(&iop->orig_dops)) != orig)) {
-            if (current_orig == NULL) {
-                if (cmpxchg(&iop->orig_dops, NULL, NM_DOP_INITIALIZING) == NULL) {
-                    iop->fake_dops = *orig;
-                    iop->fake_dops.d_revalidate = nm_d_revalidate;
-                    smp_store_release(&iop->orig_dops, orig);
-                } else {
-                    while (smp_load_acquire(&iop->orig_dops) == NM_DOP_INITIALIZING) cpu_relax();
-                }
-            } else if (current_orig == NM_DOP_INITIALIZING) {
-                while (smp_load_acquire(&iop->orig_dops) == NM_DOP_INITIALIZING) cpu_relax();
-            }
-        }
+    } else if (iop && fake && container_of(fake, struct nm_fake_dops, fake)->orig == orig) {
+        /* the dir's first original table: the one its revalidate falls back to, as before */
+        if (!smp_load_acquire(&iop->orig_dops)) cmpxchg(&iop->orig_dops, NULL, orig);
         new_flags = dentry->d_flags | DCACHE_OP_REVALIDATE;
-        dentry->d_op = &iop->fake_dops;
+        dentry->d_op = fake;
         smp_store_release(&dentry->d_flags, new_flags);
     }
 
@@ -1549,7 +1563,7 @@ static void nm_clear_dops_sb(struct super_block *sb)
             dop = dentry->d_op;
             if (dop && dop->d_revalidate == nm_d_revalidate) {
                 if (dop != &nm_dops)
-                    orig = nm_get_orig_dops(container_of(dop, struct nm_dir_ops, fake_dops));
+                    orig = container_of(dop, struct nm_fake_dops, fake)->orig;
                 if (orig) {
                     dentry->d_op = orig;
                     if (!orig->d_revalidate)
@@ -1574,13 +1588,13 @@ static void nm_clear_dops_sb(struct super_block *sb)
 static void nm_sop_rcu_free(struct rcu_head *head)
 {
     struct nm_sop *nm_sop = container_of(head, struct nm_sop, rcu);
-    struct nm_dir_ops *ops, *next;
+    struct nm_fake_dops *f, *next;
 
     kfree(nm_sop->fake_xattr);
     /* the superblock's dentries are gone (put_super) or reset (nm_clear_dops_sb at exit) */
-    for (ops = nm_sop->retired_dir_ops; ops; ops = next) {
-        next = ops->retired_next;
-        kfree(ops);
+    for (f = nm_sop->fake_dops_list; f; f = next) {
+        next = f->next;
+        kfree(f);
     }
     kfree(nm_sop);
 }

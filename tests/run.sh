@@ -126,11 +126,13 @@ awk '/^static int nm_setattr\(/,/^}$/' "$K_SRC" | awk '/MNT_READONLY/ && /sb_rdo
 # the virtual file is not the backing filesystem's file: an ftruncate's ATTR_FILE is not passed on (static check)
 awk '/^static int nm_setattr\(/,/^}$/' "$K_SRC" | awk '/attr->ia_valid &= ~ATTR_FILE;/ { c = NR } /notify_change\(/ { n = NR } END { exit !(c && n && c < n) }' &&
     ok "driver: setattr does not hand the virtual file to the backing filesystem" || bad "driver: setattr hands the virtual file to the backing filesystem"
-# a hijacked dir's ops whose fake_dops dentries may carry (a rename moves them out of the dir) are kept with the
-# superblock and freed with it, never with the dir inode (static check)
-awk '/^static inline void nm_destroy_hijacked_inode\(/,/^}$/' "$K_SRC" | grep -q 'cmpxchg(&nm_sop->retired_dir_ops, head, ops)' &&
-    awk '/^static void nm_sop_rcu_free\(/,/^}$/' "$K_SRC" | grep -q 'retired_next' &&
-    ok "driver: dentry ops a moved dentry can hold live as long as the superblock" || bad "driver: dentry ops freed with the dir inode while a moved dentry can hold them"
+# the dentry ops NoMount gives a real dentry are one copy per original table, owned by the superblock and freed with
+# it: a renamed dentry can never hold freed ops, and evicted dirs free their own ops at once (no growth per reload)
+awk '/^static inline void nm_destroy_hijacked_inode\(/,/^}$/' "$K_SRC" | grep -q 'retired' && fdops=retired || fdops=
+awk '/^static void nm_hijack_dentry_ops\(/,/^}$/' "$K_SRC" | grep -q 'dentry->d_op = fake;' &&
+    awk '/^static void nm_sop_rcu_free\(/,/^}$/' "$K_SRC" | grep -q 'fake_dops_list' && [ -z "$fdops" ] &&
+    ! grep -q 'struct dentry_operations fake_dops;' "$R/kernel/src/nomount.h" &&
+    ok "driver: dentry ops a moved dentry can hold are per superblock, one per original table" || bad "driver: per-dir dentry ops a moved dentry can hold (freed early or kept per reload)"
 # page-cache I/O on a virtual file hands the backing filesystem the virtual struct file: the backing mapping is
 # shared only where the filesystem's read path can take that (FUSE reads its own data from the file, tmpfs and
 # overlayfs have no readpage), and mmap needs the shared mapping (static check, both mmap entry points)
