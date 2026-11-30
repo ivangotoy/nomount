@@ -109,6 +109,11 @@ grep -q 'nm_rd_get(file, true))) return nm_call_iterate(real_file, ctx, fop);' "
     awk '/^static int nm_hijacked_iterate_dir\(/,/^}$/' "$K_SRC" | grep -q 'return orig_fop ? nm_iterate_noted(file, file, ctx, orig_fop) : -ENOTDIR;' &&
     ok "driver: pass-through positions are noted, allocation failure falls back to a plain pass-through" || bad "driver: pass-through hands out positions it does not note"
 
+# --- driver: a failed inode or info allocation for a rule lookup is -ENOMEM (static check)
+awk '/^static struct dentry \*nm_materialize_rule\(/,/^}$/' "$K_SRC" > "$W/materialize"
+grep -q 'struct dentry \*res = ERR_PTR(-ENOMEM);' "$W/materialize" && ! grep -q 'ENODATA' "$W/materialize" &&
+    ok "driver: rule lookup reports a failed allocation as -ENOMEM" || bad "driver: rule lookup reports a failed allocation as another error"
+
 # --- nm with the three zig command lines of build() in .forgejo/module-ci.conf
 if have zig; then
     export ZIG_GLOBAL_CACHE_DIR="${TMPDIR:-$W}/nm-zig-cache" ZIG_LOCAL_CACHE_DIR="${TMPDIR:-$W}/nm-zig-cache"
