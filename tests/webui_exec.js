@@ -130,6 +130,31 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         if (got !== want) fail(`readExclusionsJson ${name}: ${got}, want ${want}`);
     }
 
+    // the safe-mode, dump-rules and isolated switches: a failed write is reported and the switch goes back
+    {
+        const els = {}, toastsOpt = [];
+        const sw = () => ({ checked: false, onchange: null, closest: () => null, style: {} });
+        for (const id of ['setting-safemode', 'setting-dumprule', 'setting-isolated']) els[`#${id} input`] = sw();
+        const doc = {
+            querySelector: (q) => els[q] || null,
+            getElementById: (id) => (id === 'setting-isolated-card' ? { dataset: {}, style: {} } : null),
+        };
+        const init = new Function('document', 'exec', 'showToast', 'translate', 'renderThemePicker', 'FILES', 'NM_BIN', 'MOD_DIR',
+            'setDumpNowVisible', 'writeExclusionsJson', 'loadModules', 'loadExclusions',
+            'let optionsInitialized;\n' + extract('initOptionsUI') + '\nreturn initOptionsUI;')(
+            doc, async () => ({ errno: 1, stdout: '', stderr: 'no space' }), (t) => toastsOpt.push(t), (k) => k, () => {},
+            { disable: '/d', dump_rules: '/r', isolated: '/i' }, '/nm', '/m', () => {}, async () => ({ errno: 0 }), () => {}, () => {});
+        init();
+        for (const q of Object.keys(els)) {
+            const input = els[q];
+            if (typeof input.onchange !== 'function') { fail(`${q}: no change handler`); continue; }
+            input.checked = true;
+            await input.onchange({ target: input });
+            if (input.checked !== false) fail(`${q}: failed write left the switch on`);
+        }
+        if (toastsOpt.filter((t) => t === 'save_failed').length !== 3) fail(`switch failures reported: ${JSON.stringify(toastsOpt)}`);
+    }
+
     // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language
     const lm = src.match(/await setAppLocale\((.+), false\);/);
     if (!lm) fail('start-up setAppLocale call not found');

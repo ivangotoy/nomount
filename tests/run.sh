@@ -352,6 +352,10 @@ done
 reset_state; old_module OLD; echo 'nomount 65536 0 - Live 0x0' > "$W/proc-modules"; export KSUD_EXISTS=1
 inst; rc=$?; unset KSUD_EXISTS
 [ "$rc" -eq 0 ] && [ ! -e "$I/bin/nmlock" ] && ok "customize.sh: zip's nm kept -> no bin/nmlock" || { bad "customize.sh nmlock without old nm (rc=$rc)"; cat "$W/inst.out"; }
+# an installed update clears the safe-mode flag (upstream d86631a)
+reset_state; old_module OLD; echo 'nomount 65536 0 - Live 0x0' > "$W/proc-modules"; touch "$D/disable"; export KSUD_EXISTS=1
+inst; rc=$?; unset KSUD_EXISTS
+[ "$rc" -eq 0 ] && [ ! -e "$D/disable" ] && ok "customize.sh: install clears the safe-mode flag" || { bad "customize.sh safe-mode flag (rc=$rc)"; cat "$W/inst.out"; }
 # boot locks through bin/nmlock when it is there
 reset_state; cp "$M/bin/nm" "$W/nm.new"; cp "$M/bin/nm" "$M/bin/nmlock"
 printf '#!/bin/sh\necho "$*" >> "$NM_STUB_LOG"\ncase $1 in --try-lock) exit 1 ;; version) echo 23 ;; esac\nexit 0\n' > "$M/bin/nm"
