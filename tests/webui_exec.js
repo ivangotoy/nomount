@@ -155,6 +155,24 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         if (toastsOpt.filter((t) => t === 'save_failed').length !== 3) fail(`switch failures reported: ${JSON.stringify(toastsOpt)}`);
     }
 
+    // isolated switch turned off while nm fails (no driver): the boot marker goes anyway (boot would turn it on
+    // again), the failure is reported, the switch stays off
+    {
+        const input = { checked: false, onchange: null, closest: () => null, style: {} }, toastsIso = [], cmdsIso = [];
+        const els = { '#setting-isolated input': input };
+        const doc = { querySelector: (q) => els[q] || null, getElementById: (id) => (id === 'setting-isolated-card' ? { dataset: {}, style: {} } : null) };
+        new Function('document', 'exec', 'showToast', 'translate', 'renderThemePicker', 'FILES', 'NM_BIN', 'MOD_DIR',
+            'setDumpNowVisible', 'writeExclusionsJson', 'loadModules', 'loadExclusions',
+            'let optionsInitialized;\n' + extract('initOptionsUI') + '\nreturn initOptionsUI;')(
+            doc, async (c) => { cmdsIso.push(c); return { errno: c.startsWith('/nm ') ? 1 : 0, stdout: '', stderr: '' }; },
+            (t) => toastsIso.push(t), (k) => k, () => {}, { disable: '/d', dump_rules: '/r', isolated: '/i' }, '/nm', '/m',
+            () => {}, async () => ({ errno: 0 }), () => {}, () => {})();
+        input.checked = false;
+        await input.onchange({ target: input });
+        if (!cmdsIso.includes('rm -f /i') || input.checked !== false || !toastsIso.includes('save_failed'))
+            fail(`isolated off with a failing nm: cmds=${JSON.stringify(cmdsIso)} checked=${input.checked} toasts=${toastsIso}`);
+    }
+
     // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language
     const lm = src.match(/await setAppLocale\((.+), false\);/);
     if (!lm) fail('start-up setAppLocale call not found');
