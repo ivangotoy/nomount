@@ -675,6 +675,7 @@ EOF
     build_link "symlinked module.zip" 'ln -s "$PWD/target" "$OUT/module.zip"' 'module.zip is not a regular file'
     build_link "symlinked desc" 'echo zip > "$OUT/module.zip"; ln -s "$PWD/target" "$OUT/desc"' 'desc is not a regular file'
     build_link "symlinked .ci-out" 'mv "$OUT" "$OUT.real"; ln -s "$OUT.real" "$OUT"; echo zip > "$OUT/module.zip"' 'is not a directory'
+    build_link "hard-linked desc" 'echo zip > "$OUT/module.zip"; ln "$PWD/target" "$OUT/desc"' 'desc is not a regular file'
 fi
 
 # --- release mode end to end against an offline fake forge: the versionCode it ships must exceed the one main's
