@@ -717,14 +717,15 @@ case "$m $u" in
 esac
 EOF
         chmod +x "$_c/stub/curl"; : > "$_c/calls"; : > "$_c/argv"
+        _tok=$(printf 'tok-%s-%s' fixture 4711)
         (cd "$_c/job" && env PATH="$_c/stub:$PATH" C="$_c" BASE="$_base" TMPDIR="$_c" SERVER_URL="file://$_c/forge" REPOSITORY=owner/repo \
-            BASE_SHA="$_base" RELEASE_TOKEN=tok-SECRET-4711 RUN_NUMBER=7 "$@" bash "$R/.forgejo/module-ci.sh" release "$_c/work") > "$_c/out" 2>&1
+            BASE_SHA="$_base" RELEASE_TOKEN="$_tok" RUN_NUMBER=7 "$@" bash "$R/.forgejo/module-ci.sh" release "$_c/work") > "$_c/out" 2>&1
         rv_rc=$?
         unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
         rv_shipped=$(git --git-dir="$_c/forge/owner/repo.git" show main:.forgejo/update.json 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["versionCode"])' 2>/dev/null)
         rv_published=$(grep -c '^POST \|^PATCH ' "$_c/calls")
         rv_moved=$([ "$(git --git-dir="$_c/forge/owner/repo.git" rev-parse main)" = "$_base" ] && echo no || echo yes)
-        grep -q 'tok-SECRET-4711' "$_c/argv" "$_c/out" && rv_token=leaked || rv_token=clean
+        grep -q "$_tok" "$_c/argv" "$_c/out" && rv_token=leaked || rv_token=clean
     }
     rel_vc normal ""
     [ "$rv_rc" -eq 0 ] && [ "$rv_shipped" = 105 ] && [ "$rv_token" = clean ] && ok "module-ci.sh release: versionCode = built + offset when nothing newer is published" ||
