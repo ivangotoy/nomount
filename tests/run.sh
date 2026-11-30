@@ -120,6 +120,9 @@ awk '/nm_get_nm_sop\(smp_load_acquire\(&dir->i_sb->s_op\)\)/ { g = NR } /iget5_l
 # a cached directory rule whose backing dir was deleted is dropped, as a file rule's is (static check)
 awk '/^static int nm_d_revalidate_common\(/,/^}$/' "$K_SRC" | grep -A2 'if (rule->flags & NM_FLAG_IS_DIR)' | grep -q 'nm_backing_gone(rule->r_path.dentry)' &&
     ok "driver: a directory rule with a deleted backing is looked up again" || bad "driver: a directory rule keeps serving a deleted backing dir"
+# a setattr of a virtual file never writes through a read-only backing mount or superblock (static check)
+awk '/^static int nm_setattr\(/,/^}$/' "$K_SRC" | awk '/MNT_READONLY/ && /sb_rdonly/ && /-EROFS/ { r = NR } /notify_change\(/ { n = NR } END { exit !(r && n && r < n) }' &&
+    ok "driver: setattr refuses a read-only backing" || bad "driver: setattr writes through a read-only backing"
 
 # --- nm with the three zig command lines of build() in .forgejo/module-ci.conf
 if have zig; then

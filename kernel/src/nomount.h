@@ -10,6 +10,7 @@
 #include <linux/rwsem.h>
 #include <linux/atomic.h>
 #include <linux/file.h>
+#include <linux/mount.h>
 #include <linux/magic.h>
 #include <linux/exportfs.h>
 #include <linux/key-type.h>
