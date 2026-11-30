@@ -123,6 +123,12 @@ awk '/^static int nm_d_revalidate_common\(/,/^}$/' "$K_SRC" | grep -A2 'if (rule
 # a setattr of a virtual file never writes through a read-only backing mount or superblock (static check)
 awk '/^static int nm_setattr\(/,/^}$/' "$K_SRC" | awk '/MNT_READONLY/ && /sb_rdonly/ && /-EROFS/ { r = NR } /notify_change\(/ { n = NR } END { exit !(r && n && r < n) }' &&
     ok "driver: setattr refuses a read-only backing" || bad "driver: setattr writes through a read-only backing"
+# a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
+# for a real directory: shared for iterate_shared, exclusive otherwise (static check)
+awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"
+grep -q 'inode_lock_shared(r_dir)' "$W/viterate" && grep -q 'inode_unlock_shared(r_dir)' "$W/viterate" &&
+    grep -q 'inode_lock(r_dir)' "$W/viterate" && grep -q 'inode_unlock(r_dir)' "$W/viterate" &&
+    ok "driver: a virtual directory lists its backing under the backing's lock" || bad "driver: a virtual directory lists its backing without the backing's lock"
 
 # --- nm with the three zig command lines of build() in .forgejo/module-ci.conf
 if have zig; then

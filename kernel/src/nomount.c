@@ -1018,9 +1018,16 @@ static int nm_dir_iterate_dir(struct file *file, struct dir_context *ctx)
 {
     struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
     struct file *real_file = file->private_data;
+    struct inode *r_dir = real_file ? file_inode(real_file) : NULL;
+    bool shared = real_file && real_file->f_op->iterate_shared;
+    int res;
 
     if (unlikely(!info)) return -ENODEV;
-    return nm_iterate_view(file, ctx, real_file ? real_file->f_op : NULL, info->dir_node, false, info->opaque);
+    /* iterate_dir() locked this inode only: the backing filesystem expects its own dir lock, taken as there */
+    if (r_dir) { if (shared) inode_lock_shared(r_dir); else inode_lock(r_dir); }
+    res = nm_iterate_view(file, ctx, real_file ? real_file->f_op : NULL, info->dir_node, false, info->opaque);
+    if (r_dir) { if (shared) inode_unlock_shared(r_dir); else inode_unlock(r_dir); }
+    return res;
 }
 
 static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
