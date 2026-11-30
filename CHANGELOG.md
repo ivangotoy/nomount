@@ -84,3 +84,10 @@ Notes:
 #### Thanks to everyone who kept testing, contributing and reporting through this one: @ZQZCC, @sohan-f, and the testers on the Telegram group 🫂
 
 **Full Changelog**: https://github.com/maxsteeel/nomount/compare/v2.3.0-720...v2.3.1
+
+### Fork fixes after v2.3.1-868
+- Also in this release: upstream's dev changes after v2.3.1-868. Installing an update clears a safe mode set in the WebUI; without a boot_id the bootloop guard uses the boot time from `/proc/stat`; the rules dump reports a missing driver instead of dumping nothing.
+- webui/: removing an exclusion saves the list first and reports a failed save; a failed read of the exclusion list is reported and no longer wipes the saved list; the safe-mode, dump-rules and isolated-UID switches, the module switch and skip button and the multi-select add report a failed write (switches go back) instead of showing the new state.
+- webui/: the failure toast of the clear buttons and the loading texts are translated (they showed `save_failed` and `loading`), and a text missing from a locale falls back to English; a chosen Algerian Arabic locale stays after a restart.
+- kernel/ (code changes, compiled for all eight GKI branches; not run on a device): a redirected name under `/sys` or a cgroup directory answers `-EOPNOTSUPP` instead of creating an inode that kernfs would later free as its own; a virtual directory reads its backing directory under that directory's lock; a cached directory rule whose backing directory was deleted is looked up again; `chmod`/`chown`/`truncate` of a virtual file return `-EROFS` for a read-only backing and no longer hand the virtual file to the backing filesystem; dentry ops that a renamed dentry still uses are kept until the filesystem is unmounted; a lookup that runs out of memory reports `-ENOMEM`.
+- CI: the build step also refuses hard links in its output directory.
