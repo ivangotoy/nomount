@@ -984,6 +984,8 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
     r_inode = d_backing_inode(info->r_path.dentry);
     /* notify_change() does not take the backing mount for writing: honour a read-only backing here */
     if ((info->r_path.mnt->mnt_flags & MNT_READONLY) || sb_rdonly(r_inode->i_sb)) return -EROFS;
+    /* ia_file is the virtual file, whose private_data is not the backing filesystem's (as ovl_setattr does) */
+    attr->ia_valid &= ~ATTR_FILE;
     inode_lock(r_inode);
     err = notify_change(IDMAP_CALL info->r_path.dentry, attr, NULL);
     inode_unlock(r_inode);

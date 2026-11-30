@@ -123,6 +123,9 @@ awk '/^static int nm_d_revalidate_common\(/,/^}$/' "$K_SRC" | grep -A2 'if (rule
 # a setattr of a virtual file never writes through a read-only backing mount or superblock (static check)
 awk '/^static int nm_setattr\(/,/^}$/' "$K_SRC" | awk '/MNT_READONLY/ && /sb_rdonly/ && /-EROFS/ { r = NR } /notify_change\(/ { n = NR } END { exit !(r && n && r < n) }' &&
     ok "driver: setattr refuses a read-only backing" || bad "driver: setattr writes through a read-only backing"
+# the virtual file is not the backing filesystem's file: an ftruncate's ATTR_FILE is not passed on (static check)
+awk '/^static int nm_setattr\(/,/^}$/' "$K_SRC" | awk '/attr->ia_valid &= ~ATTR_FILE;/ { c = NR } /notify_change\(/ { n = NR } END { exit !(c && n && c < n) }' &&
+    ok "driver: setattr does not hand the virtual file to the backing filesystem" || bad "driver: setattr hands the virtual file to the backing filesystem"
 # a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
 # for a real directory: shared for iterate_shared, exclusive otherwise (static check)
 awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"
