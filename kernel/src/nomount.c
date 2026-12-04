@@ -2318,6 +2318,30 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
 
 /*** Rule Operations ***/
 
+/* a rename between a virtual dir and its own backing on one mount deadlocks in the backing lookup of nm_dir_lookup
+ * (lock_rename holds both dirs): a directory rule whose backing is on the superblock of the nearest existing
+ * ancestor of its path, where the virtual dir lives, is refused */
+static int nm_check_dir_rule_sb(const char *v_path, u16 v_len, const struct nm_rule *rule)
+{
+    struct path host;
+    char *buf;
+    int len = v_len, err;
+
+    if (!(rule->flags & NM_FLAG_IS_DIR) || !rule->r_path.dentry) return 0;
+    if (!(buf = kmemdup_nul(v_path, v_len, GFP_KERNEL))) return -ENOMEM;
+    do {
+        while (len > 1 && buf[len - 1] != '/') len--;
+        if (len > 1) len--;
+        buf[len] = '\0';
+        err = kern_path(buf, LOOKUP_FOLLOW, &host);
+    } while (err && len > 1);
+    kfree(buf);
+    if (err) return 0;
+    err = host.dentry->d_sb == rule->r_path.dentry->d_sb ? -EXDEV : 0;
+    path_put(&host);
+    return err;
+}
+
 static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len, u16 r_len, u32 flags,
                               unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end)
 {
@@ -2354,6 +2378,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
     err = nm_prepare_rule(r_buf, flags, uid, uid_end, deny_start, deny_end, &new_rule);
     kfree(r_buf);
     if (err) return err;
+    if ((err = nm_check_dir_rule_sb(v_path, v_len, &new_rule))) goto out_rule;
 
     u32 hash = nm_name_hash(v_path, v_len);
     fresh = !(node = nm_find_node(v_path, v_len, hash));

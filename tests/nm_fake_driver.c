@@ -42,6 +42,9 @@ long nm_test_syscall(long nr, ...)
     }
     p->status = 0;
     switch (p->cmd) {
+    case 2: /* NM_CMD_ADD_RULE: NM_FAKE_ADD_ERRNO=<n> answers -n */
+        if (getenv("NM_FAKE_ADD_ERRNO")) p->status = -atoi(getenv("NM_FAKE_ADD_ERRNO"));
+        break;
     case 1: /* NM_CMD_GET_VERSION */
         memcpy(p->buffer, "23", 2);
         p->data_size = 2;

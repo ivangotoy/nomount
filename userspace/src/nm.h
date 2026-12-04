@@ -506,6 +506,9 @@ static noinline void nm_warn_loop(const char *path) {
 static int nm_flush_rules(struct nm_payload *p) {
     if (!p->data_size) return 0;
     int error = nm_send_payload(p);
+    if (error == -EXDEV && p->cmd == NM_CMD_ADD_RULE)
+        print_err_literal("nm: a directory rule was refused: its backing directory is on the same filesystem as its target"
+                          " (EXDEV); the rest of the batch was still processed\n");
     p->arg1 = p->data_size = 0;
     return error;
 }
