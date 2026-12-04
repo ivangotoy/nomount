@@ -159,6 +159,12 @@ awk '/^static struct file \*nm_open_backing_file\(/,/^}$/' "$K_SRC" | grep -q 'd
     awk '/^static int nm_fsync\(/,/^}$/' "$K_SRC" > "$W/fsync" && grep -q 'nm_open_backing_file(file)' "$W/fsync" &&
     grep -q 'tmp->f_op->fsync(tmp, start, end, datasync)' "$W/fsync" && grep -q 'fput(tmp);' "$W/fsync" && ! grep -q 'file_write_and_wait_range' "$W/fsync" &&
     ok "driver: fsync of a direct-read file runs the backing filesystem's fsync" || bad "driver: fsync of a direct-read file skips the backing filesystem's fsync"
+# an ioctl on a direct-read file (no backing file) failed with ENOTTY where a backed open forwards it to the backing
+# filesystem; both ioctl entries now forward it on a backing file opened for the call (static check)
+awk '/^static long nm_unlocked_ioctl\(/,/^}$/' "$K_SRC" > "$W/ioctl" && awk '/^static long nm_compat_ioctl\(/,/^}$/' "$K_SRC" > "$W/cioctl" &&
+    grep -q 'nm_open_backing_file(file)' "$W/ioctl" && grep -q 'unlocked_ioctl(real_file, cmd, arg)' "$W/ioctl" && grep -q 'fput(tmp);' "$W/ioctl" &&
+    grep -q 'nm_open_backing_file(file)' "$W/cioctl" && grep -q 'compat_ioctl(real_file, cmd, arg)' "$W/cioctl" && grep -q 'fput(tmp);' "$W/cioctl" &&
+    ok "driver: an ioctl on a direct-read file reaches the backing filesystem" || bad "driver: an ioctl on a direct-read file fails with ENOTTY"
 # a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
 # for a real directory: shared for iterate_shared, exclusive otherwise (static check)
 awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"
