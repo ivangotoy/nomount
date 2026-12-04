@@ -165,6 +165,11 @@ awk '/^static long nm_unlocked_ioctl\(/,/^}$/' "$K_SRC" > "$W/ioctl" && awk '/^s
     grep -q 'nm_open_backing_file(file)' "$W/ioctl" && grep -q 'unlocked_ioctl(real_file, cmd, arg)' "$W/ioctl" && grep -q 'fput(tmp);' "$W/ioctl" &&
     grep -q 'nm_open_backing_file(file)' "$W/cioctl" && grep -q 'compat_ioctl(real_file, cmd, arg)' "$W/cioctl" && grep -q 'fput(tmp);' "$W/cioctl" &&
     ok "driver: an ioctl on a direct-read file reaches the backing filesystem" || bad "driver: an ioctl on a direct-read file fails with ENOTTY"
+# a read with O_DIRECT set by fcntl after a direct-read open failed with EINVAL where a backed open reads directly
+# from the backing filesystem; it now reads on a backing file opened for the call (static check)
+awk '/^static ssize_t nm_read_iter\(/,/^}$/' "$K_SRC" > "$W/read" && grep -q 'nm_open_backing_file(file)' "$W/read" &&
+    grep -q 'tmp->f_op->read_iter(iocb, to)' "$W/read" && grep -q 'fput(tmp);' "$W/read" && ! grep -q 'IOCB_DIRECT)) return -EINVAL' "$W/read" &&
+    ok "driver: an O_DIRECT read on a direct-read file reads from the backing filesystem" || bad "driver: an O_DIRECT read on a direct-read file fails with EINVAL"
 # a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
 # for a real directory: shared for iterate_shared, exclusive otherwise (static check)
 awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"

@@ -925,6 +925,15 @@ static int nm_open(struct inode *inode, struct file *file)
     return 0;
 }
 
+/* a direct read has no backing file: a call that needs the backing filesystem's own file opens one, as nm_open does */
+static struct file *nm_open_backing_file(struct file *file)
+{
+    struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
+
+    if (!info || !info->r_path.dentry) return NULL;
+    return dentry_open(&info->r_path, file->f_flags & ~(O_CREAT | O_EXCL | O_NOCTTY), file->f_cred);
+}
+
 static int nm_release(struct inode *inode, struct file *file)
 {
     nm_rd_forget(file);
@@ -954,8 +963,21 @@ static ssize_t nm_read_iter(struct kiocb *iocb, struct iov_iter *to)
     ssize_t ret;
 
     if (!real_file) {
-        if (unlikely(iocb->ki_flags & IOCB_DIRECT)) return -EINVAL;
-        return generic_file_read_iter(iocb, to);
+        struct file *tmp;
+
+        if (likely(!(iocb->ki_flags & IOCB_DIRECT))) return generic_file_read_iter(iocb, to);
+        /* O_DIRECT set by fcntl after the open: the backing filesystem's direct read, on a backing file opened for the call */
+        if (!is_sync_kiocb(iocb)) return -EOPNOTSUPP;
+        tmp = nm_open_backing_file(file);
+        if (IS_ERR_OR_NULL(tmp)) return tmp ? PTR_ERR(tmp) : -EINVAL;
+        ret = -EINVAL;
+        if (tmp->f_op->read_iter) {
+            iocb->ki_filp = tmp;
+            ret = tmp->f_op->read_iter(iocb, to);
+            iocb->ki_filp = file;
+        }
+        fput(tmp);
+        return ret;
     }
     if (!real_file->f_op->read_iter) return -EINVAL;
     if (unlikely(!is_sync_kiocb(iocb) && (iocb->ki_flags & IOCB_DIRECT))) return -EOPNOTSUPP;
@@ -1013,15 +1035,6 @@ static int nm_mmap_prepare(struct vm_area_desc *desc)
     return ret;
 }
 #endif
-
-/* a direct read has no backing file: a call that needs the backing filesystem's own file opens one, as nm_open does */
-static struct file *nm_open_backing_file(struct file *file)
-{
-    struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
-
-    if (!info || !info->r_path.dentry) return NULL;
-    return dentry_open(&info->r_path, file->f_flags & ~(O_CREAT | O_EXCL | O_NOCTTY), file->f_cred);
-}
 
 static long nm_unlocked_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
