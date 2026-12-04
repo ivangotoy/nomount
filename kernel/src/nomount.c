@@ -1014,6 +1014,15 @@ static int nm_mmap_prepare(struct vm_area_desc *desc)
 }
 #endif
 
+/* a direct read has no backing file: a call that needs the backing filesystem's own file opens one, as nm_open does */
+static struct file *nm_open_backing_file(struct file *file)
+{
+    struct nm_inode_info *info = READ_ONCE(file_inode(file)->i_private);
+
+    if (!info || !info->r_path.dentry) return NULL;
+    return dentry_open(&info->r_path, file->f_flags & ~(O_CREAT | O_EXCL | O_NOCTTY), file->f_cred);
+}
+
 static long nm_unlocked_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct file *real_file = file->private_data;
@@ -1058,7 +1067,16 @@ static ssize_t nm_splice_write(struct pipe_inode_info *pipe, struct file *out,
 static int nm_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
     struct file *real_file = file->private_data;
-    if (!real_file) return file_write_and_wait_range(file, start, end);
+    if (!real_file) {
+        /* the backing filesystem's fsync, not only a page cache writeback: journal commit, device flush */
+        struct file *tmp = nm_open_backing_file(file);
+        int ret;
+
+        if (IS_ERR_OR_NULL(tmp)) return tmp ? PTR_ERR(tmp) : -EINVAL;
+        ret = tmp->f_op->fsync ? tmp->f_op->fsync(tmp, start, end, datasync) : -EINVAL;
+        fput(tmp);
+        return ret;
+    }
     if (!real_file->f_op->fsync) return -EINVAL;
     return real_file->f_op->fsync(real_file, start, end, datasync);
 }

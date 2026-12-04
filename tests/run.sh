@@ -153,6 +153,12 @@ awk '/^static bool nm_can_read_direct\(/,/^}$/' "$R/kernel/src/nomount.h" | awk 
 # the backing file counted from the wrong place; it gets the virtual position first (static check)
 awk '/^static loff_t nm_llseek\(/,/^}$/' "$K_SRC" | awk '/real_file->f_pos = file->f_pos;/ { s = NR } /vfs_llseek\(real_file/ { v = NR } END { exit !(s && v && s < v) }' &&
     ok "driver: lseek of a backed file counts SEEK_CUR from the virtual position" || bad "driver: lseek SEEK_CUR of a backed file uses the backing file's stale position"
+# fsync of a direct-read file (no backing file) only wrote back the shared page cache: the backing filesystem's own
+# fsync (journal commit, device flush) never ran; it now runs on a backing file opened for the call (static check)
+awk '/^static struct file \*nm_open_backing_file\(/,/^}$/' "$K_SRC" | grep -q 'dentry_open(&info->r_path, file->f_flags' &&
+    awk '/^static int nm_fsync\(/,/^}$/' "$K_SRC" > "$W/fsync" && grep -q 'nm_open_backing_file(file)' "$W/fsync" &&
+    grep -q 'tmp->f_op->fsync(tmp, start, end, datasync)' "$W/fsync" && grep -q 'fput(tmp);' "$W/fsync" && ! grep -q 'file_write_and_wait_range' "$W/fsync" &&
+    ok "driver: fsync of a direct-read file runs the backing filesystem's fsync" || bad "driver: fsync of a direct-read file skips the backing filesystem's fsync"
 # a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
 # for a real directory: shared for iterate_shared, exclusive otherwise (static check)
 awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"
