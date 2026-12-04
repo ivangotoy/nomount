@@ -911,7 +911,8 @@ static int nm_open(struct inode *inode, struct file *file)
 
     r_inode = d_backing_inode(info->r_path.dentry);
     /* a direct read runs on the virtual inode's mapping: only where that is the backing's own page cache */
-    if (r_inode && r_inode->i_nlink && !nm_own_mapping(inode) && nm_can_read_direct(inode, file, r_inode)) {
+    /* LSMs skip the S_PRIVATE virtual inode: without the backing open, read permission is checked on the backing inode */
+    if (r_inode && r_inode->i_nlink && !nm_own_mapping(inode) && nm_can_read_direct(inode, file, r_inode) && !nm_inode_permission(r_inode, MAY_READ)) {
         nm_sync_inode_size(inode, r_inode);
         file->private_data = NULL;
         return 0;
