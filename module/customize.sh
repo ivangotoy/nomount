@@ -194,6 +194,10 @@ else
     fi
     if try_load_ko "$MODPATH/lkm/nomount.ko"; then
       LOADED_FRESH=true
+      # the zip's nm back (one rename) when it talks to the restored driver: the old nm may lack newer commands
+      if [ -f "$MODPATH/bin/nmlock" ] && "$MODPATH/bin/nmlock" version >/dev/null 2>&1; then
+        mv "$MODPATH/bin/nmlock" "$MODPATH/bin/nm"
+      fi
     fi
   fi
 

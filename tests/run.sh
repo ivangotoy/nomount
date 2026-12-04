@@ -189,7 +189,7 @@ cat > "$M/bin/nm" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$NM_STUB_LOG"
 case $1 in --try-lock) [ -n "${NM_STUB_LOCK_BUSY:-}" ] && exit 1; exit 0 ;; esac
-case $1 in version) [ -n "${NM_STUB_NO_DRIVER:-}" ] && [ ! -e "$NM_STUB_LOG.loaded" ] && exit 1; echo 23; exit 0 ;; esac
+case $1 in version) [ -n "${NM_STUB_NO_DRIVER:-}" ] && [ ! -e "$NM_STUB_LOG.loaded" ] && exit 1; [ -n "${NM_STUB_OLD_PROTO:-}" ] && exit 1; echo 23; exit 0 ;; esac
 exit "${NM_STUB_RC:-0}"
 EOF
 printf '#!/bin/sh\necho "lkmloader $*" >> "$NM_STUB_LOG"\n[ -n "${LKM_RACE:-}" ] && { touch "$NM_STUB_LOG.loaded"; echo "lkmloader: File exists"; }\nexit 1\n' > "$M/lkm/lkmloader"
@@ -335,9 +335,17 @@ NM_STUB_NO_DRIVER=1 inst; rc=$?
     { bad "customize.sh old nm put back, nmlock (rc=$rc)"; cat "$W/inst.out"; }
 reset_state; old_module OLD; : > "$W/proc-modules"
 printf '#!/bin/sh\n# old nm\ncase $1 in version) [ -e "$NM_STUB_LOG.loaded" ] || exit 1; echo 23 ;; esac\nexit 0\n' > "$W/old/bin/nm"
-NM_STUB_NO_DRIVER=1 KSUD_OK=lkm/nomount.ko inst; rc=$?
-[ "$rc" -eq 0 ] && grep -q '# old nm' "$I/bin/nm" && cmp -s "$I/bin/nmlock" "$M/bin/nm" && ok "customize.sh: previous driver restored -> new nm kept as bin/nmlock" ||
+NM_STUB_NO_DRIVER=1 NM_STUB_OLD_PROTO=1 KSUD_OK=lkm/nomount.ko inst; rc=$?
+[ "$rc" -eq 0 ] && grep -q '# old nm' "$I/bin/nm" && cmp -s "$I/bin/nmlock" "$M/bin/nm" && ok "customize.sh: previous driver restored, only the old nm answers -> new nm kept as bin/nmlock" ||
     { bad "customize.sh previous driver restored, nmlock (rc=$rc)"; cat "$W/inst.out"; }
+# no driver running, new ko rejected, previous ko restored: the zip's nm stays when it talks to that driver (the old nm
+# may lack commands the boot scripts use, e.g. `nm module load`), as for a running driver
+reset_state; old_module OLD; : > "$W/proc-modules"
+printf '#!/bin/sh\n# old nm\ncase $1 in version) [ -e "$NM_STUB_LOG.loaded" ] || exit 1; echo 23 ;; esac\nexit 0\n' > "$W/old/bin/nm"
+NM_STUB_NO_DRIVER=1 KSUD_OK=lkm/nomount.ko inst; rc=$?
+[ "$rc" -eq 0 ] && [ "$(cat "$I/lkm/nomount.ko")" = OLD ] && cmp -s "$I/bin/nm" "$M/bin/nm" && [ ! -e "$I/bin/nmlock" ] &&
+    grep -q 'ready for injection' "$W/inst.out" && ok "customize.sh: previous driver restored, new nm answers -> new nm kept" ||
+    { bad "customize.sh previous driver restored + new nm answers (rc=$rc)"; cat "$W/inst.out"; }
 # bin/nmlock cannot be written: the previous nm must not be put back without it (boot would run unlocked)
 mkdir -p "$W/lockfail"
 printf '#!/bin/sh\ncase "$2" in */bin/nmlock) printf partial > "$2"; chmod 755 "$2"; echo "cp: write error: No space left on device" >&2; exit 1 ;; esac\nexec /bin/cp "$@"\n' > "$W/lockfail/cp"
