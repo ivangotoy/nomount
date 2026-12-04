@@ -170,6 +170,10 @@ awk '/^static long nm_unlocked_ioctl\(/,/^}$/' "$K_SRC" > "$W/ioctl" && awk '/^s
 awk '/^static ssize_t nm_read_iter\(/,/^}$/' "$K_SRC" > "$W/read" && grep -q 'nm_open_backing_file(file)' "$W/read" &&
     grep -q 'tmp->f_op->read_iter(iocb, to)' "$W/read" && grep -q 'fput(tmp);' "$W/read" && ! grep -q 'IOCB_DIRECT)) return -EINVAL' "$W/read" &&
     ok "driver: an O_DIRECT read on a direct-read file reads from the backing filesystem" || bad "driver: an O_DIRECT read on a direct-read file fails with EINVAL"
+# from 6.1 the kernel checks O_DIRECT against FMODE_CAN_ODIRECT after the open, which ext4/f2fs/tmpfs set in their own
+# open: open(O_DIRECT) of a redirected file failed with EINVAL there; the backing file's bit now carries over (static check)
+awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep -q 'if (real_file->f_mode & FMODE_CAN_ODIRECT) file->f_mode |= FMODE_CAN_ODIRECT;' &&
+    ok "driver: open with O_DIRECT of a redirected file works where the backing filesystem allows it" || bad "driver: open with O_DIRECT of a redirected file fails with EINVAL"
 # a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
 # for a real directory: shared for iterate_shared, exclusive otherwise (static check)
 awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"

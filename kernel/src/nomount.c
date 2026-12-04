@@ -919,6 +919,10 @@ static int nm_open(struct inode *inode, struct file *file)
 
     real_file = dentry_open(&info->r_path, (file->f_flags & ~(O_CREAT | O_EXCL | O_NOCTTY)), file->f_cred);
     if (IS_ERR(real_file)) return PTR_ERR(real_file);
+#ifdef FMODE_CAN_ODIRECT
+    /* O_DIRECT is checked against this file after the open: the backing filesystem sets the bit in its own open */
+    if (real_file->f_mode & FMODE_CAN_ODIRECT) file->f_mode |= FMODE_CAN_ODIRECT;
+#endif
 
     if (!S_ISDIR(inode->i_mode)) nm_sync_inode_size(inode, file_inode(real_file));
     file->private_data = real_file;
