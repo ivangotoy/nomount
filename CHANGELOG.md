@@ -42,7 +42,7 @@ The kernel also got another hot-path and lifetime pass. The wire protocol is sti
   - **Locks were reworked:** each stage takes a dedicated `.boot.flock` / `.lkm.flock` / `.inject.flock` through `nm --try-lock` (no `flock` binary), and the injection lock is held until the script exits. A killed stage can't leave a stale lock behind because the kernel releases the fd, and `metamount.sh` now aborts cleanly on `SIGINT`/`SIGTERM`.
   - The installer prefers `ksud insmod` / `apd insmod` when the root manager supports it, falling back to `lkmloader`, with clearer error messages.
   - `service.sh` logs failures when applying excluded UIDs and the isolated-UID flag instead of swallowing them.
-  - `boot-completed.sh` only clears the boot semaphore; the lock files are managed by the flock implementation.
+  - `boot-completed.sh` only clears the boot semaphore (and dumps the rules to logcat when rule dumping is on); the lock files are managed by the flock implementation.
 
 - webui/:
   - **Module listing is a single `nm module list --json` call.** No shell loop, no `find`, no per-file `sh`, no JSON stitching in JS: module cards, file counts, whiteout/opaque attribution and statuses all come from one native listing. It is up to 100x faster and stays correct with `.replace`/`.remove`, whiteouts and opaque dirs.
@@ -92,3 +92,12 @@ Notes:
 - kernel/: a redirected name under `/sys` or a cgroup directory answers `-EOPNOTSUPP` instead of creating an inode whose references kernfs never released; a virtual directory reads its backing directory under that directory's lock; a cached directory rule whose backing directory was deleted is looked up again; `chmod`/`chown`/`truncate` of a virtual file return `-EROFS` for a read-only backing and no longer hand the virtual file to the backing filesystem; the dentry ops NoMount gives real dentries are one copy per original table and filesystem, so a renamed dentry never uses freed ops and rule reloads do not keep per-directory copies; a lookup that runs out of memory reports `-ENOMEM`.
 - CI: the build step also refuses hard links in its output directory.
 - kernel/ (behaviour change): a redirected file whose backing lives on FUSE, tmpfs or overlayfs can no longer be mapped (`mmap` returns `-ENODEV`, so it cannot be executed or `dlopen`ed from there; `read`/`write` work as before) and no longer shares that filesystem's page cache: page-cache reads handed FUSE NoMount's file as its own and hit the missing `readpage` of tmpfs and overlayfs mappings.
+
+### Fork fixes after v2.3.1-903
+- Also in this release: upstream's dev changes after the previous fork release (a direct read path for read-only, ext4, f2fs, tmpfs/ramfs and unlocked encrypted backings, lseek/fsync/splice on it, one rule tree for files and directories, symlink-loop detection in the module scan), merged with the fork's kernel fixes.
+- kernel/: the direct read path is not used for fs-verity files (their backing file is opened, so verity checks every page read), for tmpfs backings, when the opener has no read permission on the backing file (the backing file's own open then decides), or for an open without `O_LARGEFILE` of a file over the non-LFS size limit.
+- kernel/: on a file read through the direct path, `fsync` runs the backing filesystem's fsync, ioctls reach the backing filesystem instead of failing with `ENOTTY`, and a read after `fcntl(F_SETFL, O_DIRECT)` reads directly from the backing filesystem instead of failing with `EINVAL`.
+- kernel/: `lseek(fd, off, SEEK_CUR)` on a redirected file opened with a backing file counts from the file's position.
+- kernel/: `open(O_DIRECT)` of a redirected file works where the backing filesystem allows it: from 6.1 for backings that allow it in their own open (ext4, f2fs, tmpfs on newer kernels), and on 5.10/5.15 for FUSE and overlayfs backings.
+- module/: when the installer puts the previous driver back, it keeps the new `nm` if that talks to the restored driver.
+- Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
