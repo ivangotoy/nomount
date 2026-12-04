@@ -149,6 +149,10 @@ awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep 'nm_can_read_direct(' | grep
 # a verity file's pages unverified into the shared page cache; verity files open the backing file (static check)
 awk '/^static bool nm_can_read_direct\(/,/^}$/' "$R/kernel/src/nomount.h" | awk '/IS_VERITY\(r_inode\)/ && /return false/ { v = NR } /s_magic/ { m = NR } END { exit !(v && m && v < m) }' &&
     ok "driver: no direct read of an fs-verity file" || bad "driver: direct read of an fs-verity file skips its verification"
+# reads and writes move the virtual file's position only: the backing file's f_pos is stale, so a SEEK_CUR answered by
+# the backing file counted from the wrong place; it gets the virtual position first (static check)
+awk '/^static loff_t nm_llseek\(/,/^}$/' "$K_SRC" | awk '/real_file->f_pos = file->f_pos;/ { s = NR } /vfs_llseek\(real_file/ { v = NR } END { exit !(s && v && s < v) }' &&
+    ok "driver: lseek of a backed file counts SEEK_CUR from the virtual position" || bad "driver: lseek SEEK_CUR of a backed file uses the backing file's stale position"
 # a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
 # for a real directory: shared for iterate_shared, exclusive otherwise (static check)
 awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"

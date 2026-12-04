@@ -937,7 +937,10 @@ static loff_t nm_llseek(struct file *file, loff_t offset, int whence)
 {
     struct file *real_file = file->private_data;
     if (real_file) {
-        loff_t ret = vfs_llseek(real_file, offset, whence);
+        loff_t ret;
+        /* reads and writes move this file's position only: SEEK_CUR counts from it */
+        real_file->f_pos = file->f_pos;
+        ret = vfs_llseek(real_file, offset, whence);
         if (ret >= 0) file->f_pos = real_file->f_pos;
         return ret;
     }
