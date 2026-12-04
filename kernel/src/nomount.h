@@ -481,6 +481,8 @@ static bool nm_can_read_direct(struct inode *inode, struct file *file, struct in
 {
     if (!S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
         return false;
+    /* the backing open's large-file check (EOVERFLOW): a direct read would skip it */
+    if (!(file->f_flags & O_LARGEFILE) && i_size_read(r_inode) > MAX_NON_LFS) return false;
     /* only an open loads the verity info that ext4/f2fs verify reads with: unopened, pages go unverified into the cache */
 #ifdef IS_VERITY
     if (IS_VERITY(r_inode)) return false;

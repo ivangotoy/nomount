@@ -183,6 +183,10 @@ awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep 'nm_can_read_direct(inode, f
 awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'inode->i_data.a_ops = &nm_odirect_aops;' &&
     grep -q 'nm_odirect_aops = { .direct_IO = nm_direct_IO }' "$K_SRC" &&
     ok "driver: open with O_DIRECT of a FUSE or overlayfs backed file works before FMODE_CAN_ODIRECT" || bad "driver: open with O_DIRECT of a FUSE or overlayfs backed file fails with EINVAL before FMODE_CAN_ODIRECT"
+# ext4/f2fs refuse an open without O_LARGEFILE of a file over the non-LFS limit (EOVERFLOW) in their own open, which a
+# direct-read open skipped; such an open is now backed, so that check decides (static check)
+awk '/^static bool nm_can_read_direct\(/,/^}$/' "$R/kernel/src/nomount.h" | grep -q 'if (!(file->f_flags & O_LARGEFILE) && i_size_read(r_inode) > MAX_NON_LFS) return false;' &&
+    ok "driver: a direct-read open keeps the backing filesystem's large-file check" || bad "driver: a direct-read open skips the backing filesystem's large-file check"
 # a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
 # for a real directory: shared for iterate_shared, exclusive otherwise (static check)
 awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"
