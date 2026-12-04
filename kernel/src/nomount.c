@@ -112,6 +112,12 @@ static bool nm_resolve_rule_from_node(struct nm_node *node, uid_t fsuid, struct 
 }
 
 /** Inode initialization **/
+#ifndef FMODE_CAN_ODIRECT
+/* only tested by an O_DIRECT open, never called: a file with its own mapping forwards reads and writes to its backing file */
+static ssize_t nm_direct_IO(struct kiocb *iocb, struct iov_iter *iter) { return -EINVAL; }
+static const struct address_space_operations nm_odirect_aops = { .direct_IO = nm_direct_IO };
+#endif
+
 static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *info, unsigned long v_ino)
 {
     struct inode *r_inode = info->r_path.dentry ? d_backing_inode(info->r_path.dentry) : NULL;
@@ -137,6 +143,11 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
     if (r_inode) {
         nm_sync_inode_times(inode, r_inode);
         if (!nm_backing_mapping_unsafe(r_inode->i_sb)) inode->i_mapping = r_inode->i_mapping;
+#ifndef FMODE_CAN_ODIRECT
+        /* an O_DIRECT open checks the virtual file's a_ops: its own mapping answers as the backing's does */
+        else if (S_ISREG(r_inode->i_mode) && r_inode->i_mapping->a_ops && r_inode->i_mapping->a_ops->direct_IO)
+            inode->i_data.a_ops = &nm_odirect_aops;
+#endif
     }
     inode->i_flags |= S_PRIVATE | S_NOATIME | S_NOCMTIME | S_NOSEC;
     if (!S_ISLNK(inode->i_mode)) inode->i_opflags |= IOP_NOFOLLOW;
