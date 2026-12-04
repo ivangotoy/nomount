@@ -636,6 +636,16 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
     done
     nm_split rule add --uid 1000 /a /b; rc=$?
     [ "$rc" -eq 0 ] && grep -q '^cmd=2 ' "$W/drv.log" && ok "nm rule add --uid 1000: sent" || bad "nm rule add --uid 1000 (rc=$rc)"
+    # a misspelled option of rule add/del was taken as a relative path (<cwd>/--whiteot -> /a); it is refused now
+    for a in add del; do
+        nm_split rule $a --whiteot /a; rc=$?
+        [ "$rc" -eq 1 ] && [ ! -s "$W/drv.log" ] && grep -q 'unknown option' "$W/nm.stderr" && ok "nm rule $a --whiteot: unknown option refused, nothing sent" ||
+            bad "nm rule $a --whiteot (rc=$rc) sent: $(cat "$W/drv.log") stderr: $(cat "$W/nm.stderr")"
+    done
+    nm_split rule add --whiteout /a; rc=$?; r1=$rc; nm_split rule add --opaque /a /b; rc=$?; r2=$rc
+    nm_split rule list --json; rc=$?; r3=$rc; nm_split rule list json; r4=$?; nm_split --help; r5=$?
+    [ "$r1$r2$r3$r4" = 0000 ] && [ "$r5" -eq 1 ] && grep -q 'Usage' "$W/nm.stdout" &&
+        ok "nm: --whiteout, --opaque, --json, json accepted; --help prints the usage" || bad "nm known options (rc $r1 $r2 $r3 $r4 help $r5)"
     nm_split rule add "/$(printf '%0300d' 0)" /b; rc=$?
     [ "$rc" -ne 0 ] && [ ! -s "$W/nm.stdout" ] && grep -q 'invalid path' "$W/nm.stderr" && ok "nm: invalid path goes to stderr" ||
         bad "nm invalid path (rc=$rc) stdout: $(cat "$W/nm.stdout")"

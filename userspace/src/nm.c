@@ -59,6 +59,10 @@ int main(int argc, char **argv) {
             else if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "json") == 0) { args.is_json = 1; }
             else if (strcmp(argv[i], "--whiteout") == 0) { args.is_whiteout = 1; }
             else if (strcmp(argv[i], "--opaque") == 0) { args.is_opaque = 1; }
+            else if (!strncmp(argv[i], "--", 2) && (args.action == ACTION_RULE_ADD || args.action == ACTION_RULE_DEL)) {
+                print_err_literal("nm: unknown option (a relative path starting with -- is written ./--name)\n");
+                goto do_exit;
+            }
             else { needs_cwd = 1; argv[p_count++] = argv[i]; }
         }
     }

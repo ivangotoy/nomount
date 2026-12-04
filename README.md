@@ -107,7 +107,7 @@ You can restrict any rule to specific User IDs or ranges. This is useful for inj
 | `--uid-range all` | A scoped rule for UIDs 0-4294967295. It is not the default: a rule added without any UID flag is the global fallback, used only for UIDs that no scoped rule of the same path matches, while `--uid-range all` is a scoped rule and wins over that fallback. |
 | `--uid-excluded <c>-<d>`| Leave the range out of the rule's `--uid` / `--uid-range` scope. The range must lie inside that scope and cannot start at 0, so "all UIDs except c-d" is `--uid-range all --uid-excluded <c>-<d>`. |
 
-*Note: You can combine these flags with `add` or `del` commands.*
+*Note: You can combine these flags with `add` or `del` commands. Any other `--` word there is refused as an unknown option; a relative path that starts with `--` is written `./--name`.*
 
 ### UID Exceptions (Isolation)
 Instead of scoping rules, you can globally isolate a UID so it sees the stock filesystem.

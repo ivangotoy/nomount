@@ -100,5 +100,6 @@ Notes:
 - kernel/: `lseek(fd, off, SEEK_CUR)` on a redirected file opened with a backing file counts from the file's position.
 - kernel/: `open(O_DIRECT)` of a redirected file works where the backing filesystem allows it: from 6.1 for backings that allow it in their own open (ext4, f2fs, tmpfs on newer kernels), and on 5.10/5.15 for FUSE and overlayfs backings.
 - module/: when the installer puts the previous driver back, it keeps the new `nm` if that talks to the restored driver.
+- nm (behaviour change): an unknown `--` option of `nm rule add` / `nm rule del` is refused with a message; before, it was taken as a relative path and a rule for `<cwd>/--option` was added or deleted.
 - Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
 - nm (behaviour change): `--uid 0`, `--uid-range 0` / `0-0` and an `--uid-excluded` range starting at 0 are refused with a message; before, uid 0 alone silently became the rule for all UIDs and an excluded `0` silently excluded nothing.
