@@ -626,6 +626,16 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
     nm_split rule add --uid abc /a /b; rc=$?
     [ "$rc" -eq 1 ] && [ ! -s "$W/nm.stdout" ] && grep -q 'invalid --uid' "$W/nm.stderr" && ok "nm: argument errors go to stderr" ||
         bad "nm argument error (rc=$rc) stdout: $(cat "$W/nm.stdout") stderr: $(cat "$W/nm.stderr")"
+    # uid range 0-0 is the driver's global rule: uid 0 alone is refused instead of silently becoming global,
+    # and an excluded range starting at 0 is refused instead of silently excluding nothing
+    for a in "--uid 0" "--uid-range 0" "--uid-range 0-0" "--uid-excluded 0"; do
+        # shellcheck disable=SC2086
+        nm_split rule add --uid-range all $a /a /b; rc=$?
+        [ "$rc" -eq 1 ] && [ ! -s "$W/drv.log" ] && grep -q 'uid 0' "$W/nm.stderr" && ok "nm rule add $a: refused, nothing sent" ||
+            bad "nm rule add $a (rc=$rc) sent: $(cat "$W/drv.log") stderr: $(cat "$W/nm.stderr")"
+    done
+    nm_split rule add --uid 1000 /a /b; rc=$?
+    [ "$rc" -eq 0 ] && grep -q '^cmd=2 ' "$W/drv.log" && ok "nm rule add --uid 1000: sent" || bad "nm rule add --uid 1000 (rc=$rc)"
     nm_split rule add "/$(printf '%0300d' 0)" /b; rc=$?
     [ "$rc" -ne 0 ] && [ ! -s "$W/nm.stdout" ] && grep -q 'invalid path' "$W/nm.stderr" && ok "nm: invalid path goes to stderr" ||
         bad "nm invalid path (rc=$rc) stdout: $(cat "$W/nm.stdout")"

@@ -32,6 +32,7 @@ int main(int argc, char **argv) {
                     print_err_literal("nm: invalid --uid value\n");
                     goto do_exit;
                 }
+                if (!uid) goto uid_zero;
                 args.target_uid = uid;
                 args.target_uid_end = uid;
             }
@@ -43,11 +44,15 @@ int main(int argc, char **argv) {
                 } else if (parse_uid_range(s, &args.target_uid, &args.target_uid_end)) {
                     print_err_literal("nm: invalid --uid-range value\n");
                     goto do_exit;
-                }
+                } else if (!args.target_uid_end) goto uid_zero;
             }
             else if (strcmp(argv[i], "--uid-excluded") == 0) {
                 if (i + 1 >= argc || parse_uid_range(argv[++i], &args.deny_start, &args.deny_end)) {
                     print_err_literal("nm: invalid --uid-excluded value\n");
+                    goto do_exit;
+                }
+                if (!args.deny_start) {
+                    print_err_literal("nm: --uid-excluded cannot start at uid 0\n");
                     goto do_exit;
                 }
             }
@@ -262,7 +267,8 @@ int main(int argc, char **argv) {
                 "  nm rule add [--uid <u> | --uid-range <a>-<b> | --uid-range all]\n"
                 "              [--uid-excluded <c>-<d>] <vpath> <rpath>\n"
                 "                                          Scope the rule to a UID set\n"
-                "                                          (default: applies to all UIDs)\n"
+                "                                          (default: applies to all UIDs;\n"
+                "                                          UID 0 alone is not a scope)\n"
                 "  nm rule del <virtual_path>              Delete a specific rule\n"
                 "  nm rule del [same UID options] <vpath>  Delete a rule matching the UID scope\n"
                 "  nm rule list [--json]                   List all active rules\n"
@@ -291,4 +297,8 @@ int main(int argc, char **argv) {
 
 do_exit:
     return exit_code;
+uid_zero:
+    /* the driver reads the range 0-0 as the rule for all UIDs */
+    print_err_literal("nm: uid 0 alone cannot be a rule scope (0-0 is the rule for all UIDs: give no --uid for it)\n");
+    return 1;
 }

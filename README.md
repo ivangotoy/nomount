@@ -102,10 +102,10 @@ The subsystem is controlled via the `nm` binary. The CLI uses a simple command s
 You can restrict any rule to specific User IDs or ranges. This is useful for injecting files only for certain apps, or bypassing redirection for anti-cheat processes.
 | Flag | Description |
 | --- | --- |
-| `--uid <id>` | Apply the rule only to a specific UID. |
+| `--uid <id>` | Apply the rule only to a specific UID. UID 0 alone (`--uid 0`, `--uid-range 0-0`) is refused: the driver reads 0-0 as the global rule. |
 | `--uid-range <a>-<b>` | Apply the rule to a range of UIDs. |
 | `--uid-range all` | A scoped rule for UIDs 0-4294967295. It is not the default: a rule added without any UID flag is the global fallback, used only for UIDs that no scoped rule of the same path matches, while `--uid-range all` is a scoped rule and wins over that fallback. |
-| `--uid-excluded <c>-<d>`| Leave the range out of the rule's `--uid` / `--uid-range` scope. The range must lie inside that scope, so "all UIDs except c-d" is `--uid-range all --uid-excluded <c>-<d>`. |
+| `--uid-excluded <c>-<d>`| Leave the range out of the rule's `--uid` / `--uid-range` scope. The range must lie inside that scope and cannot start at 0, so "all UIDs except c-d" is `--uid-range all --uid-excluded <c>-<d>`. |
 
 *Note: You can combine these flags with `add` or `del` commands.*
 
