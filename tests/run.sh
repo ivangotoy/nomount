@@ -145,6 +145,10 @@ awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'if (!nm_
 # its own empty mapping (tmpfs backing) opens the backing file instead (static check)
 awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep 'nm_can_read_direct(' | grep -q '!nm_own_mapping(inode)' &&
     ok "driver: no direct read through a virtual inode's own empty mapping" || bad "driver: direct read through a virtual inode's own empty mapping"
+# a direct read never opens the backing file, so fsverity_file_open() never loads the verity info: ext4/f2fs then read
+# a verity file's pages unverified into the shared page cache; verity files open the backing file (static check)
+awk '/^static bool nm_can_read_direct\(/,/^}$/' "$R/kernel/src/nomount.h" | awk '/IS_VERITY\(r_inode\)/ && /return false/ { v = NR } /s_magic/ { m = NR } END { exit !(v && m && v < m) }' &&
+    ok "driver: no direct read of an fs-verity file" || bad "driver: direct read of an fs-verity file skips its verification"
 # a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
 # for a real directory: shared for iterate_shared, exclusive otherwise (static check)
 awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"

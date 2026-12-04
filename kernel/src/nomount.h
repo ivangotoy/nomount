@@ -481,6 +481,10 @@ static bool nm_can_read_direct(struct inode *inode, struct file *file, struct in
 {
     if (!S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
         return false;
+    /* only an open loads the verity info that ext4/f2fs verify reads with: unopened, pages go unverified into the cache */
+#ifdef IS_VERITY
+    if (IS_VERITY(r_inode)) return false;
+#endif
 
     unsigned long m = r_inode->i_sb->s_magic;
     return m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC || m == SQUASHFS_MAGIC
