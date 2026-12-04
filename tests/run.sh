@@ -76,8 +76,9 @@ fi
 # --- lkmloader: make names the arm64 build lkmloader-aarch64, customize.sh moves bin/lkmloader-$ARCH_BIN (arm64)
 for f in "$R/.github/workflows/build.yml" "$R/.forgejo/module-ci.conf"; do
     if grep -q 'make TARGET=aarch64' "$f"; then
-        grep -q 'mv .*lkmloader-aarch64.* .*lkmloader-arm64' "$f" && ok "${f#"$R"/}: arm64 lkmloader renamed for customize.sh" ||
-            bad "${f#"$R"/}: lkmloader-aarch64 shipped, customize.sh expects lkmloader-arm64"
+        # exactly once: a second mv of the already renamed file fails the build step
+        [ "$(grep -c 'mv .*lkmloader-aarch64.* .*lkmloader-arm64' "$f")" -eq 1 ] && ok "${f#"$R"/}: arm64 lkmloader renamed once for customize.sh" ||
+            bad "${f#"$R"/}: lkmloader-aarch64 not renamed exactly once, customize.sh expects lkmloader-arm64"
     fi
 done
 grep -q 'mv "$MODPATH/bin/lkmloader-$ARCH_BIN"' "$R/module/customize.sh" && ok "customize.sh takes lkmloader-\$ARCH_BIN" || bad "customize.sh lkmloader name changed"
@@ -140,6 +141,10 @@ awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'if (!nm_
     grep -A6 '^static bool nm_backing_mapping_unsafe(' "$R/kernel/src/nomount.h" | grep -q 'case 0x65735546:' &&
     [ "$(grep -c 'if (nm_own_mapping(file_inode(desc->file))) return -ENODEV;\|if (nm_own_mapping(file_inode(file))) return -ENODEV;' "$K_SRC")" -eq 2 ] &&
     ok "driver: no backing mapping shared with FUSE, tmpfs or overlayfs, no mmap without it" || bad "driver: backing mapping shared with a filesystem that misuses the virtual file"
+# a direct read (no backing file) runs the page cache of the virtual inode's mapping: a virtual inode that kept
+# its own empty mapping (tmpfs backing) opens the backing file instead (static check)
+awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep 'nm_can_read_direct(' | grep -q '!nm_own_mapping(inode)' &&
+    ok "driver: no direct read through a virtual inode's own empty mapping" || bad "driver: direct read through a virtual inode's own empty mapping"
 # a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
 # for a real directory: shared for iterate_shared, exclusive otherwise (static check)
 awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"
