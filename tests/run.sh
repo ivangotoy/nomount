@@ -192,6 +192,11 @@ awk '/^static bool nm_can_read_direct\(/,/^}$/' "$R/kernel/src/nomount.h" | grep
 awk '/^static int nm_fileattr_get\(/,/^}$/' "$K_SRC" > "$W/fattr" && grep -q 'r_inode->i_op->fileattr_get(info->r_path.dentry, fa)' "$W/fattr" &&
     grep -q 'return -ENOIOCTLCMD;' "$W/fattr" && awk '/^static const struct inode_operations nm_file_iops/,/^};$/' "$K_SRC" | grep -q '\.fileattr_get = nm_fileattr_get,' &&
     ok "driver: lsattr of a redirected file reads the backing file's flags" || bad "driver: lsattr of a redirected file fails with ENOTTY"
+# FS_IOC_FIEMAP goes to the inode's fiemap, never to the file's ioctl: the extent map of a redirected file failed with
+# EOPNOTSUPP; the virtual inode asks the backing inode, as overlayfs does (static check)
+awk '/^static int nm_fiemap\(/,/^}$/' "$K_SRC" > "$W/fiemap" && grep -q 'r_inode->i_op->fiemap(r_inode, fieinfo, start, len)' "$W/fiemap" &&
+    grep -q 'return -EOPNOTSUPP;' "$W/fiemap" && awk '/^static const struct inode_operations nm_file_iops/,/^};$/' "$K_SRC" | grep -q '\.fiemap = nm_fiemap,' &&
+    ok "driver: the extent map of a redirected file is the backing file's" || bad "driver: the extent map of a redirected file fails with EOPNOTSUPP"
 # a rename between a virtual dir and its own backing on one mount deadlocks in the backing lookup (lock_rename holds
 # both): ADD_RULE refuses a directory rule whose backing is on the superblock of the nearest existing ancestor of
 # its path (where the virtual dir lives) with EXDEV, before any node is touched (static check)

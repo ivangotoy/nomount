@@ -1160,6 +1160,18 @@ static int nm_fileattr_get(struct dentry *dentry, struct fileattr *fa)
 }
 #endif
 
+/* FS_IOC_FIEMAP calls the inode's fiemap, never the file's ioctl: the backing inode maps its own extents (as ovl_fiemap) */
+static int nm_fiemap(struct inode *inode, struct fiemap_extent_info *fieinfo, u64 start, u64 len)
+{
+    struct nm_inode_info *info = inode->i_private;
+    struct inode *r_inode;
+
+    if (unlikely(!info) || !info->r_path.dentry) return -EOPNOTSUPP;
+    r_inode = d_backing_inode(info->r_path.dentry);
+    if (!r_inode->i_op->fiemap) return -EOPNOTSUPP;
+    return r_inode->i_op->fiemap(r_inode, fieinfo, start, len);
+}
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0) && !defined(NM_HAS_GETATTR_REQUEST_MASK)
 static int nm_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
 #else
@@ -1450,6 +1462,7 @@ static const struct inode_operations nm_file_iops = {
     .setattr = nm_setattr,
     .listxattr = nm_listxattr,
     .get_link = nm_get_link,
+    .fiemap = nm_fiemap,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
     .fileattr_get = nm_fileattr_get,
 #endif
