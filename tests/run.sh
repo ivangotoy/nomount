@@ -187,6 +187,11 @@ awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'inode->i
 # direct-read open skipped; such an open is now backed, so that check decides (static check)
 awk '/^static bool nm_can_read_direct\(/,/^}$/' "$R/kernel/src/nomount.h" | grep -q 'if (!(file->f_flags & O_LARGEFILE) && i_size_read(r_inode) > MAX_NON_LFS) return false;' &&
     ok "driver: a direct-read open keeps the backing filesystem's large-file check" || bad "driver: a direct-read open skips the backing filesystem's large-file check"
+# from 5.13 FS_IOC_GETFLAGS and FS_IOC_FSGETXATTR go to the inode's fileattr_get and no longer reach any ioctl of
+# ext4/f2fs: lsattr of a redirected file failed with ENOTTY; the virtual inode asks the backing inode (static check)
+awk '/^static int nm_fileattr_get\(/,/^}$/' "$K_SRC" > "$W/fattr" && grep -q 'r_inode->i_op->fileattr_get(info->r_path.dentry, fa)' "$W/fattr" &&
+    grep -q 'return -ENOIOCTLCMD;' "$W/fattr" && awk '/^static const struct inode_operations nm_file_iops/,/^};$/' "$K_SRC" | grep -q '\.fileattr_get = nm_fileattr_get,' &&
+    ok "driver: lsattr of a redirected file reads the backing file's flags" || bad "driver: lsattr of a redirected file fails with ENOTTY"
 # a rename between a virtual dir and its own backing on one mount deadlocks in the backing lookup (lock_rename holds
 # both): ADD_RULE refuses a directory rule whose backing is on the superblock of the nearest existing ancestor of
 # its path (where the virtual dir lives) with EXDEV, before any node is touched (static check)

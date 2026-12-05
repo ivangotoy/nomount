@@ -1142,6 +1142,24 @@ static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
     return r_inode->i_op->listxattr(info->r_path.dentry, buffer, size);
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+/* FS_IOC_GETFLAGS/FS_IOC_FSGETXATTR come here, not to the backing ioctl: answered by the backing inode, as stat is */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+static int nm_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
+#else
+static int nm_fileattr_get(struct dentry *dentry, struct fileattr *fa)
+#endif
+{
+    struct nm_inode_info *info = d_inode(dentry)->i_private;
+    struct inode *r_inode;
+
+    if (unlikely(!info) || !info->r_path.dentry) return -ENOIOCTLCMD;
+    r_inode = d_backing_inode(info->r_path.dentry);
+    if (!r_inode->i_op->fileattr_get) return -ENOIOCTLCMD;
+    return r_inode->i_op->fileattr_get(info->r_path.dentry, fa);
+}
+#endif
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0) && !defined(NM_HAS_GETATTR_REQUEST_MASK)
 static int nm_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
 #else
@@ -1432,6 +1450,9 @@ static const struct inode_operations nm_file_iops = {
     .setattr = nm_setattr,
     .listxattr = nm_listxattr,
     .get_link = nm_get_link,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+    .fileattr_get = nm_fileattr_get,
+#endif
 };
 
 static const struct file_operations nm_dir_fops = {
