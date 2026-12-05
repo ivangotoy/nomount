@@ -1418,7 +1418,8 @@ static int nm_xattr_set(const struct xattr_handler *handler, IDMAP_ARG struct de
 
         if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
         r_sb = d_backing_inode(info->r_path.dentry)->i_sb;
-        if (sb_rdonly(r_sb)) return -EROFS;
+        /* vfs_setxattr() does not take the backing mount for writing: honour a read-only backing here, as nm_setattr */
+        if ((info->r_path.mnt->mnt_flags & MNT_READONLY) || sb_rdonly(r_sb)) return -EROFS;
         full_name = xattr_full_name(handler, name);
         held = r_sb != inode->i_sb;
         if (held) sb_start_write(r_sb);

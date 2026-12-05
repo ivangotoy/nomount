@@ -205,6 +205,11 @@ awk '/^static long nm_fallocate\(/,/^}$/' "$K_SRC" > "$W/falloc" && grep -q 'if 
     grep -q 'IS_SWAPFILE(r_inode)) return -ETXTBSY;' "$W/falloc" && grep -q 'r_inode->i_sb->s_maxbytes) return -EFBIG;' "$W/falloc" && grep -q 'real_file->f_op->fallocate(real_file, mode, offset, len)' "$W/falloc" &&
     [ "$(grep -c '\.fallocate = nm_fallocate,' "$K_SRC")" -eq 2 ] &&
     ok "driver: fallocate of a redirected file reaches the backing file" || bad "driver: fallocate of a redirected file fails with EOPNOTSUPP"
+# vfs_setxattr/vfs_removexattr on the backing do not take its mount for writing (the caller took the virtual one):
+# an xattr change through a redirected file whose backing is on a read-only mount of a writable filesystem went
+# through; the proxy honours a read-only backing mount as nm_setattr does (static check)
+awk '/^static int nm_xattr_set\(/,/^}$/' "$K_SRC" | grep -q 'if ((info->r_path.mnt->mnt_flags & MNT_READONLY) || sb_rdonly(r_sb)) return -EROFS;' &&
+    ok "driver: an xattr change through a redirected file honours a read-only backing mount" || bad "driver: an xattr change through a redirected file writes through a read-only backing mount"
 # the VFS takes freeze protection on the virtual file's superblock only (file_start_write, mnt_want_write): a write,
 # splice, fallocate, setattr or xattr change forwarded to the backing filesystem ran while that filesystem could be
 # frozen; each now holds the backing superblock's protection around the backing call, once, and only where the
