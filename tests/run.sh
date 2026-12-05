@@ -205,6 +205,16 @@ awk '/^static long nm_fallocate\(/,/^}$/' "$K_SRC" > "$W/falloc" && grep -q 'if 
     grep -q 'IS_SWAPFILE(r_inode)) return -ETXTBSY;' "$W/falloc" && grep -q 'r_inode->i_sb->s_maxbytes) return -EFBIG;' "$W/falloc" && grep -q 'real_file->f_op->fallocate(real_file, mode, offset, len)' "$W/falloc" &&
     [ "$(grep -c '\.fallocate = nm_fallocate,' "$K_SRC")" -eq 2 ] &&
     ok "driver: fallocate of a redirected file reaches the backing file" || bad "driver: fallocate of a redirected file fails with EOPNOTSUPP"
+# vfs_rename dispatches on the old directory: a rename from a directory the driver does not hook onto a virtual name,
+# or an exchange with one, handed the virtual inode to the real filesystem's rename (on-disk writes for an inode that
+# is not its own), and a rename between a virtual file and its backing locked both inodes before the hooked rename
+# refused it (against setattr's virtual-then-backing order). may_delete refuses a dentry marked DCACHE_NFSFS_RENAMED
+# for source, target and exchange partner before any inode lock: every positive virtual dentry carries it (static check)
+awk '/^static void nm_mark_virtual_dentry\(/,/^}$/' "$K_SRC" > "$W/vmark" && grep -q 'spin_lock(&dentry->d_lock);' "$W/vmark" &&
+    grep -q 'nm_inode_is_virtual(dentry->d_inode)) dentry->d_flags |= DCACHE_NFSFS_RENAMED;' "$W/vmark" &&
+    awk '/^static struct dentry \*nm_materialize_rule\(/,/^}$/' "$K_SRC" | grep -q 'nm_mark_virtual_dentry(res ? res : dentry);' &&
+    [ "$(grep -c 'DCACHE_NFSFS_RENAMED' "$K_SRC")" -eq 1 ] &&
+    ok "driver: no rename or exchange reaches a virtual inode (refused before any inode lock)" || bad "driver: a rename can hand a virtual inode to the real filesystem or lock it against setattr's order"
 # a rename between a virtual dir and its own backing on one mount deadlocks in the backing lookup (lock_rename holds
 # both): ADD_RULE refuses a directory rule whose backing is on the superblock of the nearest existing ancestor of
 # its path (where the virtual dir lives) with EXDEV, before any node is touched (static check)

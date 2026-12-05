@@ -437,6 +437,17 @@ static void nm_refresh_binding(struct inode *inode, const struct path *path)
     else path_put(path);
 }
 
+/* vfs_rename dispatches on the old directory, which may be one the driver never hooked, and locks source and target
+ * before that rename runs: may_delete refuses this flag for source, target and exchange partner before any inode lock,
+ * so a virtual inode never reaches a real filesystem's rename (only NFS, AFS and btrfs set or read it, on their own
+ * dentries). Positive virtual dentries only: a negative whiteout dentry may later hold a real file. */
+static void nm_mark_virtual_dentry(struct dentry *dentry)
+{
+    spin_lock(&dentry->d_lock);
+    if (dentry->d_inode && nm_inode_is_virtual(dentry->d_inode)) dentry->d_flags |= DCACHE_NFSFS_RENAMED;
+    spin_unlock(&dentry->d_lock);
+}
+
 /** Rule materialization **/
 static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dentry, struct nm_rule_info *rule_info, unsigned int flags)
 {
@@ -470,8 +481,10 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
         nm_refresh_binding(inode, &rule_info->r_path);
     }
     res = d_splice_alias(inode, dentry);
-    if (!IS_ERR(res))
+    if (!IS_ERR(res)) {
         nm_hijack_dentry_ops(dir, res ? res : dentry, true);
+        nm_mark_virtual_dentry(res ? res : dentry);
+    }
     if (info) return res;
     goto out;
 
