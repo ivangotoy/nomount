@@ -212,6 +212,13 @@ awk '/^static int nm_check_dir_rule_sb\(/,/^}$/' "$K_SRC" > "$W/dirsb" && grep -
     grep -q 'host.dentry->d_sb == rule->r_path.dentry->d_sb ? -EXDEV : 0' "$W/dirsb" &&
     awk '/^static int nm_add_rule_locked\(/,/^}$/' "$K_SRC" | awk '/err = nm_prepare_rule\(/ { p = NR } /nm_check_dir_rule_sb\(v_path, v_len, &new_rule\)/ { c = NR } /nm_find_node\(/ { f = NR } END { exit !(p && c && f && p < c && c < f) }' &&
     ok "driver: a directory rule backed on the target's own filesystem is refused (EXDEV)" || bad "driver: a directory rule backed on the target's own filesystem is accepted"
+# a file rule backed on the target's own filesystem: chmod/truncate of the virtual file locks the virtual inode, then
+# the backing inode (nm_setattr), while a rename between the two locks them by address before the hooked rename
+# refuses it, so the two can deadlock; ADD_RULE refuses file rules there with EXDEV as it does directory rules
+# (only a whiteout, which has no backing, is exempt) (static check)
+awk '/^static int nm_check_dir_rule_sb\(/,/^}$/' "$K_SRC" > "$W/filesb" && grep -q 'if (!rule->r_path.dentry) return 0;' "$W/filesb" &&
+    ! grep -q 'NM_FLAG_IS_DIR' "$W/filesb" && grep -q 'nm: a rule was refused: its backing is on the same filesystem as its target' "$R/userspace/src/nm.h" &&
+    ok "driver: a file rule backed on the target's own filesystem is refused (EXDEV)" || bad "driver: a file rule backed on the target's own filesystem is accepted (setattr/rename lock inversion)"
 # a virtual directory lists its backing directory under that directory's lock, the lock iterate_dir() takes
 # for a real directory: shared for iterate_shared, exclusive otherwise (static check)
 awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"
@@ -671,7 +678,7 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
     nm_split rule list --json; rc=$?; r3=$rc; nm_split rule list json; r4=$?; nm_split --help; r5=$?
     [ "$r1$r2$r3$r4" = 0000 ] && [ "$r5" -eq 1 ] && grep -q 'Usage' "$W/nm.stdout" &&
         ok "nm: --whiteout, --opaque, --json, json accepted; --help prints the usage" || bad "nm known options (rc $r1 $r2 $r3 $r4 help $r5)"
-    # the driver refuses a directory rule whose backing is on the target's filesystem with EXDEV: nm says why
+    # the driver refuses a rule whose backing is on the target's filesystem with EXDEV: nm says why
     mkdir -p "$W/fmod/etc/nm-fake-dir" && : > "$W/fmod/etc/nm-fake-dir/f"
     export NM_FAKE_ADD_ERRNO=18
     nm_split rule add /a /b; r1=$?; cp "$W/nm.stderr" "$W/exdev.add"
@@ -680,7 +687,7 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
     unset NM_FAKE_ADD_ERRNO
     [ "$r1" -eq 1 ] && grep -q 'same filesystem' "$W/exdev.add" && [ "$r2" -eq 1 ] && grep -q 'same filesystem' "$W/exdev.mod" &&
         grep -q 'errno 18' "$W/exdev.mod" && grep -q '^nm_load_status=1$' "$W/exdev.mod" && [ "$r3" -eq 0 ] && ! grep -q 'same filesystem' "$W/nm.stderr" &&
-        ok "nm: a directory rule refused with EXDEV is explained (rule add, module load keeps errno and nm_load_status=1)" ||
+        ok "nm: a rule refused with EXDEV is explained (rule add, module load keeps errno and nm_load_status=1)" ||
         bad "nm EXDEV (rc $r1 $r2 $r3): $(cat "$W/exdev.add" "$W/exdev.mod")"
     nm_split rule add "/$(printf '%0300d' 0)" /b; rc=$?
     [ "$rc" -ne 0 ] && [ ! -s "$W/nm.stdout" ] && grep -q 'invalid path' "$W/nm.stderr" && ok "nm: invalid path goes to stderr" ||

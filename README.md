@@ -90,7 +90,7 @@ The subsystem is controlled via the `nm` binary. The CLI uses a simple command s
 ### Rule Commands
 | Command | Description |
 | --- | --- |
-| `nm rule add <vpath> <rpath>` | Inject `rpath` file/directory at `vpath`. A directory `rpath` on the same filesystem as the place it is injected into is refused (`EXDEV`): a rename between the two would deadlock. |
+| `nm rule add <vpath> <rpath>` | Inject `rpath` file/directory at `vpath`. An `rpath` on the same filesystem as the place it is injected into is refused (`EXDEV`): a rename between the two would deadlock. |
 | `nm rule add --whiteout <vpath>` | Hide the file/directory at `vpath` (whiteout). |
 | `nm rule add --opaque <vdir> <rdir>` | Hide the original contents of `vdir` and use `rdir` as the new base. |
 | `nm rule del <vpath>` | Remove a specific injection rule. |

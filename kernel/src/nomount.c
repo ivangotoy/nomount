@@ -2376,15 +2376,16 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
 /*** Rule Operations ***/
 
 /* a rename between a virtual dir and its own backing on one mount deadlocks in the backing lookup of nm_dir_lookup
- * (lock_rename holds both dirs): a directory rule whose backing is on the superblock of the nearest existing
- * ancestor of its path, where the virtual dir lives, is refused */
+ * (lock_rename holds both dirs), and a rename between a virtual file and its own backing locks both inodes by address
+ * against nm_setattr's virtual-then-backing order: a rule whose backing is on the superblock of the nearest existing
+ * ancestor of its path, where the virtual inode lives, is refused */
 static int nm_check_dir_rule_sb(const char *v_path, u16 v_len, const struct nm_rule *rule)
 {
     struct path host;
     char *buf;
     int len = v_len, err;
 
-    if (!(rule->flags & NM_FLAG_IS_DIR) || !rule->r_path.dentry) return 0;
+    if (!rule->r_path.dentry) return 0;
     if (!(buf = kmemdup_nul(v_path, v_len, GFP_KERNEL))) return -ENOMEM;
     do {
         while (len > 1 && buf[len - 1] != '/') len--;
