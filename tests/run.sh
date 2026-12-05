@@ -242,6 +242,15 @@ done
 awk '/^static ssize_t nm_write_iter\(/,/^}$/' "$K_SRC" > "$W/nowait" && grep -q 'if (held && (iocb->ki_flags & IOCB_NOWAIT)) {' "$W/nowait" &&
     grep -q 'if (!file_start_write_trylock(real_file)) return -EAGAIN;' "$W/nowait" &&
     ok "driver: a NOWAIT write through a redirected file never waits for a frozen backing filesystem" || bad "driver: a NOWAIT write through a redirected file waits for a frozen backing filesystem"
+# a shared writable mapping of a redirected file dirtied the backing page cache through generic_file_vm_ops, never
+# through the backing filesystem's page_mkwrite: ext4 drops pages without buffers at writeback, f2fs pages without a
+# block. Both mmap hooks refuse PROT_WRITE on a shared mapping and drop VM_MAYWRITE so mprotect cannot add it; the
+# vma keeps the virtual file, so the backing path never shows in /proc maps (static check)
+awk '/^static int nm_mmap\(/,/^}$/' "$K_SRC" > "$W/mmap" && grep -q 'if (vma->vm_flags & VM_WRITE) return -EACCES;' "$W/mmap" &&
+    grep -q 'vm_flags_clear(vma, VM_MAYWRITE);' "$W/mmap" && grep -q 'vma->vm_flags &= ~VM_MAYWRITE;' "$W/mmap" &&
+    awk '/^static int nm_mmap_prepare\(/,/^}$/' "$K_SRC" > "$W/mmapp" && grep -q 'if (desc->vm_flags & VM_WRITE) return -EACCES;' "$W/mmapp" &&
+    grep -q 'desc->vm_flags &= ~VM_MAYWRITE;' "$W/mmapp" && ! cat "$K_SRC" "$R"/kernel/src/*.h | grep -q 'vma_set_file\|vm_file =' &&
+    ok "driver: a shared mapping of a redirected file is read-only and keeps the virtual file" || bad "driver: a shared mapping of a redirected file can be written past the backing filesystem's page_mkwrite"
 # a rename between a virtual dir and its own backing on one mount deadlocks in the backing lookup (lock_rename holds
 # both): ADD_RULE refuses a directory rule whose backing is on the superblock of the nearest existing ancestor of
 # its path (where the virtual dir lives) with EXDEV, before any node is touched (static check)

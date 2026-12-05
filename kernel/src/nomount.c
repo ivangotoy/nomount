@@ -1043,10 +1043,21 @@ static inline void nm_clear_inode_private(struct inode *inode)
     }
 }
 
+/* a shared mapping of the virtual file dirties the backing page cache through generic_file_vm_ops, never through the
+ * backing filesystem's page_mkwrite: ext4 then drops pages without buffers and f2fs pages without a block at writeback.
+ * The vma keeps the virtual file (the backing path never shows in /proc maps), so a shared mapping is read-only */
 static int nm_mmap(struct file *file, struct vm_area_struct *vma)
 {
     int ret;
     if (nm_own_mapping(file_inode(file))) return -ENODEV;
+    if (vma->vm_flags & VM_SHARED) {
+        if (vma->vm_flags & VM_WRITE) return -EACCES;
+#ifdef NM_HAS_VM_FLAGS_CLEAR
+        vm_flags_clear(vma, VM_MAYWRITE);
+#else
+        vma->vm_flags &= ~VM_MAYWRITE;
+#endif
+    }
     ret = generic_file_mmap(file, vma);
     if (!ret) nm_clear_inode_private(file_inode(file));
     return ret;
@@ -1057,6 +1068,10 @@ static int nm_mmap_prepare(struct vm_area_desc *desc)
 {
     int ret;
     if (nm_own_mapping(file_inode(desc->file))) return -ENODEV;
+    if (desc->vm_flags & VM_SHARED) {
+        if (desc->vm_flags & VM_WRITE) return -EACCES;
+        desc->vm_flags &= ~VM_MAYWRITE;
+    }
     ret = generic_file_mmap_prepare(desc);
     if (!ret) nm_clear_inode_private(file_inode(desc->file));
     return ret;

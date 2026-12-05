@@ -28,3 +28,8 @@ endif
 ifeq ($(shell grep -qE 'vfs_getattr_nosec([^;]*,){3}' $(srctree)/include/linux/fs.h 2>/dev/null && echo 1 || echo 0),1)
 ccflags-y += -DNM_HAS_GETATTR_REQUEST_MASK
 endif
+
+# vm_flags became read-only behind vm_flags_clear() in 6.3; some older kernels backport it.
+ifeq ($(shell grep -qE 'static inline void vm_flags_clear[[:punct:]]struct vm_area_struct' $(srctree)/include/linux/mm.h 2>/dev/null && echo 1 || echo 0),1)
+ccflags-y += -DNM_HAS_VM_FLAGS_CLEAR
+endif
