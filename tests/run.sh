@@ -197,6 +197,11 @@ awk '/^static int nm_fileattr_get\(/,/^}$/' "$K_SRC" > "$W/fattr" && grep -q 'r_
 awk '/^static int nm_fiemap\(/,/^}$/' "$K_SRC" > "$W/fiemap" && grep -q 'r_inode->i_op->fiemap(r_inode, fieinfo, start, len)' "$W/fiemap" &&
     grep -q 'return -EOPNOTSUPP;' "$W/fiemap" && awk '/^static const struct inode_operations nm_file_iops/,/^};$/' "$K_SRC" | grep -q '\.fiemap = nm_fiemap,' &&
     ok "driver: the extent map of a redirected file is the backing file's" || bad "driver: the extent map of a redirected file fails with EOPNOTSUPP"
+# a redirected directory had neither: lsattr -d failed with ENOTTY from 5.13 and FIEMAP with EOPNOTSUPP; its virtual
+# inode asks the backing directory as a redirected file does (static check)
+awk '/^static const struct inode_operations nm_dir_iops/,/^};$/' "$K_SRC" > "$W/diriops" && grep -q '\.fiemap = nm_fiemap,' "$W/diriops" &&
+    grep -q '\.fileattr_get = nm_fileattr_get,' "$W/diriops" &&
+    ok "driver: lsattr -d and the extent map of a redirected directory are the backing directory's" || bad "driver: lsattr -d or the extent map of a redirected directory fails"
 # a redirected file open for writing forwards writes to the backing file but had no fallocate: EOPNOTSUPP; it now
 # forwards fallocate too, after the append-only, immutable, swapfile and size checks vfs_fallocate made on the virtual
 # inode are repeated on the backing inode, and never without a backing file (direct read) (static check)

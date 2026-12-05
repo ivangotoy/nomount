@@ -1541,6 +1541,10 @@ static const struct inode_operations nm_dir_iops = {
     .getattr = nm_getattr,
     .setattr = nm_setattr,
     .listxattr = nm_listxattr,
+    .fiemap = nm_fiemap,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+    .fileattr_get = nm_fileattr_get,
+#endif
 };
 
 /* --- Hijacking Management --- */
