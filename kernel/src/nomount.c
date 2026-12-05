@@ -1006,17 +1006,24 @@ static ssize_t nm_read_iter(struct kiocb *iocb, struct iov_iter *to)
     return ret;
 }
 
+/* the VFS takes freeze protection on the virtual file's superblock only (file_start_write, mnt_want_write): a call that
+ * writes through the backing filesystem also holds the backing superblock's, as overlayfs does for its upper layer;
+ * never twice on one superblock, and a rule's backing is never a virtual inode (nm_prepare_rule) */
 static ssize_t nm_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
     struct file *file = iocb->ki_filp;
     struct file *real_file = file->private_data;
     ssize_t ret;
+    bool held;
     if (!real_file || !real_file->f_op->write_iter) return -EINVAL;
     if (unlikely(!is_sync_kiocb(iocb) && (iocb->ki_flags & IOCB_DIRECT))) return -EOPNOTSUPP;
 
+    held = file_inode(real_file)->i_sb != file_inode(file)->i_sb;
+    if (held) file_start_write(real_file);
     iocb->ki_filp = real_file;
     ret = real_file->f_op->write_iter(iocb, from);
     iocb->ki_filp = file;
+    if (held) file_end_write(real_file);
     if (ret > 0) nm_sync_inode_size(file_inode(file), file_inode(real_file));
 
     return ret;
@@ -1107,9 +1114,15 @@ static ssize_t nm_splice_write(struct pipe_inode_info *pipe, struct file *out,
                                loff_t *ppos, size_t len, unsigned int flags)
 {
     struct file *real_file = out->private_data;
+    ssize_t ret;
+    bool held;
     if (!real_file) return 0;
     if (!real_file->f_op->splice_write) return -EINVAL;
-    return real_file->f_op->splice_write(pipe, real_file, ppos, len, flags);
+    held = file_inode(real_file)->i_sb != file_inode(out)->i_sb;
+    if (held) file_start_write(real_file);
+    ret = real_file->f_op->splice_write(pipe, real_file, ppos, len, flags);
+    if (held) file_end_write(real_file);
+    return ret;
 }
 
 static int nm_fsync(struct file *file, loff_t start, loff_t end, int datasync)
@@ -1135,6 +1148,7 @@ static long nm_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
     struct file *real_file = file->private_data;
     struct inode *r_inode;
     long ret;
+    bool held;
 
     if (!real_file) return -EOPNOTSUPP;
     r_inode = file_inode(real_file);
@@ -1144,7 +1158,10 @@ static long nm_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
     /* vfs_fallocate ruled out a wrap through zero, against the virtual inode's superblock */
     if (offset + len > r_inode->i_sb->s_maxbytes) return -EFBIG;
     if (!real_file->f_op->fallocate) return -EOPNOTSUPP;
+    held = r_inode->i_sb != file_inode(file)->i_sb;
+    if (held) file_start_write(real_file);
     ret = real_file->f_op->fallocate(real_file, mode, offset, len);
+    if (held) file_end_write(real_file);
     if (!ret) nm_sync_inode_size(file_inode(file), r_inode);
     return ret;
 }
@@ -1234,7 +1251,9 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
     struct inode *v_inode = d_inode(dentry);
     struct nm_inode_info *info = v_inode->i_private;
     struct inode *r_inode;
+    struct super_block *r_sb;
     int err;
+    bool held;
 
     if (unlikely(!info)) return -EIO;
     if (!info->r_path.dentry) return 0;
@@ -1244,9 +1263,13 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
     if ((info->r_path.mnt->mnt_flags & MNT_READONLY) || sb_rdonly(r_inode->i_sb)) return -EROFS;
     /* ia_file is the virtual file, whose private_data is not the backing filesystem's (as ovl_setattr does) */
     attr->ia_valid &= ~ATTR_FILE;
+    r_sb = r_inode->i_sb;
+    held = r_sb != v_inode->i_sb;
+    if (held) sb_start_write(r_sb);
     inode_lock(r_inode);
     err = notify_change(IDMAP_CALL info->r_path.dentry, attr, NULL);
     inode_unlock(r_inode);
+    if (held) sb_end_write(r_sb);
 
     if (likely(!err)) {
         if (attr->ia_valid & ATTR_SIZE) i_size_write(v_inode, i_size_read(r_inode));
@@ -1388,14 +1411,23 @@ static int nm_xattr_set(const struct xattr_handler *handler, IDMAP_ARG struct de
     struct nm_xattr_proxy *proxy = container_of(handler, struct nm_xattr_proxy, fake);
     if (nm_inode_is_virtual(inode)) {
         struct nm_inode_info *info = inode->i_private;
+        struct super_block *r_sb;
         const char *full_name;
+        int err;
+        bool held;
 
         if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
-        if (sb_rdonly(d_backing_inode(info->r_path.dentry)->i_sb)) return -EROFS;
+        r_sb = d_backing_inode(info->r_path.dentry)->i_sb;
+        if (sb_rdonly(r_sb)) return -EROFS;
         full_name = xattr_full_name(handler, name);
+        held = r_sb != inode->i_sb;
+        if (held) sb_start_write(r_sb);
         if (buffer)
-            return vfs_setxattr(IDMAP_PATH(info->r_path) info->r_path.dentry, full_name, buffer, size, flags);
-        return vfs_removexattr(IDMAP_PATH(info->r_path) info->r_path.dentry, full_name);
+            err = vfs_setxattr(IDMAP_PATH(info->r_path) info->r_path.dentry, full_name, buffer, size, flags);
+        else
+            err = vfs_removexattr(IDMAP_PATH(info->r_path) info->r_path.dentry, full_name);
+        if (held) sb_end_write(r_sb);
+        return err;
     }
     return proxy->orig->set(proxy->orig, IDMAP_CALL dentry, inode, name, buffer, size, flags);
 }

@@ -205,6 +205,21 @@ awk '/^static long nm_fallocate\(/,/^}$/' "$K_SRC" > "$W/falloc" && grep -q 'if 
     grep -q 'IS_SWAPFILE(r_inode)) return -ETXTBSY;' "$W/falloc" && grep -q 'r_inode->i_sb->s_maxbytes) return -EFBIG;' "$W/falloc" && grep -q 'real_file->f_op->fallocate(real_file, mode, offset, len)' "$W/falloc" &&
     [ "$(grep -c '\.fallocate = nm_fallocate,' "$K_SRC")" -eq 2 ] &&
     ok "driver: fallocate of a redirected file reaches the backing file" || bad "driver: fallocate of a redirected file fails with EOPNOTSUPP"
+# the VFS takes freeze protection on the virtual file's superblock only (file_start_write, mnt_want_write): a write,
+# splice, fallocate, setattr or xattr change forwarded to the backing filesystem ran while that filesystem could be
+# frozen; each now holds the backing superblock's protection around the backing call, once, and only where the
+# backing is on another superblock (static check)
+for fn in 'static ssize_t nm_write_iter(' 'static ssize_t nm_splice_write(' 'static long nm_fallocate(' 'static int nm_setattr(' 'static int nm_xattr_set('; do
+    awk -v f="$fn" 'index($0, f) == 1 { p = 1 } p { print } p && /^}$/ { exit }' "$K_SRC" > "$W/frz"
+    case $fn in
+    *nm_setattr*|*nm_xattr_set*) s='sb_start_write(r_sb);' e='sb_end_write(r_sb);' ;;
+    *) s='file_start_write(real_file);' e='file_end_write(real_file);' ;;
+    esac
+    [ "$(grep -c "if (held) $s" "$W/frz")" -eq 1 ] && [ "$(grep -c "if (held) $e" "$W/frz")" -eq 1 ] &&
+        grep -q 'held = .* != .*i_sb;' "$W/frz" || { echo "freeze: $fn" > "$W/frz.bad"; break; }
+done
+[ ! -e "$W/frz.bad" ] && ok "driver: writes forwarded to the backing filesystem hold its freeze protection" ||
+    bad "driver: a write forwarded to the backing filesystem runs without its freeze protection ($(cat "$W/frz.bad" 2>/dev/null))"
 # a rename between a virtual dir and its own backing on one mount deadlocks in the backing lookup (lock_rename holds
 # both): ADD_RULE refuses a directory rule whose backing is on the superblock of the nearest existing ancestor of
 # its path (where the virtual dir lives) with EXDEV, before any node is touched (static check)
