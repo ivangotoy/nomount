@@ -1019,7 +1019,10 @@ static ssize_t nm_write_iter(struct kiocb *iocb, struct iov_iter *from)
     if (unlikely(!is_sync_kiocb(iocb) && (iocb->ki_flags & IOCB_DIRECT))) return -EOPNOTSUPP;
 
     held = file_inode(real_file)->i_sb != file_inode(file)->i_sb;
-    if (held) file_start_write(real_file);
+    /* a NOWAIT write never waits for a frozen backing filesystem: EAGAIN, as io_uring's trylock on the virtual one */
+    if (held && (iocb->ki_flags & IOCB_NOWAIT)) {
+        if (!file_start_write_trylock(real_file)) return -EAGAIN;
+    } else if (held) file_start_write(real_file);
     iocb->ki_filp = real_file;
     ret = real_file->f_op->write_iter(iocb, from);
     iocb->ki_filp = file;

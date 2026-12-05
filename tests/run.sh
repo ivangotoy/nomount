@@ -237,6 +237,11 @@ for fn in 'static ssize_t nm_write_iter(' 'static ssize_t nm_splice_write(' 'sta
 done
 [ ! -e "$W/frz.bad" ] && ok "driver: writes forwarded to the backing filesystem hold its freeze protection" ||
     bad "driver: a write forwarded to the backing filesystem runs without its freeze protection ($(cat "$W/frz.bad" 2>/dev/null))"
+# a NOWAIT write through a redirected file waited for a frozen backing filesystem; io_uring only trylocks the virtual
+# one for NOWAIT, so the backing hold is a trylock too and fails with EAGAIN (static check)
+awk '/^static ssize_t nm_write_iter\(/,/^}$/' "$K_SRC" > "$W/nowait" && grep -q 'if (held && (iocb->ki_flags & IOCB_NOWAIT)) {' "$W/nowait" &&
+    grep -q 'if (!file_start_write_trylock(real_file)) return -EAGAIN;' "$W/nowait" &&
+    ok "driver: a NOWAIT write through a redirected file never waits for a frozen backing filesystem" || bad "driver: a NOWAIT write through a redirected file waits for a frozen backing filesystem"
 # a rename between a virtual dir and its own backing on one mount deadlocks in the backing lookup (lock_rename holds
 # both): ADD_RULE refuses a directory rule whose backing is on the superblock of the nearest existing ancestor of
 # its path (where the virtual dir lives) with EXDEV, before any node is touched (static check)
