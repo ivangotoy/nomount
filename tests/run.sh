@@ -202,6 +202,13 @@ awk '/^static int nm_fiemap\(/,/^}$/' "$K_SRC" > "$W/fiemap" && grep -q 'r_inode
 awk '/^static const struct inode_operations nm_dir_iops/,/^};$/' "$K_SRC" > "$W/diriops" && grep -q '\.fiemap = nm_fiemap,' "$W/diriops" &&
     grep -q '\.fileattr_get = nm_fileattr_get,' "$W/diriops" &&
     ok "driver: lsattr -d and the extent map of a redirected directory are the backing directory's" || bad "driver: lsattr -d or the extent map of a redirected directory fails"
+# before 5.13 lsattr -d reaches the directory's ioctl and a redirected directory had none: ENOTTY; only the two
+# read-only flag queries are passed to the backing directory, every other ioctl stays refused (static check)
+awk '/^static long nm_dir_ioctl\(/,/^}$/' "$K_SRC" | grep -q 'if (cmd != FS_IOC_GETFLAGS && cmd != FS_IOC_FSGETXATTR) return -ENOTTY;' &&
+    awk '/^static long nm_dir_compat_ioctl\(/,/^}$/' "$K_SRC" | grep -q 'if (cmd != FS_IOC32_GETFLAGS && cmd != FS_IOC_FSGETXATTR) return -ENOTTY;' &&
+    awk '/^static const struct file_operations nm_dir_fops/,/^};$/' "$K_SRC" > "$W/dirfops" && grep -q '\.unlocked_ioctl = nm_dir_ioctl,' "$W/dirfops" &&
+    grep -q '\.compat_ioctl = nm_dir_compat_ioctl,' "$W/dirfops" &&
+    ok "driver: lsattr -d of a redirected directory before 5.13 reads the backing directory's flags, no other ioctl" || bad "driver: lsattr -d of a redirected directory fails before 5.13, or other directory ioctls pass"
 # a redirected file open for writing forwards writes to the backing file but had no fallocate: EOPNOTSUPP; it now
 # forwards fallocate too, after the append-only, immutable, swapfile and size checks vfs_fallocate made on the virtual
 # inode are repeated on the backing inode, and never without a backing file (direct read) (static check)

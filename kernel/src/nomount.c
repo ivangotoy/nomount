@@ -1524,6 +1524,30 @@ static const struct inode_operations nm_file_iops = {
 #endif
 };
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 13, 0)
+/* before 5.13 lsattr -d reaches the directory's ioctl, not fileattr_get: only the two read-only flag queries are passed
+ * to the backing directory, which answers them without a lock or write access; every other ioctl stays ENOTTY */
+static long nm_dir_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+    struct file *real_file = file->private_data;
+
+    if (cmd != FS_IOC_GETFLAGS && cmd != FS_IOC_FSGETXATTR) return -ENOTTY;
+    if (!real_file || !real_file->f_op->unlocked_ioctl) return -ENOTTY;
+    return real_file->f_op->unlocked_ioctl(real_file, cmd, arg);
+}
+
+#ifdef CONFIG_COMPAT
+static long nm_dir_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+    struct file *real_file = file->private_data;
+
+    if (cmd != FS_IOC32_GETFLAGS && cmd != FS_IOC_FSGETXATTR) return -ENOTTY;
+    if (!real_file || !real_file->f_op->compat_ioctl) return -ENOTTY;
+    return real_file->f_op->compat_ioctl(real_file, cmd, arg);
+}
+#endif
+#endif
+
 static const struct file_operations nm_dir_fops = {
     .owner = THIS_MODULE,
     .open = nm_open,
@@ -1533,6 +1557,12 @@ static const struct file_operations nm_dir_fops = {
     .iterate_shared = nm_dir_iterate_dir,
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
     .iterate = nm_dir_iterate_dir,
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 13, 0)
+    .unlocked_ioctl = nm_dir_ioctl,
+#ifdef CONFIG_COMPAT
+    .compat_ioctl = nm_dir_compat_ioctl,
+#endif
 #endif
 };
 
