@@ -197,6 +197,14 @@ awk '/^static int nm_fileattr_get\(/,/^}$/' "$K_SRC" > "$W/fattr" && grep -q 'r_
 awk '/^static int nm_fiemap\(/,/^}$/' "$K_SRC" > "$W/fiemap" && grep -q 'r_inode->i_op->fiemap(r_inode, fieinfo, start, len)' "$W/fiemap" &&
     grep -q 'return -EOPNOTSUPP;' "$W/fiemap" && awk '/^static const struct inode_operations nm_file_iops/,/^};$/' "$K_SRC" | grep -q '\.fiemap = nm_fiemap,' &&
     ok "driver: the extent map of a redirected file is the backing file's" || bad "driver: the extent map of a redirected file fails with EOPNOTSUPP"
+# a redirected file open for writing forwards writes to the backing file but had no fallocate: EOPNOTSUPP; it now
+# forwards fallocate too, after the append-only, immutable, swapfile and size checks vfs_fallocate made on the virtual
+# inode are repeated on the backing inode, and never without a backing file (direct read) (static check)
+awk '/^static long nm_fallocate\(/,/^}$/' "$K_SRC" > "$W/falloc" && grep -q 'if (!real_file) return -EOPNOTSUPP;' "$W/falloc" &&
+    grep -q 'IS_APPEND(r_inode)) return -EPERM;' "$W/falloc" && grep -q 'IS_IMMUTABLE(r_inode)) return -EPERM;' "$W/falloc" &&
+    grep -q 'IS_SWAPFILE(r_inode)) return -ETXTBSY;' "$W/falloc" && grep -q 'r_inode->i_sb->s_maxbytes) return -EFBIG;' "$W/falloc" && grep -q 'real_file->f_op->fallocate(real_file, mode, offset, len)' "$W/falloc" &&
+    [ "$(grep -c '\.fallocate = nm_fallocate,' "$K_SRC")" -eq 2 ] &&
+    ok "driver: fallocate of a redirected file reaches the backing file" || bad "driver: fallocate of a redirected file fails with EOPNOTSUPP"
 # a rename between a virtual dir and its own backing on one mount deadlocks in the backing lookup (lock_rename holds
 # both): ADD_RULE refuses a directory rule whose backing is on the superblock of the nearest existing ancestor of
 # its path (where the virtual dir lives) with EXDEV, before any node is touched (static check)

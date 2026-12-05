@@ -4,6 +4,7 @@
 #include <linux/namei.h>
 #include <linux/cred.h>
 #include <linux/xattr.h>
+#include <linux/falloc.h>
 #include <linux/module.h>
 #include "nomount.h"
 
@@ -1128,6 +1129,26 @@ static int nm_fsync(struct file *file, loff_t start, loff_t end, int datasync)
     return real_file->f_op->fsync(real_file, start, end, datasync);
 }
 
+/* forwarded as writes are; vfs_fallocate checked the virtual inode, whose flags are not the backing inode's */
+static long nm_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
+{
+    struct file *real_file = file->private_data;
+    struct inode *r_inode;
+    long ret;
+
+    if (!real_file) return -EOPNOTSUPP;
+    r_inode = file_inode(real_file);
+    if ((mode & ~FALLOC_FL_KEEP_SIZE) && IS_APPEND(r_inode)) return -EPERM;
+    if (IS_IMMUTABLE(r_inode)) return -EPERM;
+    if (IS_SWAPFILE(r_inode)) return -ETXTBSY;
+    /* vfs_fallocate ruled out a wrap through zero, against the virtual inode's superblock */
+    if (offset + len > r_inode->i_sb->s_maxbytes) return -EFBIG;
+    if (!real_file->f_op->fallocate) return -EOPNOTSUPP;
+    ret = real_file->f_op->fallocate(real_file, mode, offset, len);
+    if (!ret) nm_sync_inode_size(file_inode(file), r_inode);
+    return ret;
+}
+
 /** Inode operations **/
 static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
 {
@@ -1437,6 +1458,7 @@ static const struct file_operations nm_file_fops_mmap_prepare = {
     .splice_read = nm_splice_read,
     .splice_write = nm_splice_write,
     .fsync = nm_fsync,
+    .fallocate = nm_fallocate,
 };
 #endif
 
@@ -1455,6 +1477,7 @@ static const struct file_operations nm_file_fops = {
     .splice_read = nm_splice_read,
     .splice_write = nm_splice_write,
     .fsync = nm_fsync,
+    .fallocate = nm_fallocate,
 };
 
 static const struct inode_operations nm_file_iops = {
