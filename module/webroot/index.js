@@ -1657,24 +1657,27 @@ function initOptionsUI() {
     if (swIso && swIsoCard) {
         swIso.onchange = async (e) => {
             const isChecked = e.target.checked;
+            // one change at a time: two at once could leave the kernel and the boot marker disagreeing
+            if (swIsoCard.dataset.busy) { e.target.checked = !isChecked; return; }
             swIsoCard.dataset.busy = 'true';
-            if (isChecked) {
-                const r = await exec(`${NM_BIN} uid block_isolated on`);
-                if (r.errno !== 0) { e.target.checked = false; showToast(translate('save_failed')); }
-                else {
-                    const w = await exec(`touch ${FILES.isolated}`);
-                    if (w.errno !== 0) showToast(translate('save_failed'));
+            try {
+                if (isChecked) {
+                    const r = await exec(`${NM_BIN} uid block_isolated on`);
+                    if (r.errno !== 0) { e.target.checked = false; showToast(translate('save_failed')); }
+                    else {
+                        const w = await exec(`touch ${FILES.isolated}`);
+                        if (w.errno !== 0) showToast(translate('save_failed'));
+                    }
+                } else {
+                    // the boot marker goes first: with nm failing (no driver) boot would otherwise turn it on again
+                    const w = await exec(`rm -f ${FILES.isolated}`);
+                    if (w.errno !== 0) { e.target.checked = true; showToast(translate('save_failed')); }
+                    else {
+                        const r = await exec(`${NM_BIN} uid block_isolated off`);
+                        if (r.errno !== 0) showToast(translate('save_failed'));
+                    }
                 }
-            } else {
-                // the boot marker goes first: with nm failing (no driver) boot would otherwise turn it on again
-                const w = await exec(`rm -f ${FILES.isolated}`);
-                if (w.errno !== 0) { e.target.checked = true; showToast(translate('save_failed')); }
-                else {
-                    const r = await exec(`${NM_BIN} uid block_isolated off`);
-                    if (r.errno !== 0) showToast(translate('save_failed'));
-                }
-            }
-            delete swIsoCard.dataset.busy;
+            } finally { delete swIsoCard.dataset.busy; }
         };
     }
 

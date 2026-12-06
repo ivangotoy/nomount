@@ -175,6 +175,30 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
             fail(`isolated off with a failing nm: cmds=${JSON.stringify(cmdsIso)} checked=${input.checked} toasts=${toastsIso}`);
     }
 
+    // isolated switch flipped back while its change still runs: the second flip is refused and the switch shows the
+    // change in progress (two runs at once could leave the kernel off and the boot marker on)
+    {
+        const input = { checked: false, onchange: null, closest: () => null, style: {} }, cmdsB = [];
+        const card = { dataset: {}, style: {} };
+        let release;
+        const gate = new Promise((r) => { release = r; });
+        new Function('document', 'exec', 'showToast', 'translate', 'renderThemePicker', 'FILES', 'NM_BIN', 'MOD_DIR',
+            'setDumpNowVisible', 'writeExclusionsJson', 'loadModules', 'loadExclusions',
+            'let optionsInitialized;\n' + extract('initOptionsUI') + '\nreturn initOptionsUI;')(
+            { querySelector: (q) => (q === '#setting-isolated input' ? input : null), getElementById: (id) => (id === 'setting-isolated-card' ? card : null) },
+            async (c) => { cmdsB.push(c); if (cmdsB.length === 1) await gate; return { errno: 0, stdout: '', stderr: '' }; },
+            () => {}, (k) => k, () => {}, { disable: '/d', dump_rules: '/r', isolated: '/i' }, '/nm', '/m', () => {},
+            async () => ({ errno: 0 }), () => {}, () => {})();
+        input.checked = true;
+        const first = input.onchange({ target: input });
+        input.checked = false;
+        const second = input.onchange({ target: input });
+        release();
+        await Promise.all([first, second]);
+        if (JSON.stringify(cmdsB) !== JSON.stringify(['/nm uid block_isolated on', 'touch /i']) || input.checked !== true || card.dataset.busy)
+            fail(`isolated switch flipped while busy: cmds=${JSON.stringify(cmdsB)} checked=${input.checked} busy=${card.dataset.busy}`);
+    }
+
     // module switch: off writes the disable marker before the unload (a failed write unloads nothing, a failed
     // unload takes the marker back); on removes it before the load (a failed load puts it back). The switch then
     // shows what the next boot does: back where it was, unless the marker could not be taken back
