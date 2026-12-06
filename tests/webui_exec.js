@@ -44,7 +44,8 @@ function extract(name) {
 }
 const pick = (re) => { const m = src.match(re); return m ? m[0] : ''; };
 const cmds = [];
-const code = [pick(/const shellQuote = .*\n/), pick(/const shellNum = .*\n/), extract('addExclusion'), extract('removeExclusion')].join('\n');
+const code = [pick(/const shellQuote = .*\n/), pick(/const shellNum = .*\n/), pick(/const uidKey = .*\n/), pick(/const canonicalUid = .*\n/),
+    extract('addExclusion'), extract('removeExclusion')].join('\n');
 const run = new Function('exec', 'readExclusionsJson', 'writeExclusionsJson', 'showToast', 'translate', 'loadExclusions',
     'renderEmptyState', 'document', 'NM_BIN', code + '\nreturn { addExclusion, removeExclusion };');
 const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stderr: '' }; }, async () => [], async () => ({ errno: 0 }),
@@ -198,6 +199,23 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         await handler({ target: { closest: () => toggle }, preventDefault() {} });
         if (JSON.stringify(steps) !== JSON.stringify(want) || toggle.checked !== wantChecked || !toastsMod.length)
             fail(`module ${name}: steps=${JSON.stringify(steps)} checked=${toggle.checked} toasts=${toastsMod}`);
+    }
+
+    // a uid nm refuses (above 4294967295) is never saved: service.sh re-applies the saved list in one nm call, which
+    // one such entry fails as a whole; a uid with leading zeros is saved as the number the kernel lists, and an entry
+    // saved with them is still removed by that number
+    {
+        let list = [];
+        const apiU = run(async () => ({ errno: 0, stdout: '', stderr: '' }), async () => list.slice(),
+            async (d) => { list = d; return { errno: 0 }; }, () => {}, (k) => k, async () => {}, () => {},
+            { getElementById: () => ({ children: [1] }) }, '/nm');
+        await apiU.addExclusion('4294967296', 'x', 'p');
+        if (list.length) fail(`uid above 4294967295 saved: ${JSON.stringify(list)}`);
+        await apiU.addExclusion('010123', 'x', 'p');
+        if (JSON.stringify(list.map((a) => a.uid)) !== '["10123"]') fail(`uid 010123 saved as ${JSON.stringify(list)}`);
+        list = [{ uid: '010124' }];
+        await apiU.removeExclusion('10124', 'x', { remove() {}, style: {} });
+        if (list.length) fail(`entry saved as 010124 not removed by uid 10124: ${JSON.stringify(list)}`);
     }
 
     // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language

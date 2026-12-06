@@ -158,6 +158,9 @@ const NM_BIN = "/data/adb/modules/nomount/bin/nm";
 const FILES = { disable: `${NM_DATA}/disable`, exclusions: `${NM_DATA}/.exclusion_list.json`, isolated: `${NM_DATA}/.block_isolated_uids`, theme: `${NM_DATA}/theme.json`, dump_rules: `${NM_DATA}/dump_rules` };
 const shellQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
 const shellNum = (v) => { const s = String(v).trim(); if (!/^\d+$/.test(s)) throw new Error(`not a number: ${s}`); return s; };
+// a uid as the kernel lists it (no leading zeros); canonicalUid is null for what nm refuses (not digits, above 4294967295)
+const uidKey = (v) => String(v).trim().replace(/^0+(?=\d)/, '');
+const canonicalUid = (v) => { const s = uidKey(v); return /^\d{1,10}$/.test(s) && Number(s) <= 4294967295 ? s : null; };
 const APP_ICON_FALLBACK = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iIzgwODA4MCI+PHBhdGggZD0iTTEyIDJDNi40OCAyIDIgNi40OCAyIDEyczQuNDggMTAgMTAgMTAgMTAtNC40OCAxMC0xMFMxNy41MiAyIDEyIDJ6bTAgMThjLTQuNDEgMC04LTMuNTktOC04czMuNTktOCA4LTggOCAzLjU5IDggOC0zLjU5IDgtOCA4eiIvPjwvc3ZnPg==";
 const viewLoadState = { 'view-home': false, 'view-modules': false, 'view-exclusions': false, 'view-options': false };
 
@@ -1359,7 +1362,7 @@ async function removeExclusion(uid, name, domItem) {
     showToast(translate('unblocking_name', { name }));
     try {
         const currentData = await readExclusionsJson();
-        const newData = currentData.filter(app => String(app.uid) !== String(uid));
+        const newData = currentData.filter(app => uidKey(app.uid) !== uidKey(uid));
         const persistResult = await writeExclusionsJson(newData);
         if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to save exclusion metadata');
         const unblockResult = await exec(`${NM_BIN} uid del ${shellNum(uid)}`);
@@ -1376,12 +1379,12 @@ async function removeExclusion(uid, name, domItem) {
 }
 
 async function addExclusion(uid, label, pkg) {
-    const uidStr = String(uid).trim();
+    const uidStr = canonicalUid(uid);
     if (!uidStr) return showToast(translate('error_blocking'));
 
     try {
         const currentData = await readExclusionsJson();
-        const alreadySaved = currentData.some(app => String(app.uid) === uidStr);
+        const alreadySaved = currentData.some(app => uidKey(app.uid) === uidStr);
         const blockResult = await exec(`${NM_BIN} uid add ${shellNum(uidStr)}`);
         if (!alreadySaved) {
             currentData.push({ uid: uidStr, label: label, pkg: pkg });
@@ -2044,7 +2047,7 @@ function initDelegationAndAttach() {
             if (appsToSave.size > 0) {
                 try {
                     const currentData = await readExclusionsJson();
-                    const existingUids = new Set(currentData.map(a => String(a.uid)));
+                    const existingUids = new Set(currentData.map(a => uidKey(a.uid)));
                     let uidsBash = [];
                     appsToSave.forEach((app, uid) => {
                         if (!existingUids.has(uid)) currentData.push(app);
@@ -2060,9 +2063,10 @@ function initDelegationAndAttach() {
             }
         } else {
             const manualUid = await getManualUid();
-            if (manualUid && /^\d+$/.test(manualUid.trim())) {
+            const uid = manualUid ? canonicalUid(manualUid) : null;
+            if (uid) {
                 closeAppSelector();
-                await addExclusion(manualUid.trim(), `UID: ${manualUid.trim()}`, 'System/Manual');
+                await addExclusion(uid, `UID: ${uid}`, 'System/Manual');
             } else if (manualUid) {
                 showToast(translate('invalid_uid') || 'Invalid UID format');
             }
