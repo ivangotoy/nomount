@@ -275,6 +275,19 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         }
     }
 
+    // a search keystroke during the app-list refresh: the refresh's wait for the list still ends (its finally hides
+    // the pull-to-refresh indicator), and the list is rendered once, for the newest search text
+    {
+        const rendered = [];
+        const far = new Function('renderFilteredApps', 'let filterTimeout;\n' + (src.match(/^let filterResolve.*\n/m) || [''])[0] +
+            extract('filterAndRender') + '\nreturn filterAndRender;')((t) => rendered.push(t));
+        let done = false;
+        const refresh = far('a').then(() => { done = true; });
+        const typed = far('ab');
+        await Promise.race([Promise.all([refresh, typed]), new Promise((r) => setTimeout(r, 1000))]);
+        if (!done || JSON.stringify(rendered) !== '["ab"]') fail(`superseded filterAndRender: refresh ended=${done} rendered=${JSON.stringify(rendered)}`);
+    }
+
     // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language
     const lm = src.match(/await setAppLocale\((.+), false\);/);
     if (!lm) fail('start-up setAppLocale call not found');

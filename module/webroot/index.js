@@ -1316,12 +1316,18 @@ function renderFilteredApps(searchTerm = '') {
     renderNextAppBatch();
 }
 
+// a call that a newer one replaces before it renders ends when the newer one renders (a caller may await it)
+let filterResolve = null;
 function filterAndRender(searchTerm = '') {
     return new Promise(resolve => {
         clearTimeout(filterTimeout);
+        const superseded = filterResolve;
+        filterResolve = () => { superseded?.(); resolve(); };
         filterTimeout = setTimeout(() => {
+            const done = filterResolve;
+            filterResolve = null;
             renderFilteredApps(searchTerm);
-            resolve();
+            done();
         }, 200);
     });
 }
