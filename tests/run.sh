@@ -317,6 +317,8 @@ cat > "$M/bin/nm" <<'EOF'
 echo "$*" >> "$NM_STUB_LOG"
 case $1 in --try-lock) [ -n "${NM_STUB_LOCK_BUSY:-}" ] && exit 1; exit 0 ;; esac
 case $1 in version) [ -n "${NM_STUB_NO_DRIVER:-}" ] && [ ! -e "$NM_STUB_LOG.loaded" ] && exit 1; [ -n "${NM_STUB_OLD_PROTO:-}" ] && exit 1; echo 23; exit 0 ;; esac
+# as nm: a uid it cannot parse fails the whole call, before any uid reaches the driver
+case " $* " in *" ${NM_STUB_BAD_UID:-none} "*) exit 1 ;; esac
 exit "${NM_STUB_RC:-0}"
 EOF
 printf '#!/bin/sh\necho "lkmloader $*" >> "$NM_STUB_LOG"\n[ -n "${LKM_RACE:-}" ] && { touch "$NM_STUB_LOG.loaded"; echo "lkmloader: File exists"; }\nexit 1\n' > "$M/lkm/lkmloader"
@@ -324,7 +326,7 @@ printf '#!/bin/sh\necho "rmmod $*" >> "$NM_STUB_LOG"\nrm -f "$NM_STUB_LOG.loaded
 printf '#!/bin/sh\necho "log $*" >> "$NM_STUB_LOG"\n' > "$S/log"
 chmod +x "$M/bin/nm" "$M/lkm/lkmloader" "$S"/*
 export NM_STUB_LOG="$L" NOMOUNT_DATA="$D" PATH="$S:$PATH"
-reset_state() { rm -rf "$D" "$L" "$L.loaded" "$W/modules"; mkdir -p "$D"; : > "$L"; cp "$R/module/module.prop" "$M/module.prop"; unset NM_STUB_NO_DRIVER NM_STUB_RC; }
+reset_state() { rm -rf "$D" "$L" "$L.loaded" "$W/modules"; mkdir -p "$D"; : > "$L"; cp "$R/module/module.prop" "$M/module.prop"; unset NM_STUB_NO_DRIVER NM_STUB_RC NM_STUB_BAD_UID; }
 run_script() { sh "$M/$1" > "$W/script.out" 2>&1; }
 
 reset_state
@@ -381,6 +383,14 @@ reset_state; echo '[{"uid":"10123"}]' > "$D/.exclusion_list.json"; touch "$D/.bl
 run_script service.sh; rc=$?
 if [ "$rc" -eq 1 ] && [ "$(grep '^uid' "$L")" = "$(printf 'uid add 10123\nuid block_isolated on')" ]; then ok "service.sh: a failing nm call does not stop the next one"
 else bad "service.sh failing nm (rc=$rc)"; cat "$W/script.out" "$L"; fi
+# one saved uid nm refuses fails the one-call re-apply of the list: each uid is then applied on its own, so the
+# others still reach the driver
+reset_state; printf '%s' '[{"uid":"10123"},{"uid":"99999999999"},{"uid":"10456"}]' > "$D/.exclusion_list.json"
+export NM_STUB_BAD_UID=99999999999
+run_script service.sh
+if [ "$(grep '^uid' "$L")" = "$(printf 'uid add 10123 99999999999 10456\nuid add 10123\nuid add 99999999999\nuid add 10456')" ]; then
+    ok "service.sh: one uid nm refuses does not drop the other saved exclusions"
+else bad "service.sh with a uid nm refuses"; cat "$W/script.out" "$L"; fi
 
 # file locks (nm --try-lock on fd 9): a free lock is taken, a held one is polled until the timeout
 reset_state
