@@ -161,10 +161,17 @@ awk '/^static struct file \*nm_open_backing_file\(/,/^}$/' "$K_SRC" | grep -q 'd
     ok "driver: fsync of a direct-read file runs the backing filesystem's fsync" || bad "driver: fsync of a direct-read file skips the backing filesystem's fsync"
 # an ioctl on a direct-read file (no backing file) failed with ENOTTY where a backed open forwards it to the backing
 # filesystem; both ioctl entries now forward it on a backing file opened for the call (static check)
-awk '/^static long nm_unlocked_ioctl\(/,/^}$/' "$K_SRC" > "$W/ioctl" && awk '/^static long nm_compat_ioctl\(/,/^}$/' "$K_SRC" > "$W/cioctl" &&
-    grep -q 'nm_open_backing_file(file)' "$W/ioctl" && grep -q 'unlocked_ioctl(real_file, cmd, arg)' "$W/ioctl" && grep -q 'fput(tmp);' "$W/ioctl" &&
-    grep -q 'nm_open_backing_file(file)' "$W/cioctl" && grep -q 'compat_ioctl(real_file, cmd, arg)' "$W/cioctl" && grep -q 'fput(tmp);' "$W/cioctl" &&
+awk '/^static long nm_unlocked_ioctl\(/,/^}$/' "$K_SRC" | grep -q 'return nm_ioctl(file, cmd, arg, false);' &&
+    awk '/^static long nm_compat_ioctl\(/,/^}$/' "$K_SRC" | grep -q 'return nm_ioctl(file, cmd, arg, true);' &&
+    awk '/^static long nm_ioctl\(/,/^}$/' "$K_SRC" > "$W/ioctl" && grep -q 'if (real_file) return nm_call_ioctl(real_file, cmd, arg, compat);' "$W/ioctl" &&
+    grep -q 'dentry_open(&info->r_path,' "$W/ioctl" && grep -q 'nm_call_ioctl(target_filp, cmd, arg, compat);' "$W/ioctl" && grep -q 'fput(target_filp);' "$W/ioctl" &&
     ok "driver: an ioctl on a direct-read file reaches the backing filesystem" || bad "driver: an ioctl on a direct-read file fails with ENOTTY"
+# before 5.13 FS_IOC_GETFLAGS reaches the file's ioctl, where the backing filesystem reports all its flags: the
+# flags made up from the backing inode's S_* bits are answered only from 5.13 (static check)
+awk '/^#if LINUX_VERSION_CODE >= KERNEL_VERSION\(5, 13, 0\)/ { g = 1 } /^#endif/ { g = 0 }
+     /case FS_IOC_GETFLAGS:/ || /case FS_IOC32_GETFLAGS:/ { n++; if (!g) bad++ } /case FS_IOC_GETVERSION:/ || /case FS_IOC32_GETVERSION:/ { if (g) bad++ }
+     END { exit !(n == 2 && !bad) }' "$W/ioctl" &&
+    ok "driver: lsattr through a direct-read file before 5.13 reports every flag of the backing file" || bad "driver: lsattr through a direct-read file before 5.13 reports a made-up subset of the flags"
 # a read with O_DIRECT set by fcntl after a direct-read open failed with EINVAL where a backed open reads directly
 # from the backing filesystem; it now reads on a backing file opened for the call (static check)
 awk '/^static ssize_t nm_read_iter\(/,/^}$/' "$K_SRC" > "$W/read" && grep -q 'nm_open_backing_file(file)' "$W/read" &&

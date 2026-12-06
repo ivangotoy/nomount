@@ -6,6 +6,8 @@
 #include <linux/xattr.h>
 #include <linux/falloc.h>
 #include <linux/module.h>
+#include <linux/uaccess.h>
+#include <asm/ioctls.h>
 #include "nomount.h"
 
 /*** Helpers ***/
@@ -149,6 +151,7 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         else if (S_ISREG(r_inode->i_mode) && r_inode->i_mapping->a_ops && r_inode->i_mapping->a_ops->direct_IO)
             inode->i_data.a_ops = &nm_odirect_aops;
 #endif
+        inode->i_generation = r_inode->i_generation;
     }
     inode->i_flags |= S_PRIVATE | S_NOATIME | S_NOCMTIME | S_NOSEC;
     if (!S_ISLNK(inode->i_mode)) inode->i_opflags |= IOP_NOFOLLOW;
@@ -1078,37 +1081,96 @@ static int nm_mmap_prepare(struct vm_area_desc *desc)
 }
 #endif
 
+static long nm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg, bool compat)
+{
+    struct inode *inode = file_inode(filp);
+    struct nm_inode_info *info = inode->i_private;
+    struct file *real_file = filp->private_data;
+    if (real_file) return nm_call_ioctl(real_file, cmd, arg, compat);
+
+    switch (cmd) {
+    case FIONREAD: {
+        loff_t avail = i_size_read(inode) - filp->f_pos;
+        if (avail < 0) avail = 0;
+        int bytes = (avail > INT_MAX) ? INT_MAX : (int)avail;
+        return put_user(bytes, (int __user *)arg);
+    }
+
+    case FIOQSIZE: {
+        loff_t res = ((loff_t)inode->i_blocks << 9) + inode->i_bytes;
+        return copy_to_user((void __user *)arg, &res, sizeof(res)) ? -EFAULT : 0;
+    }
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+    /* only a backing without fileattr_get gets here from 5.13; before, the backing ioctl reports all its flags */
+    case FS_IOC_GETFLAGS: {
+        struct inode *r_inode = info && info->r_path.dentry ? d_backing_inode(info->r_path.dentry) : NULL;
+        unsigned int flags = 0;
+        if (r_inode) {
+            if (IS_SYNC(r_inode)) flags |= FS_SYNC_FL;
+            if (IS_APPEND(r_inode)) flags |= FS_APPEND_FL;
+            if (IS_IMMUTABLE(r_inode)) flags |= FS_IMMUTABLE_FL;
+            if (IS_NOATIME(r_inode)) flags |= FS_NOATIME_FL;
+            #ifdef FS_VERITY_FL
+            if (IS_VERITY(r_inode)) flags |= FS_VERITY_FL;
+            #endif
+        }
+        return put_user(flags, (int __user *)arg);
+    }
+#endif
+
+    case FS_IOC_GETVERSION:
+        return put_user(inode->i_generation, (int __user *)arg);
+
+#ifdef CONFIG_COMPAT
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+    case FS_IOC32_GETFLAGS: {
+        struct inode *r_inode = info && info->r_path.dentry ? d_backing_inode(info->r_path.dentry) : NULL;
+        unsigned int flags = 0;
+        if (r_inode) {
+            if (IS_SYNC(r_inode)) flags |= FS_SYNC_FL;
+            if (IS_APPEND(r_inode)) flags |= FS_APPEND_FL;
+            if (IS_IMMUTABLE(r_inode)) flags |= FS_IMMUTABLE_FL;
+            if (IS_NOATIME(r_inode)) flags |= FS_NOATIME_FL;
+            #ifdef FS_VERITY_FL
+            if (IS_VERITY(r_inode)) flags |= FS_VERITY_FL;
+            #endif
+        }
+        return put_user(flags, (compat_uint_t __user *)arg);
+    }
+#endif
+
+    case FS_IOC32_GETVERSION:
+        return put_user(inode->i_generation, (compat_uint_t __user *)arg);
+#endif
+
+    case FIGETBSZ:
+        return put_user(inode->i_sb->s_blocksize, (int __user *)arg);
+
+    default:
+        break;
+    }
+
+    if (info && info->r_path.dentry) {
+        struct file *target_filp = dentry_open(&info->r_path, (filp->f_flags & ~O_ACCMODE) | O_LARGEFILE, filp->f_cred);
+        if (IS_ERR(target_filp)) return PTR_ERR(target_filp);
+        long ret = nm_call_ioctl(target_filp, cmd, arg, compat);
+        fput(target_filp);
+        return ret;
+    }
+
+    return -ENOTTY;
+}
+
 static long nm_unlocked_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-    struct file *real_file = file->private_data, *tmp = NULL;
-    long ret;
-
-    if (!real_file) {
-        tmp = nm_open_backing_file(file);
-        if (!tmp) return -ENOTTY;
-        if (IS_ERR(tmp)) return PTR_ERR(tmp);
-        real_file = tmp;
-    }
-    ret = real_file->f_op->unlocked_ioctl ? real_file->f_op->unlocked_ioctl(real_file, cmd, arg) : -ENOTTY;
-    if (tmp) fput(tmp);
-    return ret;
+    return nm_ioctl(file, cmd, arg, false);
 }
 
 #ifdef CONFIG_COMPAT
 static long nm_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-    struct file *real_file = file->private_data, *tmp = NULL;
-    long ret;
-
-    if (!real_file) {
-        tmp = nm_open_backing_file(file);
-        if (!tmp) return -ENOTTY;
-        if (IS_ERR(tmp)) return PTR_ERR(tmp);
-        real_file = tmp;
-    }
-    ret = real_file->f_op->compat_ioctl ? real_file->f_op->compat_ioctl(real_file, cmd, arg) : -ENOTTY;
-    if (tmp) fput(tmp);
-    return ret;
+    return nm_ioctl(file, cmd, arg, true);
 }
 #endif
 
