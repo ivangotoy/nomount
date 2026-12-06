@@ -752,9 +752,9 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
     nm_split rule add /a /b; r1=$?; cp "$W/nm.stderr" "$W/exdev.add"
     nm_split module load "$W/fmod" --targets=etc; r2=$?; cp "$W/nm.stderr" "$W/exdev.mod"
     unset NM_FAKE_ADD_ERRNO
-    NM_FAKE_DEL_ERRNO=18 nm_split rule del /a; r3=$?; [ "$r3" -eq 1 ] && r3=0
+    export NM_FAKE_DEL_ERRNO=18; nm_split rule del /a; r3=$?; unset NM_FAKE_DEL_ERRNO
     [ "$r1" -eq 1 ] && grep -q 'same filesystem' "$W/exdev.add" && [ "$r2" -eq 1 ] && grep -q 'same filesystem' "$W/exdev.mod" &&
-        grep -q 'errno 18' "$W/exdev.mod" && grep -q '^nm_load_status=1$' "$W/exdev.mod" && [ "$r3" -eq 0 ] && ! grep -q 'same filesystem' "$W/nm.stderr" &&
+        grep -q 'errno 18' "$W/exdev.mod" && grep -q '^nm_load_status=1$' "$W/exdev.mod" && [ "$r3" -eq 1 ] && ! grep -q 'same filesystem' "$W/nm.stderr" &&
         ok "nm: a rule refused with EXDEV is explained (rule add, module load keeps errno and nm_load_status=1)" ||
         bad "nm EXDEV (rc $r1 $r2 $r3): $(cat "$W/exdev.add" "$W/exdev.mod")"
     # more rules than one request holds: every rule reaches the driver once, over several requests
@@ -765,10 +765,10 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
         bad "nm rule add of 40 rules (rc=$rc requests=$reqs distinct=$paths sent=$all)"
     set --
     # the lists come in pages: nm asks for the next page until the driver says there is none
-    NM_FAKE_UIDS="10001 10002 10003" nm_split uid list; rc=$?
+    export NM_FAKE_UIDS="10001 10002 10003"; nm_split uid list; rc=$?; unset NM_FAKE_UIDS
     [ "$rc" -eq 0 ] && [ "$(tr -d ' \n' < "$W/nm.stdout")" = '[10001,10002,10003]' ] && ok "nm uid list: every page" ||
         bad "nm uid list over two pages (rc=$rc): $(cat "$W/nm.stdout")"
-    NM_FAKE_RULES=3 nm_split rule list; rc=$?
+    export NM_FAKE_RULES=3; nm_split rule list; rc=$?; unset NM_FAKE_RULES
     [ "$rc" -eq 0 ] && [ "$(cat "$W/nm.stdout")" = "$(printf '/v0 -> /r0\n/v1 -> /r1\n/v2 -> /r2')" ] && ok "nm rule list: every page" ||
         bad "nm rule list over two pages (rc=$rc): $(cat "$W/nm.stdout")"
     nm_split rule add "/$(printf '%0300d' 0)" /b; rc=$?
