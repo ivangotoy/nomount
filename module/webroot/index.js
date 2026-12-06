@@ -100,7 +100,7 @@ async function setAppLocale(locale, refreshView = true) {
 
     cachedI18nNodes.forEach(el => {
         // if key even missing from en, keep the text hardcoded in the HTML instead of raw key
-        if (!(el.dataset.i18n in translations)) return;
+        if (!(el.dataset.i18n in translations) && !(el.dataset.i18n in (translationsCache.en || {}))) return;
         const text = translate(el.dataset.i18n);
         const targetAttr = el.dataset.i18nAttr;
 

@@ -288,6 +288,26 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         if (!done || JSON.stringify(rendered) !== '["ab"]') fail(`superseded filterAndRender: refresh ended=${done} rendered=${JSON.stringify(rendered)}`);
     }
 
+    // a locale switch: a text the new locale lacks shows the English one, not the previous locale's; a text missing
+    // from English too keeps the HTML text
+    {
+        const node = (key, text) => ({ dataset: { i18n: key }, textContent: text });
+        const nodes = [node('only_en', 'html'), node('nowhere', 'html')];
+        const tStart = src.indexOf('const TPL_RE = '), tEnd = src.indexOf('\n};\n', tStart);
+        const setLoc = new Function('fetch', 'document', 'localStorage', 'LOCALE_NAMES', 'RTL_LOCALES', 'formatNumber',
+            'renderLanguagePicker', 'renderThemePicker', 'viewLoadState', 'refreshCurrentView',
+            "let activeLocale = 'en', translations = {};\nconst translationsCache = { en: { only_en: 'E' }, fr: { only_en: 'F' }, de: {} };\n" +
+            'let cachedI18nNodes = null;\n' + src.slice(tStart, tEnd + 3) + '\n' + extract('setAppLocale') + '\nreturn setAppLocale;')(
+            async () => ({ ok: false }), { documentElement: {}, querySelectorAll: () => nodes, querySelector: () => null }, { setItem() {} },
+            { en: 1, fr: 1, de: 1 }, new Set(), String, () => {}, () => {}, {}, () => {});
+        try {
+            await setLoc('fr', false);
+            await setLoc('de', false);
+            if (nodes[0].textContent !== 'E' || nodes[1].textContent !== 'html')
+                fail(`locale fr -> de: only_en=${nodes[0].textContent} nowhere=${nodes[1].textContent}`);
+        } catch (e) { fail(`setAppLocale: ${e.message}`); }
+    }
+
     // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language
     const lm = src.match(/await setAppLocale\((.+), false\);/);
     if (!lm) fail('start-up setAppLocale call not found');
