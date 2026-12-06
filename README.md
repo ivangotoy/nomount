@@ -98,6 +98,8 @@ The subsystem is controlled via the `nm` binary. The CLI uses a simple command s
 | `nm rule list --json` | Show currently active injection rules in JSON format. |
 | `nm rule clear` | Flush all rules immediately. |
 
+> **Rules whose target is on a writable mount are root-only configuration.** Module rules target the read-only system partitions. A rule for a path on a writable mount (for example under `/data`) is supported, but only root should set one up, and only for files nothing else renames or links: on a writable mount, a `RENAME_EXCHANGE` started from a directory NoMount does not manage, or a hardlink into such a directory, hands the redirected file to the filesystem underneath, which then works on a file that is not its own. Such a rule also ties two filesystems together: a write through the redirected file waits while its backing filesystem is frozen, so on kernels that freeze filesystems for suspend, a write in flight can hold up the suspend.
+
 ### UID Scoping (Advanced Rules)
 You can restrict any rule to specific User IDs or ranges. This is useful for injecting files only for certain apps, or bypassing redirection for anti-cheat processes.
 | Flag | Description |
