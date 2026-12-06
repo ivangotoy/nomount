@@ -59,6 +59,7 @@ while [ "$1" != -o ]; do shift; done; echo payload > "$2"
         grep -q reached "$W/f.out" && ok "fetch(): matching sha256 accepted" || bad "fetch() good hash: $(cat "$W/f.out")"
     PATH="$W/fstub:$PATH" bash -c 'set -euo pipefail; eval "$(grep "^fetch() " "$1")"; fetch https://x/f "$2/f2" 0000000000000000000000000000000000000000000000000000000000000000; echo reached' sh "$C" "$W" > "$W/f.out" 2>&1
     rc=$?; [ "$rc" -ne 0 ] && ! grep -q reached "$W/f.out" && ok "fetch(): sha256 mismatch stops the build" || bad "fetch() bad hash (rc=$rc)"
+else skp "fetch() sha256 checks (bash or fetch() missing)"
 fi
 
 # build()'s locale minify loop (cut from module-ci.conf) under the build's set -euo pipefail: a jq that fails
@@ -71,6 +72,7 @@ if have bash && grep -q 'jq -c \. ' "$C"; then
     PATH="$W/jq/bin:$PATH" bash "$W/jq/build.sh" "$W/jq/M" > "$W/jq.out" 2>&1
     rc=$?; [ "$rc" -ne 0 ] && ! grep -q reached "$W/jq.out" && [ -z "$(ls "$W/jq/M/webroot/locales" | grep '\.tmp$')" ] &&
         ok "module-ci.conf: failed locale minify stops build(), no temp file" || bad "module-ci.conf: failed locale minify (rc=$rc): $(ls "$W/jq/M/webroot/locales" | tr '\n' ' ')"
+else skp "module-ci.conf locale minify check (bash or the jq line missing)"
 fi
 
 # --- lkmloader: make names the arm64 build lkmloader-aarch64, customize.sh moves bin/lkmloader-$ARCH_BIN (arm64)
@@ -79,6 +81,7 @@ for f in "$R/.github/workflows/build.yml" "$R/.forgejo/module-ci.conf"; do
         # exactly once: a second mv of the already renamed file fails the build step
         [ "$(grep -c 'mv .*lkmloader-aarch64.* .*lkmloader-arm64' "$f")" -eq 1 ] && ok "${f#"$R"/}: arm64 lkmloader renamed once for customize.sh" ||
             bad "${f#"$R"/}: lkmloader-aarch64 not renamed exactly once, customize.sh expects lkmloader-arm64"
+    else skp "${f#"$R"/} lkmloader rename (no arm64 lkmloader build there)"
     fi
 done
 grep -q 'mv "$MODPATH/bin/lkmloader-$ARCH_BIN"' "$R/module/customize.sh" && ok "customize.sh takes lkmloader-\$ARCH_BIN" || bad "customize.sh lkmloader name changed"
@@ -129,7 +132,8 @@ awk '/^static int nm_setattr\(/,/^}$/' "$K_SRC" | awk '/attr->ia_valid &= ~ATTR_
     ok "driver: setattr does not hand the virtual file to the backing filesystem" || bad "driver: setattr hands the virtual file to the backing filesystem"
 # the dentry ops NoMount gives a real dentry are one copy per original table, owned by the superblock and freed with
 # it: a renamed dentry can never hold freed ops, and evicted dirs free their own ops at once (no growth per reload)
-awk '/^static inline void nm_destroy_hijacked_inode\(/,/^}$/' "$K_SRC" | grep -q 'retired' && fdops=retired || fdops=
+awk '/^static inline void nm_destroy_hijacked_inode\(/,/^}$/' "$K_SRC" > "$W/destroy"
+[ -s "$W/destroy" ] && ! grep -q 'retired' "$W/destroy" && fdops= || fdops=retired-or-missing
 awk '/^static void nm_hijack_dentry_ops\(/,/^}$/' "$K_SRC" | grep -q 'dentry->d_op = fake;' &&
     awk '/^static void nm_sop_rcu_free\(/,/^}$/' "$K_SRC" | grep -q 'fake_dops_list' && [ -z "$fdops" ] &&
     ! grep -q 'struct dentry_operations fake_dops;' "$R/kernel/src/nomount.h" &&
@@ -138,7 +142,8 @@ awk '/^static void nm_hijack_dentry_ops\(/,/^}$/' "$K_SRC" | grep -q 'dentry->d_
 # shared only where the filesystem's read path can take that (FUSE reads its own data from the file, tmpfs and
 # overlayfs have no readpage), and mmap needs the shared mapping (static check, both mmap entry points)
 awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'if (!nm_backing_mapping_unsafe(r_inode->i_sb)) inode->i_mapping = r_inode->i_mapping;' &&
-    grep -A6 '^static bool nm_backing_mapping_unsafe(' "$R/kernel/src/nomount.h" | grep -q 'case 0x65735546:' &&
+    grep -A6 '^static bool nm_backing_mapping_unsafe(' "$R/kernel/src/nomount.h" > "$W/unsafe" && grep -q 'case 0x65735546:' "$W/unsafe" &&
+    grep -q 'case TMPFS_MAGIC:' "$W/unsafe" && grep -q 'case OVERLAYFS_SUPER_MAGIC:' "$W/unsafe" &&
     [ "$(grep -c 'if (nm_own_mapping(file_inode(desc->file))) return -ENODEV;\|if (nm_own_mapping(file_inode(file))) return -ENODEV;' "$K_SRC")" -eq 2 ] &&
     ok "driver: no backing mapping shared with FUSE, tmpfs or overlayfs, no mmap without it" || bad "driver: backing mapping shared with a filesystem that misuses the virtual file"
 # a direct read (no backing file) runs the page cache of the virtual inode's mapping: a virtual inode that kept
@@ -168,7 +173,7 @@ awk '/^static long nm_unlocked_ioctl\(/,/^}$/' "$K_SRC" | grep -q 'return nm_ioc
     ok "driver: an ioctl on a direct-read file reaches the backing filesystem" || bad "driver: an ioctl on a direct-read file fails with ENOTTY"
 # before 5.13 FS_IOC_GETFLAGS reaches the file's ioctl, where the backing filesystem reports all its flags: the
 # flags made up from the backing inode's S_* bits are answered only from 5.13 (static check)
-awk '/^#if LINUX_VERSION_CODE >= KERNEL_VERSION\(5, 13, 0\)/ { g = 1 } /^#endif/ { g = 0 }
+awk '/^#if LINUX_VERSION_CODE >= KERNEL_VERSION\(5, 13, 0\)/ { g = 1 } /^#endif/ || /^#else/ { g = 0 }
      /case FS_IOC_GETFLAGS:/ || /case FS_IOC32_GETFLAGS:/ { n++; if (!g) bad++ } /case FS_IOC_GETVERSION:/ || /case FS_IOC32_GETVERSION:/ { if (g) bad++ }
      END { exit !(n == 2 && !bad) }' "$W/ioctl" &&
     ok "driver: lsattr through a direct-read file before 5.13 reports every flag of the backing file" || bad "driver: lsattr through a direct-read file before 5.13 reports a made-up subset of the flags"
@@ -914,6 +919,8 @@ if have bash && have python3 && have git && have zip && have unzip; then
     # rel_vc <case> <update.json content or ""> [env...]: runs `module-ci.sh release`, sets rv_rc
     rel_vc() {
         _c=$RV/$1; _uj=$2; shift 2
+        # set before the early return below: the checks read them all under set -u
+        rv_shipped=; rv_published=; rv_moved=; rv_token=
         rm -rf "$_c"; mkdir -p "$_c/stub" "$_c/seed/.forgejo" "$_c/work/.ci-out" "$_c/job" "$_c/forge/owner" "$_c/zip"
         export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
         printf 'ZIP_PREFIX=Mod\nVERSION_CODE_FLOOR=0\nVERSION_CODE_OFFSET=5\n' > "$_c/seed/.forgejo/module-ci.conf"
