@@ -20,10 +20,18 @@ function exprs(line) {
 }
 
 const CONST = /^(NM_BIN|MOD_DIR|NM_DATA|NM_STATE_SEP|FILES\.\w+|filter)$/;
-const SAFE = /^(shellQuote|shellNum)\(|\.map\(shellNum\)\.join\(' '\)$/;
-let shellLiterals = 0;
+// the whole expression is one shellQuote()/shellNum() call (one level of inner parentheses), not one followed by more
+const SAFE = /^(shellQuote|shellNum)\((?:[^()]|\([^()]*\))*\)$|^\w+\.map\(shellNum\)\.join\(' '\)$/;
+let shellLiterals = 0, inShell = false;
 src.split('\n').forEach((line, n) => {
-    if (!/exec\(|\$\{(NM_BIN|MOD_DIR|NM_DATA|FILES\.)/.test(line)) return;
+    // a command literal that goes on over more lines: those lines are checked as well
+    const wasInShell = inShell;
+    if (wasInShell || /exec\(`/.test(line)) inShell = (line.split('`').length - 1) % 2 ? !wasInShell : wasInShell;
+    if (/^\s*const filter = /.test(line)) {
+        for (const e of exprs(line)) if (!SAFE.test(e)) fail(`unquoted value in the module list filter: \${${e}} at line ${n + 1}`);
+        return;
+    }
+    if (!wasInShell && !/exec\(|\$\{(NM_BIN|MOD_DIR|NM_DATA|FILES\.)/.test(line)) return;
     if (/^\s*const (NM_BIN|MOD_DIR|NM_DATA|FILES) =/.test(line)) return;
     if (/^\s*const (modPath|skipFile|disableFile) = `/.test(line)) return; // paths, shellQuote()d where used
     shellLiterals++;
