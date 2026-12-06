@@ -45,9 +45,10 @@ function extract(name) {
 const pick = (re) => { const m = src.match(re); return m ? m[0] : ''; };
 const cmds = [];
 const code = [pick(/const shellQuote = .*\n/), pick(/const shellNum = .*\n/), pick(/const uidKey = .*\n/), pick(/const canonicalUid = .*\n/),
-    extract('addExclusion'), extract('removeExclusion')].join('\n');
+    extract('withExclusionList') || '', extract('addExclusion'), extract('removeExclusion')].join('\n');
 const run = new Function('exec', 'readExclusionsJson', 'writeExclusionsJson', 'showToast', 'translate', 'loadExclusions',
-    'renderEmptyState', 'document', 'NM_BIN', code + '\nreturn { addExclusion, removeExclusion };');
+    'renderEmptyState', 'document', 'NM_BIN', code + '\nreturn { addExclusion, removeExclusion,' +
+    ' withExclusionList: typeof withExclusionList === "function" ? withExclusionList : (fn) => fn() };');
 const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stderr: '' }; }, async () => [], async () => ({ errno: 0 }),
     () => {}, (k) => k, async () => {}, () => {}, { getElementById: () => ({ children: [] }) }, '/nm');
 (async () => {
@@ -216,6 +217,38 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         list = [{ uid: '010124' }];
         await apiU.removeExclusion('10124', 'x', { remove() {}, style: {} });
         if (list.length) fail(`entry saved as 010124 not removed by uid 10124: ${JSON.stringify(list)}`);
+    }
+
+    // two exclusion changes at once (two quick deletes, a delete during an add) both reach the saved list, and a
+    // failed one does not stop the next
+    {
+        let list = [{ uid: '10123' }, { uid: '10456' }], failRead = false;
+        const tick = () => new Promise((r) => setTimeout(r, 5));
+        const apiQ = run(async () => ({ errno: 0, stdout: '', stderr: '' }),
+            async () => { const copy = list.slice(); await tick(); if (failRead) { failRead = false; throw new Error('read'); } return copy; },
+            async (d) => { await tick(); list = d; return { errno: 0 }; }, () => {}, (k) => k, async () => {}, () => {},
+            { getElementById: () => ({ children: [1] }) }, '/nm');
+        const card = () => ({ remove() {}, style: {} });
+        await Promise.all([apiQ.removeExclusion('10123', 'x', card()), apiQ.removeExclusion('10456', 'x', card()), apiQ.addExclusion('10789', 'x', 'p')]);
+        if (JSON.stringify(list.map((a) => a.uid)) !== '["10789"]') fail(`concurrent exclusion changes saved ${JSON.stringify(list)}`);
+        failRead = true;
+        await Promise.all([apiQ.addExclusion('10111', 'x', 'p'), apiQ.addExclusion('10222', 'x', 'p')]);
+        if (JSON.stringify(list.map((a) => a.uid)) !== '["10789","10222"]') fail(`exclusion change after a failed one saved ${JSON.stringify(list)}`);
+        // the clear buttons wait for an add in progress, which then cannot write its entry back over the clear
+        const btns = { 'btn-clear-uids-only': {}, 'btn-clear-all': {} };
+        const execs = [];
+        new Function('document', 'exec', 'showToast', 'translate', 'renderThemePicker', 'FILES', 'NM_BIN', 'MOD_DIR',
+            'setDumpNowVisible', 'writeExclusionsJson', 'loadModules', 'loadExclusions', 'withExclusionList',
+            'let optionsInitialized;\n' + extract('initOptionsUI') + '\nreturn initOptionsUI;')(
+            { querySelector: () => null, getElementById: (id) => btns[id] || null },
+            async (c) => { execs.push(c); return { errno: 0, stdout: '', stderr: '' }; }, () => {}, (k) => k, () => {},
+            { disable: '/d', dump_rules: '/r', isolated: '/i' }, '/nm', '/m', () => {},
+            async (d) => { await tick(); list = d; return { errno: 0 }; }, () => {}, () => {}, apiQ.withExclusionList)();
+        for (const id of Object.keys(btns)) {
+            list = [{ uid: '10123' }];
+            await Promise.all([apiQ.addExclusion('10333', 'x', 'p'), btns[id].onclick()]);
+            if (list.length) fail(`${id} during an add left ${JSON.stringify(list)}`);
+        }
     }
 
     // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language

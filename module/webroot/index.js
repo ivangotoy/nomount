@@ -980,6 +980,13 @@ let allAppsCache = [], showSystemApps = localStorage.getItem('nm_show_system_app
     currentlyDisplayedApps = [], listObserver = null, filterTimeout, exclusionsLoadId = 0,
     isMultiSelectMode = false, selectedAppsMap = new Map();
 
+// one read-modify-write of the exclusion list at a time: two at once would each write back the list without the other's change
+function withExclusionList(fn) {
+    const run = (withExclusionList.tail || Promise.resolve()).then(fn);
+    withExclusionList.tail = run.catch(() => {});
+    return run;
+}
+
 // callers write the list back: a list that cannot be read is an error, never an empty list
 async function readExclusionsJson() {
     const { errno, stdout } = await exec(`if [ -e ${FILES.exclusions} ]; then cat ${FILES.exclusions}; else echo "[]"; fi`);
@@ -1361,12 +1368,14 @@ function renderNextAppBatch() {
 async function removeExclusion(uid, name, domItem) {
     showToast(translate('unblocking_name', { name }));
     try {
-        const currentData = await readExclusionsJson();
-        const newData = currentData.filter(app => uidKey(app.uid) !== uidKey(uid));
-        const persistResult = await writeExclusionsJson(newData);
-        if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to save exclusion metadata');
-        const unblockResult = await exec(`${NM_BIN} uid del ${shellNum(uid)}`);
-        if (unblockResult.errno !== 0) throw new Error(unblockResult.stderr || 'Failed to unblock UID');
+        await withExclusionList(async () => {
+            const currentData = await readExclusionsJson();
+            const newData = currentData.filter(app => uidKey(app.uid) !== uidKey(uid));
+            const persistResult = await writeExclusionsJson(newData);
+            if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to save exclusion metadata');
+            const unblockResult = await exec(`${NM_BIN} uid del ${shellNum(uid)}`);
+            if (unblockResult.errno !== 0) throw new Error(unblockResult.stderr || 'Failed to unblock UID');
+        });
         domItem.remove();
         const listContainer = document.getElementById('exclusions-list');
         if (listContainer.children.length === 0)
@@ -1383,14 +1392,17 @@ async function addExclusion(uid, label, pkg) {
     if (!uidStr) return showToast(translate('error_blocking'));
 
     try {
-        const currentData = await readExclusionsJson();
-        const alreadySaved = currentData.some(app => uidKey(app.uid) === uidStr);
-        const blockResult = await exec(`${NM_BIN} uid add ${shellNum(uidStr)}`);
-        if (!alreadySaved) {
-            currentData.push({ uid: uidStr, label: label, pkg: pkg });
-            const persistResult = await writeExclusionsJson(currentData);
-            if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to save exclusion metadata');
-        }
+        const { alreadySaved, blockResult } = await withExclusionList(async () => {
+            const currentData = await readExclusionsJson();
+            const alreadySaved = currentData.some(app => uidKey(app.uid) === uidStr);
+            const blockResult = await exec(`${NM_BIN} uid add ${shellNum(uidStr)}`);
+            if (!alreadySaved) {
+                currentData.push({ uid: uidStr, label: label, pkg: pkg });
+                const persistResult = await writeExclusionsJson(currentData);
+                if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to save exclusion metadata');
+            }
+            return { alreadySaved, blockResult };
+        });
 
         if (alreadySaved) showToast(translate('blocked_already'));
         else if (blockResult.errno !== 0) showToast(translate('blocked_saved'));
@@ -1682,10 +1694,12 @@ function initOptionsUI() {
         btnClearUids.onclick = async () => {
             showToast(translate('clear_uids_toast'));
             try {
-                const persistResult = await writeExclusionsJson([]); 
-                if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to clear exclusions cache');
-                const clearResult = await exec(`${NM_BIN} uid clear`);
-                if (clearResult.errno !== 0) throw new Error(clearResult.stderr || 'Failed to clear runtime UIDs');
+                await withExclusionList(async () => {
+                    const persistResult = await writeExclusionsJson([]);
+                    if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to clear exclusions cache');
+                    const clearResult = await exec(`${NM_BIN} uid clear`);
+                    if (clearResult.errno !== 0) throw new Error(clearResult.stderr || 'Failed to clear runtime UIDs');
+                });
                 showToast(translate('clear_uids_done'));
                 loadExclusions();
             } catch { showToast(translate('save_failed') || "Failed"); }
@@ -1696,10 +1710,12 @@ function initOptionsUI() {
         btnClearAll.onclick = async () => {
             showToast(translate('clear_all_toast'));
             try {
-                const persistResult = await writeExclusionsJson([]); 
-                if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to clear exclusions cache');
-                const clearResult = await exec(`${NM_BIN} clear all`);
-                if (clearResult.errno !== 0) throw new Error(clearResult.stderr || 'Failed to clear runtime rules');
+                await withExclusionList(async () => {
+                    const persistResult = await writeExclusionsJson([]);
+                    if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to clear exclusions cache');
+                    const clearResult = await exec(`${NM_BIN} clear all`);
+                    if (clearResult.errno !== 0) throw new Error(clearResult.stderr || 'Failed to clear runtime rules');
+                });
                 showToast(translate('clear_all_done'));
                 loadModules();
                 loadExclusions();
@@ -2046,17 +2062,19 @@ function initDelegationAndAttach() {
             closeAppSelector();
             if (appsToSave.size > 0) {
                 try {
-                    const currentData = await readExclusionsJson();
-                    const existingUids = new Set(currentData.map(a => uidKey(a.uid)));
-                    let uidsBash = [];
-                    appsToSave.forEach((app, uid) => {
-                        if (!existingUids.has(uid)) currentData.push(app);
-                        uidsBash.push(uid);
-                    });
+                    const blockResult = await withExclusionList(async () => {
+                        const currentData = await readExclusionsJson();
+                        const existingUids = new Set(currentData.map(a => uidKey(a.uid)));
+                        let uidsBash = [];
+                        appsToSave.forEach((app, uid) => {
+                            if (!existingUids.has(uid)) currentData.push(app);
+                            uidsBash.push(uid);
+                        });
 
-                    const persistResult = await writeExclusionsJson(currentData);
-                    if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to save exclusion metadata');
-                    const blockResult = await exec(`${NM_BIN} uid add ${uidsBash.map(shellNum).join(' ')}`);
+                        const persistResult = await writeExclusionsJson(currentData);
+                        if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to save exclusion metadata');
+                        return await exec(`${NM_BIN} uid add ${uidsBash.map(shellNum).join(' ')}`);
+                    });
                     showToast(blockResult.errno !== 0 ? translate('blocked_saved') : `${appsToSave.size} apps added`);
                 } catch { showToast(translate('error_blocking') || 'Error'); }
                 await loadExclusions();
