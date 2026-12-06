@@ -114,3 +114,14 @@ Notes:
 - kernel/, nm (behaviour change): a file rule whose backing file is on the same filesystem as the place it is added to is refused with `EXDEV`, as directory rules already were; nm says so, and the other rules of the same request are still added. Module rules are not refused where the module directory and the target partition are different filesystems.
 - Reverting: where these commits overlap, revert newer ones first. The shared-mapping change (20cd5b4), the read-only-mount xattr change (284a370), the 5.10 directory change (b9a4f2c) and the `EXDEV` file-rule change (6c8205f) each revert alone; the NOWAIT trylock on top of the freeze change (e79a552) after 20cd5b4; the directory change (27114b6) after b9a4f2c; the freeze change (da5eecc) after 20cd5b4, e79a552 and 284a370; `fallocate` (a0bd548) after those and 27114b6; `FIEMAP` of files (62d5864) after `fallocate`; `lsattr` of files (7d37bb8) after `FIEMAP`.
 - Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
+
+### Fork fixes after v2.3.1-951
+- Also in this release: upstream's dev change after v2.3.1-951. A file read through the direct path (opened read-only, no backing file) answers `FS_IOC_GETVERSION` from the inode instead of opening the backing file, and on 5.13 and newer kernels `lsattr` of such a file whose backing filesystem has no flags of its own (squashfs, erofs, ramfs) reports flags made from the inode instead of failing with `ENOTTY`. Before 5.13, `lsattr` still reaches the backing filesystem, which reports all its flags.
+- webui/: a manual UID above 4294967295 is refused instead of saved; one such entry made the boot re-apply every saved exclusion fail. A UID typed with leading zeros is saved as the number, and an exclusion saved with them can be removed.
+- module/: `service.sh` applies the saved exclusions one by one when applying them together fails, so one UID `nm` refuses no longer leaves the others unapplied.
+- webui/: adding, removing and clearing exclusions run one after another: two at once no longer save a list without one of the changes.
+- webui/: the isolated-UID switch refuses a change while the previous one runs; a quick on and off could leave blocking on at the next boot with the switch off.
+- webui/: pull-to-refresh of the app list ends when the search text changes during the refresh.
+- webui/: after a language switch, a text missing from the new language shows the English one instead of the previous language's.
+- README: rules whose target is on a writable mount are root-only configuration, and why.
+- Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
