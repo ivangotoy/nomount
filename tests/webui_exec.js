@@ -334,6 +334,21 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         } catch (e) { fail(`loadExclusions: ${e.message}`); }
     }
 
+    // the theme colour read from the page: a near-gray --primary (saturation 1-9 %) is not taken as the seed, a coloured one is
+    {
+        const primary = (vars) => new Function('document', 'getComputedStyle',
+            'let _nmLastAppliedPrimary = null;\n' + extract('hexToHSL') + '\n' + extract('normalizeColor') + '\n' + extract('isBaselineGray') +
+            '\n' + extract('readThemePrimary') + '\nreturn readThemePrimary;')(
+            { documentElement: {}, body: null, querySelector: () => null },
+            () => ({ getPropertyValue: (n) => vars[n] || '' }))();
+        try {
+            const gray = primary({ '--primary': '#807a85', '--md-sys-color-primary': '#1e88e5' });
+            const blue = primary({ '--primary': '#1e88e5' });
+            if (gray !== '#1e88e5' || blue !== '#1e88e5')
+                fail(`readThemePrimary: near-gray --primary gave ${gray}, a blue one gave ${blue} (want #1e88e5 both)`);
+        } catch (e) { fail(`readThemePrimary: ${e.message}`); }
+    }
+
     // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language
     const lm = src.match(/await setAppLocale\((.+), false\);/);
     if (!lm) fail('start-up setAppLocale call not found');

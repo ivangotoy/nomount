@@ -437,7 +437,7 @@ function normalizeColor(v) {
 
 function isBaselineGray(hex) {
     const { s } = hexToHSL(hex);
-    return s < 0.1;
+    return s < 10;
 }
 
 function readThemePrimary() {
