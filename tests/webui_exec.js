@@ -316,6 +316,24 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         } catch (e) { fail(`setAppLocale: ${e.message}`); }
     }
 
+    // an exclusion saved with leading zeros (lists written before the uid was saved as a number) keeps its app label:
+    // the card of the uid the kernel lists finds the saved entry
+    {
+        const cards = [];
+        const load = new Function('document', 'readUiState', 'requestAnimationFrame', 'buildExclusionCard', 'renderEmptyState',
+            'renderTextState', 'showToast', 'translate',
+            'let exclusionsLoadId = 0;\n' + pick(/const uidKey = .*\n/) + extract('parseExclusionsJson') + '\n' + extract('loadExclusions') +
+            '\nreturn loadExclusions;')(
+            { getElementById: () => ({ replaceChildren() {} }), createDocumentFragment: () => ({ appendChild() {} }) },
+            async () => ({ uids: '[10123]', exclusions: '[{"uid":"010123","label":"Bank","pkg":"p.bank"}]' }),
+            (f) => f(), (uid, app) => { cards.push({ uid, app }); return {}; }, () => {}, () => {}, () => {}, (k) => k);
+        try {
+            await load();
+            if (cards.length !== 1 || !cards[0].app || cards[0].app.label !== 'Bank')
+                fail(`exclusion saved as 010123, kernel lists 10123: card ${JSON.stringify(cards)}`);
+        } catch (e) { fail(`loadExclusions: ${e.message}`); }
+    }
+
     // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language
     const lm = src.match(/await setAppLocale\((.+), false\);/);
     if (!lm) fail('start-up setAppLocale call not found');

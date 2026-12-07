@@ -1070,7 +1070,7 @@ async function loadExclusions() {
         } catch (e) { console.warn("No UIDs found or parse error"); }
 
         const savedData = parseExclusionsJson(state.exclusions);
-        const appsMap = new Map(savedData.map(app => [String(app.uid), app]));
+        const appsMap = new Map(savedData.map(app => [uidKey(app.uid), app]));
 
         requestAnimationFrame(() => {
             if (loadId !== exclusionsLoadId) return;
