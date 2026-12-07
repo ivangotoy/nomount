@@ -42,6 +42,7 @@
 /* node flags */
 #define NM_NODE_NATIVE_FILE (1 << 0)
 #define NM_NODE_HAS_ANCHOR  (1 << 1)
+#define NM_NODE_HAS_OPAQUE (1 << 2)
 
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
@@ -122,6 +123,7 @@ struct nm_rule {
     unsigned int deny_start;
     unsigned int deny_end;
     u16 flags;
+    u8 d_type;
 };
 
 struct nm_rule_array {
@@ -143,6 +145,7 @@ struct nm_node {
     u16 name_len;
     u16 name_hash;
     u8 flags;
+    u8 needs_proxy_count;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
     char path[];
