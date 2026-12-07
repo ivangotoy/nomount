@@ -26,6 +26,8 @@ struct dir {
     loff_t pos[MAXE];         /* position that re-reads real entry i */
     loff_t eof;
     bool compat;
+    bool hidden[MAXE];        /* the proxy hides real entry i (a rule lists it as a virtual child) */
+    int chunk;                /* entries the filesystem reads per iterate call, 0 = until the end (FUSE: a page) */
 };
 struct ent { int id; loff_t d_off; };   /* id < n real, n + k virtual k */
 struct stream { struct nm_rd_state st; loff_t pos; bool base; int fs_error; };
@@ -50,20 +52,28 @@ static int getdents(struct stream *s, struct dir *d, int cap, struct ent *out)
     int got = 0, i;
     bool emitted = false;   /* an entry reached the caller's actor, fitting or not (the driver's proxy_ctx.emitted) */
     if (!is_virtual(s, d, s->pos)) {
-        if (s->pos == 0) i = 0;
-        else if (s->pos == d->eof) i = d->n;
-        else {
-            for (i = 0; i < d->n && d->pos[i] != s->pos; i++) {}
-            if (i == d->n) { s->fs_error++; return 0; }   /* the filesystem was given a position it never made */
-        }
-        for (; i < d->n; i++) {
-            emitted = true;
-            if (got == cap) { s->pos = d->pos[i]; goto real_done; }
-            if (got) out[got - 1].d_off = d->pos[i];
-            note_real(s, d, d->pos[i]);
-            out[got++].id = i;
-        }
-        s->pos = d->eof;
+        loff_t before;
+        do {   /* one iterate call of the filesystem per round, again while nm_rd_read_on() says so */
+            int read = 0;
+            before = s->pos;
+            if (s->pos == 0) i = 0;
+            else if (s->pos == d->eof) i = d->n;
+            else {
+                for (i = 0; i < d->n && d->pos[i] != s->pos; i++) {}
+                if (i == d->n) { s->fs_error++; return 0; }   /* the filesystem was given a position it never made */
+            }
+            for (; i < d->n; i++) {
+                if (d->chunk && read++ == d->chunk) { s->pos = d->pos[i]; goto call_done; }
+                if (d->hidden[i]) continue;
+                emitted = true;
+                if (got == cap) { s->pos = d->pos[i]; goto real_done; }
+                if (got) out[got - 1].d_off = d->pos[i];
+                note_real(s, d, d->pos[i]);
+                out[got++].id = i;
+            }
+            s->pos = d->eof;
+call_done:  ;
+        } while (nm_rd_read_on(0, emitted, before, s->pos));
 real_done:
         note_real(s, d, s->pos);
         if (got) { out[got - 1].d_off = s->pos; return got; }
@@ -95,7 +105,8 @@ static u64 next(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; ret
 static bool used(struct dir *d, int upto, loff_t p) { for (int i = 0; i < upto; i++) if (d->pos[i] == p) return true; return p == 0; }
 
 /* fam: 0 ext4 64-bit hashes, 1 ext4 32-bit (compat), 2 small indices, 3 FUSE any value,
- * 4 ext4 64-bit with cursor-shaped positions, 5 compat with cursor-shaped positions */
+ * 4 ext4 64-bit with cursor-shaped positions, 5 compat with cursor-shaped positions,
+ * 6 FUSE read a page per call (4 entries here) with runs of 8 hidden real entries: a call can read hidden entries only */
 static void make(struct dir *d, int fam, int n, int v)
 {
     memset(d, 0, sizeof(*d));
@@ -106,21 +117,23 @@ static void make(struct dir *d, int fam, int n, int v)
             switch (fam) {
             case 0: p = (loff_t)(next() >> 1); break;
             case 1: p = (loff_t)(next() >> 33); break;
-            case 2: p = i + 2; break;
+            case 2: case 6: p = i + 2; break;
             case 3: p = (loff_t)next(); break;
             case 4: p = (i % 2) ? (loff_t)(((u64)nm_rd_candidate((unsigned)(next() % 8)) << 48) | (next() % 8)) : (loff_t)(next() >> 1); break;
             default: p = (i % 2) ? (loff_t)(((u64)nm_rd_candidate((unsigned)(next() % 8)) << 16) | (next() % 8)) : (loff_t)(next() >> 33); break;
             }
         } while (used(d, i, p));
         d->pos[i] = p;
+        if (fam == 6) d->hidden[i] = i % 12 >= 4;
     }
+    if (fam == 6) d->chunk = 4;
     if (fam == 0 || fam == 2 || fam == 4) {
         for (int i = 1; i < n; i++) for (int j = i; j > 0 && d->pos[j - 1] > d->pos[j]; j--) { loff_t t = d->pos[j]; d->pos[j] = d->pos[j - 1]; d->pos[j - 1] = t; }
     }
     switch (fam) {
     case 0: case 4: d->eof = INT64_MAX; break;
     case 1: case 5: d->eof = 0x7FFFFFFF; break;
-    case 2: d->eof = n + 2; break;
+    case 2: case 6: d->eof = n + 2; break;
     default: do d->eof = (loff_t)next(); while (used(d, n, d->eof)); break;
     }
 }
@@ -128,14 +141,15 @@ static void make(struct dir *d, int fam, int n, int v)
 static int check(struct dir *d, bool base, const char *what)
 {
     struct ent all[2 * MAXE], again[2 * MAXE], one[2];
-    int bad = 0;
+    int bad = 0, want = d->n + d->v;
+    for (int i = 0; i < d->n; i++) want -= d->hidden[i];   /* a hidden real entry is listed as its virtual child */
     for (int cap = 1; cap <= 7; cap += 3) {
         struct stream s = { .base = base };
         int total = list_all(&s, d, cap, all), seen[MAXE * 2] = { 0 };
         for (int k = 0; k < total; k++) seen[all[k].id]++;
         for (int id = 0; id < d->n + d->v; id++)
-            if (seen[id] != 1) { if (!bad++) printf("  %s cap %d: entry %d listed %d times (fs errors %d)\n", what, cap, id, seen[id], s.fs_error); }
-        if (total != d->n + d->v && !bad++) printf("  %s cap %d: %d entries, want %d\n", what, cap, total, d->n + d->v);
+            if (seen[id] != (id < d->n && d->hidden[id] ? 0 : 1)) { if (!bad++) printf("  %s cap %d: entry %d listed %d times (fs errors %d)\n", what, cap, id, seen[id], s.fs_error); }
+        if (total != want && !bad++) printf("  %s cap %d: %d entries, want %d\n", what, cap, total, want);
         /* telldir after every entry, seekdir back to each, read one */
         for (int k = 0; k < total && !bad; k++) {
             s.pos = all[k].d_off;
@@ -153,7 +167,7 @@ static int check(struct dir *d, bool base, const char *what)
         struct stream z = { .base = base };
         getdents(&z, d, 0, one);
         int total = list_all(&z, d, 4, all);
-        if (total != d->n + d->v) { bad++; printf("  %s: after a call with no room for an entry, %d entries, want %d\n", what, total, d->n + d->v); }
+        if (total != want) { bad++; printf("  %s: after a call with no room for an entry, %d entries, want %d\n", what, total, want); }
     }
     return bad;
 }
@@ -161,9 +175,9 @@ static int check(struct dir *d, bool base, const char *what)
 int main(int argc, char **argv)
 {
     bool base = argc > 1 && !strcmp(argv[1], "base");
-    static const char *names[] = { "ext4-64", "ext4-32-compat", "index", "fuse-any", "ext4-64-cursor-shaped", "compat-cursor-shaped" };
+    static const char *names[] = { "ext4-64", "ext4-32-compat", "index", "fuse-any", "ext4-64-cursor-shaped", "compat-cursor-shaped", "fuse-paged-hidden" };
     int failed = 0;
-    for (int fam = 0; fam < 6; fam++) {
+    for (int fam = 0; fam < 7; fam++) {
         int bad_dirs = 0;
         for (int seed = 0; seed < 300; seed++) {
             struct dir d;

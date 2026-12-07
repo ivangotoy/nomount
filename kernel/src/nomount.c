@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/uaccess.h>
 #include <asm/ioctls.h>
+#include <linux/sched/signal.h>
 #include "nomount.h"
 
 /*** Helpers ***/
@@ -696,10 +697,16 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         .ctx.actor = nm_actor_proxy, .ctx.pos = ctx->pos, .orig_ctx = ctx,
         .dir_node = dir_node, .rd = rd, .fsuid = fsuid, .native_view = native_view, .compat = compat,
     };
-    res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
+    loff_t before;
+    do {
+        before = proxy_ctx.ctx.pos;
+        res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
+    } while (nm_rd_read_on(res, proxy_ctx.emitted, before, proxy_ctx.ctx.pos) && !fatal_signal_pending(current));
     ctx->pos = proxy_ctx.ctx.pos;
     nm_rd_note_real(rd, ctx->pos, compat);
     if (res < 0 || proxy_ctx.emitted) return res;
+    /* stopped by a fatal signal before the end of the real entries: no virtual phase yet */
+    if (nm_rd_read_on(res, false, before, ctx->pos)) return -EINTR;
     if (!nm_rd_enter_virtual(rd)) return res;
     ctx->pos = nm_rd_pack(rd, 0, 0, compat);
 

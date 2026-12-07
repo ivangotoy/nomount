@@ -71,6 +71,16 @@ static inline bool nm_rd_enter_virtual(struct nm_rd_state *st)
     return false;
 }
 
+/*
+ * after a real-phase iterate call: call the filesystem again when it passed no entry on (every entry it read
+ * was hidden) and its position moved. A filesystem that reads a page per call (FUSE) returns before its end;
+ * only a call that leaves the position where it was is the end of the real entries.
+ */
+static inline bool nm_rd_read_on(int res, bool emitted, loff_t before, loff_t after)
+{
+    return res >= 0 && !emitted && after != before;
+}
+
 static inline loff_t nm_rd_pack(const struct nm_rd_state *st, u32 id, u32 frag, bool compat)
 {
     if (compat) return (loff_t)(((u64)st->tag << 16) | (id & 0xFFFF));

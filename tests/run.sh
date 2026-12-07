@@ -113,6 +113,13 @@ grep -q 'nm_rd_get(file, true))) return nm_call_iterate(real_file, ctx, fop);' "
     awk '/^static int nm_hijacked_iterate_dir\(/,/^}$/' "$K_SRC" | grep -q 'return orig_fop ? nm_iterate_noted(file, file, ctx, orig_fop) : -ENOTDIR;' &&
     ok "driver: pass-through positions are noted, allocation failure falls back to a plain pass-through" || bad "driver: pass-through hands out positions it does not note"
 
+# --- driver: a filesystem that reads a page per call (FUSE) passing on no entry is read on, not taken as the end (static check;
+# the decision itself is nm_rd_read_on() in the readdir model)
+awk '/^static int nm_iterate_view\(/,/^}$/' "$K_SRC" > "$W/view"
+grep -q 'while (nm_rd_read_on(res, proxy_ctx.emitted, before, proxy_ctx.ctx.pos)' "$W/view" &&
+    grep -q 'if (nm_rd_read_on(res, false, before, ctx->pos)) return -EINTR;' "$W/view" &&
+    ok "driver: a page of hidden real entries is read on before the virtual phase" || bad "driver: a page of hidden real entries ends the real phase early"
+
 # --- driver: a failed inode or info allocation for a rule lookup is -ENOMEM (static check)
 awk '/^static struct dentry \*nm_materialize_rule\(/,/^}$/' "$K_SRC" > "$W/materialize"
 grep -q 'struct dentry \*res = ERR_PTR(-ENOMEM);' "$W/materialize" && ! grep -q 'ENODATA' "$W/materialize" &&
