@@ -308,6 +308,8 @@ if have zig; then
         "$W/bin/nm-x86_64" --try-lock < "$lk"; free=$?
         [ -e "$W/held" ] && [ "$busy" -eq 1 ] && [ "$free" -eq 0 ] && ok "nm --try-lock: second holder busy, lock free after the first exits" ||
             bad "nm --try-lock two holders (held=$([ -e "$W/held" ] && echo y) busy=$busy free=$free)"
+    else
+        skp "nm-x86_64 usage and nm --try-lock (not an x86_64 host)"
     fi
 else
     skp "zig cc nm (zig missing)"
@@ -1054,6 +1056,22 @@ fi
 awk '/^concurrency:/ { on = 1; next } on && /^[^ ]/ { on = 0 } on' "$R/.forgejo/workflows/module-release.yml" > "$W/concurrency"
 grep -qE '^  group: [^ ]+' "$W/concurrency" && grep -qx '  cancel-in-progress: false' "$W/concurrency" &&
     ok "module-release.yml: one release run at a time, a running one is not cancelled" || bad "module-release.yml: no top-level concurrency group with cancel-in-progress: false"
+
+# this file: a check that cannot run says so. Every if block (here-documents left out) whose body runs ok or check
+# has an else or elif at its own indent, so a false test prints a skip or a failure instead of nothing
+silent_checks() {
+    awk 'hd != "" { t = $0; gsub(/[ \t]/, "", t); if (t == hd) hd = ""; next }
+    {
+        ind = match($0, /[^ \t]/) - 1; line = substr($0, ind + 1)
+        if (match($0, /<<-?[ \t]*.?[A-Za-z0-9_]+/)) { hd = substr($0, RSTART + 2, RLENGTH - 2); gsub(/[^A-Za-z0-9_]/, "", hd) }
+        if (n && ind == lvl[n] && line ~ /^(else|elif)([ \t;]|$)/) { n--; next }
+        if (n && ind == lvl[n] && line ~ /^fi([ \t;]|$)/) { if (hasok[n]) { print "if block at line " start[n] " prints nothing when its test is false"; bad++ } n--; next }
+        if (line ~ /^if[ \t]/ && line !~ /^if[ \t]*\(/ && line !~ /;[ \t]*fi[ \t]*$/) { n++; lvl[n] = ind; start[n] = NR; hasok[n] = 0 }
+        if (line ~ /(^|[ \t;&|({])(ok|check) /) for (i = 1; i <= n; i++) hasok[i] = 1
+    }
+    END { exit bad != 0 }' "$1"
+}
+check "tests/run.sh: every check block reports a skip or a failure when it cannot run" silent_checks "$R/tests/run.sh"
 
 echo "summary: $pass passed, $fail failed, $skip skipped"
 [ "$fail" -eq 0 ]
