@@ -997,6 +997,12 @@ EOF
     rel_vc nolist "" LIST_FAIL=1
     [ "$rv_rc" -ne 0 ] && [ "$rv_published" = 0 ] && [ "$rv_moved" = no ] && ok "module-ci.sh release: unreadable release list -> nothing published" ||
         { bad "release unreadable list (rc=$rv_rc published=$rv_published pushed=$rv_moved)"; tail -n 3 "$RV/nolist/out"; }
+    # the helper's early return (its fixture repo cannot be made) still sets every result the checks read under set -u
+    mkdir -p "$W/gitfail"; printf '#!/bin/sh\nexit 1\n' > "$W/gitfail/git"; chmod +x "$W/gitfail/git"
+    ( unset rv_shipped rv_published rv_moved rv_token; PATH="$W/gitfail:$PATH"; rel_vc early ""
+      echo "rel_vc rc=$rv_rc shipped=[$rv_shipped] published=[$rv_published] moved=[$rv_moved] token=[$rv_token]" ) > "$RV/early.out" 2>&1
+    grep -q '^rel_vc rc=99 ' "$RV/early.out" && ok "module-ci.sh release helper: a fixture that cannot be made is reported, the run goes on" ||
+        bad "release helper early return: $(cat "$RV/early.out")"
 else
     skp "module-ci.sh release versionCode (bash/python3/git/zip/unzip missing)"
 fi
