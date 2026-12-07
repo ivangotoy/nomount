@@ -127,7 +127,7 @@ Notes:
 - Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
 
 ### Fork fixes after v2.3.1-967
-- Also in this release: upstream's dev changes after v2.3.1-967. A hijacked directory passes its real entries through NoMount's filter only while one of its children needs it, the virtual children are emitted in fewer steps, and a directory with an opaque rule listed through its own inode lists its virtual children without reading its real entries.
+- Also in this release: upstream's dev changes after v2.3.1-967. A virtual child's file type comes from its rule's saved type instead of a read of the backing inode, and a directory with an opaque rule, listed through its own inode while NoMount adds entries to it, lists NoMount's entries without reading its real ones. Upstream's skip of NoMount's filter when no child needs it is not taken: it could list a real entry twice or end the listing before all real entries.
 - kernel/: a directory on a filesystem that reads its entries a page at a time (FUSE) lists every real entry when a whole page of them is hidden by rules; before, the listing went on to the virtual children after that page and the real entries after it were never listed.
 - kernel/: a directory with an opaque rule, listed through its own inode, lists a child file whose rule was added before the directory had any rule; before, that file was listed nowhere.
 - webui/: an exclusion saved with a UID written with leading zeros shows its app's label and package instead of only the UID.
