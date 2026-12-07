@@ -710,7 +710,10 @@ CC=$(command -v cc || command -v gcc || command -v clang || true)
 if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main -c "$R/userspace/src/nm.c" -o "$W/nm.o" 2>"$W/cc.out" &&
    "$CC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$W/nm.o" -o "$W/nm-fake" 2>>"$W/cc.out"; then
     ok "nm.c builds against the fake driver"
-    nm_fake() { : > "$W/drv.log"; NM_FAKE_LOG="$W/drv.log" "$W/nm-fake" "$@" > "$W/nm.out" 2>&1; }
+    # nm runs under a time bound: an nm that never ends its request loop fails its check instead of holding the run
+    to=; have timeout && to="timeout 10"
+    # shellcheck disable=SC2086
+    nm_fake() { : > "$W/drv.log"; NM_FAKE_LOG="$W/drv.log" $to "$W/nm-fake" "$@" > "$W/nm.out" 2>&1; }
     nm_fake clear; rc=$?
     [ "$rc" -eq 0 ] && [ "$(cat "$W/drv.log")" = "cmd=6 uid=0 arg1=0 size=0" ] && ok "nm clear: clears all" || bad "nm clear (rc=$rc): $(cat "$W/drv.log")"
     nm_fake clear all; rc=$?
@@ -724,7 +727,8 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
         [ "$rc" -eq 1 ] && [ ! -s "$W/drv.log" ] && grep -q 'Usage' "$W/nm.out" && ok "nm clear $word: rejected, nothing sent" ||
             bad "nm clear $word (rc=$rc) sent: $(cat "$W/drv.log")"
     done
-    nm_split() { : > "$W/drv.log"; NM_FAKE_LOG="$W/drv.log" "$W/nm-fake" "$@" > "$W/nm.stdout" 2> "$W/nm.stderr"; }
+    # shellcheck disable=SC2086
+    nm_split() { : > "$W/drv.log"; NM_FAKE_LOG="$W/drv.log" $to "$W/nm-fake" "$@" > "$W/nm.stdout" 2> "$W/nm.stderr"; }
     nm_split rule add --uid abc /a /b; rc=$?
     [ "$rc" -eq 1 ] && [ ! -s "$W/nm.stdout" ] && grep -q 'invalid --uid' "$W/nm.stderr" && ok "nm: argument errors go to stderr" ||
         bad "nm argument error (rc=$rc) stdout: $(cat "$W/nm.stdout") stderr: $(cat "$W/nm.stderr")"
