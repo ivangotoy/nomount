@@ -1,6 +1,6 @@
 {
-  "version": "v2.3.1 (967-9bedb8f-dev)-ci11",
-  "versionCode": 967,
-  "zipUrl": "https://git.digtvbg.com/ivangotoy/nomount/releases/download/v2.3.1-967-9bedb8f-dev-ci11/NoMount-v2.3.1-967-9bedb8f-dev-ci11.zip",
-  "changelog": "https://git.digtvbg.com/ivangotoy/nomount/raw/commit/9bedb8f8a8ae6582573bea54b0e4d377d8ac8ece/CHANGELOG.md"
+  "version": "v2.3.1 (983-df0ce8e-dev)-ci12",
+  "versionCode": 983,
+  "zipUrl": "https://git.digtvbg.com/ivangotoy/nomount/releases/download/v2.3.1-983-df0ce8e-dev-ci12/NoMount-v2.3.1-983-df0ce8e-dev-ci12.zip",
+  "changelog": "https://git.digtvbg.com/ivangotoy/nomount/raw/commit/df0ce8e8206a6717675dfdc03e30b3416cdbfa97/CHANGELOG.md"
 }
