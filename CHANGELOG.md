@@ -125,3 +125,12 @@ Notes:
 - webui/: after a language switch, a text missing from the new language shows the English one instead of the previous language's.
 - README: rules whose target is on a writable mount are root-only configuration, and why.
 - Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
+
+### Fork fixes after v2.3.1-967
+- Also in this release: upstream's dev changes after v2.3.1-967. A hijacked directory passes its real entries through NoMount's filter only while one of its children needs it, the virtual children are emitted in fewer steps, and a directory with an opaque rule listed through its own inode lists its virtual children without reading its real entries.
+- kernel/: a directory on a filesystem that reads its entries a page at a time (FUSE) lists every real entry when a whole page of them is hidden by rules; before, the listing went on to the virtual children after that page and the real entries after it were never listed.
+- kernel/: a directory with an opaque rule, listed through its own inode, lists a child file whose rule was added before the directory had any rule; before, that file was listed nowhere.
+- webui/: an exclusion saved with a UID written with leading zeros shows its app's label and package instead of only the UID.
+- webui/: a near-gray system theme colour is no longer taken as the Material You seed colour.
+- README: the writable-mount note says a write in flight through a redirected file can hang the suspend.
+- Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
