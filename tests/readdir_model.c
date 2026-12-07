@@ -4,7 +4,8 @@
  * driver's own code (kernel/src/nomount_readdir.h, included verbatim); the
  * loop around them follows nm_iterate_view() / nm_emit_virtual_children().
  * Checks for every position family: each entry listed exactly once whatever
- * the getdents buffer size, telldir/seekdir after every entry, rewind.
+ * the getdents buffer size (one with no room for an entry included),
+ * telldir/seekdir after every entry, rewind.
  *   readdir_model        driver logic, exit 0 when every family passes
  *   readdir_model base   the previous fixed-signature logic (expected to fail)
  */
@@ -47,6 +48,7 @@ static void note_real(struct stream *s, struct dir *d, loff_t pos) { if (!s->bas
 static int getdents(struct stream *s, struct dir *d, int cap, struct ent *out)
 {
     int got = 0, i;
+    bool emitted = false;   /* an entry reached the caller's actor, fitting or not (the driver's proxy_ctx.emitted) */
     if (!is_virtual(s, d, s->pos)) {
         if (s->pos == 0) i = 0;
         else if (s->pos == d->eof) i = d->n;
@@ -55,6 +57,7 @@ static int getdents(struct stream *s, struct dir *d, int cap, struct ent *out)
             if (i == d->n) { s->fs_error++; return 0; }   /* the filesystem was given a position it never made */
         }
         for (; i < d->n; i++) {
+            emitted = true;
             if (got == cap) { s->pos = d->pos[i]; goto real_done; }
             if (got) out[got - 1].d_off = d->pos[i];
             note_real(s, d, d->pos[i]);
@@ -64,6 +67,7 @@ static int getdents(struct stream *s, struct dir *d, int cap, struct ent *out)
 real_done:
         note_real(s, d, s->pos);
         if (got) { out[got - 1].d_off = s->pos; return got; }
+        if (emitted) return 0;
         if (!s->base && !nm_rd_enter_virtual(&s->st)) return 0;
         s->pos = pack(s, d, 0);
     }
@@ -143,6 +147,13 @@ static int check(struct dir *d, bool base, const char *what)
         s.pos = 0;
         int t2 = list_all(&s, d, cap, again);
         if (!bad && (t2 != total || memcmp(again, all, sizeof(all[0]) * (size_t)total))) { bad++; printf("  %s cap %d: second pass after rewind differs\n", what, cap); }
+    }
+    /* a getdents whose buffer fits no entry (EINVAL to the caller), then a listing: nothing is lost */
+    if (!bad) {
+        struct stream z = { .base = base };
+        getdents(&z, d, 0, one);
+        int total = list_all(&z, d, 4, all);
+        if (total != d->n + d->v) { bad++; printf("  %s: after a call with no room for an entry, %d entries, want %d\n", what, total, d->n + d->v); }
     }
     return bad;
 }
