@@ -712,7 +712,7 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
 
 emit_virtual:
     if (likely(!uid_blocked))
-        nm_emit_virtual_children(ctx, dir_node, fsuid, native_view, rd, compat);
+        nm_emit_virtual_children(ctx, dir_node, fsuid, native_view && !opaque, rd, compat);
     return res;
 }
 

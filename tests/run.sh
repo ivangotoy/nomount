@@ -120,6 +120,10 @@ grep -q 'while (nm_rd_read_on(res, proxy_ctx.emitted, before, proxy_ctx.ctx.pos)
     grep -q 'if (nm_rd_read_on(res, false, before, ctx->pos)) return -EINTR;' "$W/view" &&
     ok "driver: a page of hidden real entries is read on before the virtual phase" || bad "driver: a page of hidden real entries ends the real phase early"
 
+# --- driver: an opaque dir listed through its native inode hides the real entries, so it lists its native-file children itself (static check)
+grep -q 'nm_emit_virtual_children(ctx, dir_node, fsuid, native_view && !opaque, rd, compat);' "$W/view" &&
+    ok "driver: an opaque dir's native view lists the children that are native files" || bad "driver: an opaque dir's native view lists its native-file children nowhere"
+
 # --- driver: a failed inode or info allocation for a rule lookup is -ENOMEM (static check)
 awk '/^static struct dentry \*nm_materialize_rule\(/,/^}$/' "$K_SRC" > "$W/materialize"
 grep -q 'struct dentry \*res = ERR_PTR(-ENOMEM);' "$W/materialize" && ! grep -q 'ENODATA' "$W/materialize" &&
