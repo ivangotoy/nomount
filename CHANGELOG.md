@@ -134,3 +134,9 @@ Notes:
 - webui/: a near-gray system theme colour is no longer taken as the Material You seed colour.
 - README: the writable-mount note says a write in flight through a redirected file can hang the suspend.
 - Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
+
+### Fork fixes after v2.3.1-983
+- Also in this release: upstream's dev changes after v2.3.1-983. Weak revalidation of a NoMount dentry returns 0 and the revalidate callbacks are one function per kernel range, an unreachable rebinding helper is removed, and a lookup of a name hidden by a whiteout rule no longer leaves a cached negative dentry.
+- CI: a release builds exactly the dispatched commit; upstream changes reach a release only through a merge committed to main beforehand, not by a merge made at release time.
+- CI: the kernel-module build images are pinned by digest.
+- Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
