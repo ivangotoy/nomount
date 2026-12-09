@@ -940,6 +940,25 @@ EOF
     build_link "symlinked desc" 'echo zip > "$OUT/module.zip"; ln -s "$PWD/target" "$OUT/desc"' 'desc is not a regular file'
     build_link "symlinked .ci-out" 'mv "$OUT" "$OUT.real"; ln -s "$OUT.real" "$OUT"; echo zip > "$OUT/module.zip"' 'is not a directory'
     build_link "hard-linked desc" 'echo zip > "$OUT/module.zip"; ln "$PWD/target" "$OUT/desc"' 'desc is not a regular file'
+    # the build is of the dispatched commit as it is: an upstream named in the conf with commits the commit
+    # lacks is neither fetched nor merged (upstream reaches a release only through a merge committed to main)
+    build_upstream() {
+        _b="$BW/upstream"; _u="$BW/upstream.git"; mkdir -p "$_b/.forgejo"
+        cp "$R/.forgejo/module-ci.sh" "$_b/.forgejo/"
+        printf 'UPSTREAM_URL=file://%s\nUPSTREAM_BRANCH=main\nbuild() { git rev-parse HEAD > "$OUT/module.zip"; }\n' "$_u" > "$_b/.forgejo/module-ci.conf"
+        (cd "$_b" && git init -q && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm t &&
+         git init -q --bare "$_u" && git checkout -q -b up && echo up > up-only &&
+         git add up-only && git -c user.name=t -c user.email=t@example.invalid commit -qm up-only &&
+         git push -q "$_u" up:refs/heads/main && git checkout -q - && git branch -q -D up) > /dev/null 2>&1 || return 1
+        _base=$(git -C "$_b" rev-parse HEAD); : > "$_b/setpriv.log"
+        (cd "$_b" && env PATH="$BW/bin:$PATH" SETPRIV_LOG="$_b/setpriv.log" SERVER_URL=https://forge.invalid \
+            REPOSITORY=owner/repo BASE_SHA="$_base" bash .forgejo/module-ci.sh build "$_b") > "$_b/out.log" 2>&1 ||
+            { tail -n 2 "$_b/out.log"; return 1; }
+        [ "$(cat "$_b/.ci-out/module.zip")" = "$_base" ] && [ "$(git -C "$_b" rev-parse HEAD)" = "$_base" ] &&
+            [ ! -e "$_b/.ci-out/merge.bundle" ] ||
+            { echo "built $(cat "$_b/.ci-out/module.zip"), HEAD $(git -C "$_b" log -1 --format=%s), bundle $(ls "$_b/.ci-out")"; return 1; }
+    }
+    check "module-ci.sh build step: an upstream ahead of the dispatched commit is not merged into the build" build_upstream
 fi
 
 # --- release mode end to end against an offline fake forge: the versionCode it ships must exceed the one main's
@@ -951,7 +970,7 @@ if have bash && have python3 && have git && have zip && have unzip; then
     rel_vc() {
         _c=$RV/$1; _uj=$2; shift 2
         # set before the early return below: the checks read them all under set -u
-        rv_shipped=; rv_published=; rv_moved=; rv_token=
+        rv_shipped=; rv_published=; rv_moved=; rv_token=; rv_parent=; rv_target=
         rm -rf "$_c"; mkdir -p "$_c/stub" "$_c/seed/.forgejo" "$_c/work/.ci-out" "$_c/job" "$_c/forge/owner" "$_c/zip"
         export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
         printf 'ZIP_PREFIX=Mod\nVERSION_CODE_FLOOR=0\nVERSION_CODE_OFFSET=5\n' > "$_c/seed/.forgejo/module-ci.conf"
@@ -960,7 +979,7 @@ if have bash && have python3 && have git && have zip && have unzip; then
             (cd "$_c/seed" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm seed &&
              git push -q "$_c/forge/owner/repo.git" HEAD:refs/heads/main) || { rv_rc=99; return; }
         _base=$(git -C "$_c/seed" rev-parse HEAD)
-        printf '%s\n\n' "$_base" > "$_c/work/.ci-out/src"; echo x > "$_c/work/.ci-out/desc"
+        [ -n "${RV_SRC:-}" ] && printf '%s\n%s\n' "$RV_SRC" "$RV_SRC" > "$_c/work/.ci-out/src"; echo x > "$_c/work/.ci-out/desc"
         printf 'id=mod\nversion=v1.0 (100-abc-dev)\nversionCode=100\n' > "$_c/zip/module.prop"
         (cd "$_c/zip" && zip -q "$_c/work/.ci-out/module.zip" module.prop)
         cat > "$_c/stub/curl" <<'EOF'
@@ -992,6 +1011,8 @@ EOF
         rv_published=$(grep -c '^POST \|^PATCH ' "$_c/calls")
         rv_moved=$([ "$(git --git-dir="$_c/forge/owner/repo.git" rev-parse main)" = "$_base" ] && echo no || echo yes)
         grep -q "$_tok" "$_c/argv" "$_c/out" && rv_token=leaked || rv_token=clean
+        rv_parent=$(git --git-dir="$_c/forge/owner/repo.git" rev-parse main^ 2>/dev/null)
+        rv_target=$(grep -c "\"target_commitish\": \"$_base\"" "$_c/argv")
     }
     rel_vc normal ""
     [ "$rv_rc" -eq 0 ] && [ "$rv_shipped" = 105 ] && [ "$rv_token" = clean ] && ok "module-ci.sh release: versionCode = built + offset when nothing newer is published" ||
@@ -1002,6 +1023,11 @@ EOF
     rel_vc listed "" LIST_JSON='[{"id": 3, "draft": true, "body": "versionCode 900"}, {"id": 2, "draft": false, "body": "Built by module-release #6.\nversionCode 110\nsha256 x"}]'
     [ "$rv_rc" -eq 0 ] && [ "$rv_shipped" = 111 ] && ok "module-ci.sh release: a published release with a higher versionCode -> one more (drafts ignored)" ||
         { bad "release listed (rc=$rv_rc shipped=$rv_shipped)"; tail -n 3 "$RV/listed/out"; }
+    # a build output naming another commit (a merge, as the build step once wrote) changes nothing: the release is
+    # published at the dispatched commit and main gets only the update.json commit on top of it
+    RV_SRC=1111111111111111111111111111111111111111; rel_vc othersrc ""; RV_SRC=
+    [ "$rv_rc" -eq 0 ] && [ "$rv_parent" = "$_base" ] && [ "$rv_target" = 1 ] && ok "module-ci.sh release: publishes the dispatched commit, no merge pushed" ||
+        { bad "release othersrc (rc=$rv_rc main^=$rv_parent target=$rv_target)"; tail -n 3 "$RV/othersrc/out"; }
     rel_vc notnum '{"versionCode": "abc"}'
     [ "$rv_rc" -ne 0 ] && [ "$rv_published" = 0 ] && [ "$rv_moved" = no ] && ok "module-ci.sh release: non-number versionCode in update.json -> nothing published" ||
         { bad "release non-number update.json (rc=$rv_rc published=$rv_published pushed=$rv_moved)"; tail -n 3 "$RV/notnum/out"; }
@@ -1010,7 +1036,7 @@ EOF
         { bad "release unreadable list (rc=$rv_rc published=$rv_published pushed=$rv_moved)"; tail -n 3 "$RV/nolist/out"; }
     # the helper's early return (its fixture repo cannot be made) still sets every result the checks read under set -u
     mkdir -p "$W/gitfail"; printf '#!/bin/sh\nexit 1\n' > "$W/gitfail/git"; chmod +x "$W/gitfail/git"
-    ( unset rv_shipped rv_published rv_moved rv_token; PATH="$W/gitfail:$PATH"; rel_vc early ""
+    ( unset rv_shipped rv_published rv_moved rv_token rv_parent rv_target; PATH="$W/gitfail:$PATH"; rel_vc early ""
       echo "rel_vc rc=$rv_rc shipped=[$rv_shipped] published=[$rv_published] moved=[$rv_moved] token=[$rv_token]" ) > "$RV/early.out" 2>&1
     grep -q '^rel_vc rc=99 ' "$RV/early.out" && ok "module-ci.sh release helper: a fixture that cannot be made is reported, the run goes on" ||
         bad "release helper early return: $(cat "$RV/early.out")"
@@ -1021,7 +1047,7 @@ fi
 # --- module-release.yml: the job builds the dispatched commit even when main has moved since. The
 # steps whose run text clones or calls `module-ci.sh build` (the merged tree for the kernel modules
 # and the build) run against local bare repos: the fork's main has a commit after BASE_SHA, the
-# upstream is the dispatched commit itself (nothing to merge). The fixture's .forgejo/module-ci.sh is
+# upstream has a commit the dispatched one lacks (never merged by the job). The fixture's .forgejo/module-ci.sh is
 # a marker script that records which commit's copy ran; the real pipeline is never reachable from
 # here, and git may use the file protocol only. Run blocks are read without PyYAML.
 wf_dispatched() {
@@ -1036,7 +1062,10 @@ wf_dispatched() {
         [ "$_c" = dispatched ] && _base=$(git -C "$_wf/seed" rev-parse HEAD)
     done
     git -C "$_wf/seed" push -q "$_wf/forge/owner/repo.git" HEAD:refs/heads/main || return 1
-    git -C "$_wf/seed" push -q "$_wf/up.git" "$_base:refs/heads/main" || return 1
+    # upstream has a commit the dispatched one lacks: the job must not fetch or merge it
+    (cd "$_wf/seed" && git checkout -q -b up "$_base" && echo up > up-only && git add up-only &&
+     git -c user.name=t -c user.email=t@example.invalid commit -qm up-only && git push -q "$_wf/up.git" up:refs/heads/main) > /dev/null 2>&1 ||
+        return 1
     python3 -I - "$R/.forgejo/workflows/module-release.yml" > "$_wf/steps.sh" <<'PY'
 import re, sys
 steps, cur = [], None
@@ -1069,7 +1098,7 @@ PY
         { echo "pre $(git -C "$_wf/job/pre" log -1 --format=%s 2>&1), src $(git -C "$_wf/job/src" log -1 --format=%s 2>&1), ran: $(tr '\n' ';' < "$_wf/marker.log")"; return 1; }
 }
 if have python3 && have git; then
-    check "module-release.yml: kernel modules, checkout and build use the dispatched commit after main moved" wf_dispatched
+    check "module-release.yml: kernel modules, checkout and build use the dispatched commit after main moved, upstream not merged" wf_dispatched
 else
     skp "module-release.yml dispatched-commit check (python3/git missing)"
 fi

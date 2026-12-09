@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds nomount.ko for one KMI, arm64 and x86_64, inside ghcr.io/ylarod/ddk-min:<kmi>
 # (steps of upstream .github/workflows/build-lkm.yml).
-#   nomount-lkm.sh <kmi> <kernel/src of the merged tree> <out dir>
+#   nomount-lkm.sh <kmi> <kernel/src of the dispatched commit> <out dir>
 set -euo pipefail
 kmi=$1 src=$(cd "$2" && pwd) out=$3
 mkdir -p "$out"; out=$(cd "$out" && pwd)

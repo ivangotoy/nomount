@@ -1,7 +1,8 @@
-# Builds the module from main merged with upstream, releases it on this forge and
-# points the module's updateJson at this repo. Logic: .forgejo/module-ci.sh,
-# per-repo settings: .forgejo/module-ci.conf. nomount only: the kernel modules are
-# built first, one ddk image per KMI (.forgejo/nomount-lkm.sh), from the merged tree.
+# Builds the module from the dispatched commit of main (upstream is not fetched: it reaches a
+# release only through a merge committed to main), releases it on this forge and points the
+# module's updateJson at this repo. Logic: .forgejo/module-ci.sh, per-repo settings:
+# .forgejo/module-ci.conf. nomount only: the kernel modules are built first, one ddk image
+# per KMI (.forgejo/nomount-lkm.sh), from the same commit.
 name: module-release
 
 on:
@@ -18,16 +19,12 @@ jobs:
     runs-on: kernelsu-ci
     timeout-minutes: 170
     steps:
-      - name: Merged tree for the kernel modules (no forge token)
+      - name: Tree for the kernel modules (no forge token)
         env:
           SERVER_URL: ${{ github.server_url }}
           REPOSITORY: ${{ github.repository }}
           BASE_SHA: ${{ github.sha }}
-          GIT_AUTHOR_NAME: Ivan Angelov
-          GIT_AUTHOR_EMAIL: ivangotoy@gmail.com
-          GIT_COMMITTER_NAME: Ivan Angelov
-          GIT_COMMITTER_EMAIL: ivangotoy@gmail.com
-          # module-ci.sh does not run in this step: a stalled clone or fetch fails instead of hanging
+          # module-ci.sh does not run in this step: a stalled clone fails instead of hanging
           GIT_HTTP_LOW_SPEED_LIMIT: 1024
           GIT_HTTP_LOW_SPEED_TIME: 60
         run: |
@@ -35,10 +32,6 @@ jobs:
           git clone -q --branch main "$SERVER_URL/$REPOSITORY.git" pre
           cd pre
           git checkout -q -B main "$BASE_SHA"
-          url=$(sed -n 's/^UPSTREAM_URL=//p' .forgejo/module-ci.conf)
-          branch=$(sed -n 's/^UPSTREAM_BRANCH=//p' .forgejo/module-ci.conf)
-          git fetch -q "$url" "$branch"
-          git merge-base --is-ancestor FETCH_HEAD HEAD || git merge -q --no-ff --no-edit FETCH_HEAD
           mkdir -p ../lkm
           git rev-parse HEAD:kernel/src > ../lkm/tree
       - name: Kernel modules android12-5.10
