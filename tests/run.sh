@@ -1107,6 +1107,27 @@ awk '/^concurrency:/ { on = 1; next } on && /^[^ ]/ { on = 0 } on' "$R/.forgejo/
 grep -qE '^  group: [^ ]+' "$W/concurrency" && grep -qx '  cancel-in-progress: false' "$W/concurrency" &&
     ok "module-release.yml: one release run at a time, a running one is not cancelled" || bad "module-release.yml: no top-level concurrency group with cancel-in-progress: false"
 
+# every step image or action of the release workflow is pinned: a docker:// image by @sha256 digest, an action by a
+# full commit sha (a tag can be re-pushed and change what builds the release)
+unpinned_uses() {
+    _n=0
+    for _f in "$R"/.forgejo/workflows/*.yml; do
+        grep -nE '^[[:space:]-]*uses:' "$_f" > "$W/uses" || continue
+        while IFS= read -r _l; do
+            _n=$((_n + 1))
+            _v=$(printf '%s\n' "$_l" | sed -E 's/^[0-9]+:[[:space:]-]*uses:[[:space:]]*//; s/[[:space:]]+#.*$//')
+            case $_v in
+                docker://*@sha256:*) printf '%s\n' "${_v##*@sha256:}" | grep -qxE '[0-9a-f]{64}' && continue ;;
+                docker://*) ;;
+                *@*) printf '%s\n' "${_v##*@}" | grep -qxE '[0-9a-f]{40}' && continue ;;
+            esac
+            echo "${_f#"$R"/}:${_l%%:*}: $_v"; return 1
+        done < "$W/uses"
+    done
+    [ "$_n" -gt 0 ] || { echo "no uses: lines found"; return 1; }
+}
+check "module-release.yml: every step image and action is pinned by digest or commit" unpinned_uses
+
 # this file: a check that cannot run says so. Every if block (here-documents left out) whose body runs ok or check
 # has an else or elif at its own indent, so a false test prints a skip or a failure instead of nothing
 silent_checks() {
