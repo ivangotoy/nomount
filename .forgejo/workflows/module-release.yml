@@ -16,7 +16,8 @@ concurrency:
 
 jobs:
   release:
-    runs-on: kernelsu-ci
+    # runner without the Android SDK and Gradle cache mounts: the build needs neither (ddk images, zig, make, esbuild, zip)
+    runs-on: kernelsu-ci-plain
     timeout-minutes: 170
     steps:
       - name: Tree for the kernel modules (no forge token)
