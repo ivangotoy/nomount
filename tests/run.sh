@@ -927,6 +927,9 @@ EOF
         printf 'build() { %s; }\n' "$2" > "$_b/.forgejo/module-ci.conf"
         (cd "$_b" && git init -q && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm t) > /dev/null 2>&1
         echo keep > "$_b/target"; : > "$_b/setpriv.log"
+        if [ "$(PATH="$BW/bin:$PATH" command -v setpriv)" != "$BW/bin/setpriv" ]; then
+            bad "build step $1: setpriv stub not first on PATH, not run"; return
+        fi
         _rc=0
         (cd "$_b" && env PATH="$BW/bin:$PATH" SETPRIV_LOG="$_b/setpriv.log" SERVER_URL=https://forge.invalid \
             REPOSITORY=owner/repo BASE_SHA="$(git rev-parse HEAD)" bash .forgejo/module-ci.sh build "$_b") > "$_b/out.log" 2>&1 || _rc=$?
@@ -951,6 +954,9 @@ EOF
          git add up-only && git -c user.name=t -c user.email=t@example.invalid commit -qm up-only &&
          git push -q "$_u" up:refs/heads/main && git checkout -q - && git branch -q -D up) > /dev/null 2>&1 || return 1
         _base=$(git -C "$_b" rev-parse HEAD); : > "$_b/setpriv.log"
+        if [ "$(PATH="$BW/bin:$PATH" command -v setpriv)" != "$BW/bin/setpriv" ]; then
+            echo "setpriv stub not first on PATH, not run"; return 1
+        fi
         (cd "$_b" && env PATH="$BW/bin:$PATH" SETPRIV_LOG="$_b/setpriv.log" SERVER_URL=https://forge.invalid \
             REPOSITORY=owner/repo BASE_SHA="$_base" bash .forgejo/module-ci.sh build "$_b") > "$_b/out.log" 2>&1 ||
             { tail -n 2 "$_b/out.log"; return 1; }
