@@ -1173,10 +1173,11 @@ for t in curl git bash; do
     chmod 755 "$EW/bin/$t"
 done
 REALBASH="$(command -v bash)"
+FTOK="$(printf 'fixture-%s' token)"
 : > "$EW/calls"
 if ! grep -q '^git_auth() {' "$EW/env.sh" || ! grep -q '^api() {' "$EW/env.sh"; then
     bad "release token: RELEASE_TOKEN check, api() or git_auth() not found in module-ci.sh"
-elif env PATH="$EW/bin:$PATH" TMPDIR="$EW" RELEASE_TOKEN=fixture-token RUN_NUMBER=7 "$REALBASH" "$EW/env.sh" > "$EW/err" 2>&1 \
+elif env PATH="$EW/bin:$PATH" TMPDIR="$EW" RELEASE_TOKEN="$FTOK" RUN_NUMBER=7 "$REALBASH" "$EW/env.sh" > "$EW/err" 2>&1 \
     && [ "$(sort "$EW/calls" | tr '\n' ' ')" = "curl clean git clean " ]; then
     ok "release token: module-ci.sh runs curl and git without RELEASE_TOKEN in their environment"
 else
@@ -1185,7 +1186,7 @@ fi
 : > "$EW/calls"
 if ! grep -q 'module-ci.sh release' "$EW/step.sh"; then
     bad "release token: the Release step's run block was not found in the workflow"
-elif (cd "$EW" && env PATH="$EW/bin:$PATH" RELEASE_TOKEN=fixture-token SERVER_URL=https://forge.invalid \
+elif (cd "$EW" && env PATH="$EW/bin:$PATH" RELEASE_TOKEN="$FTOK" SERVER_URL=https://forge.invalid \
         REPOSITORY=example/mod BASE_SHA=0123 RUN_NUMBER=7 "$REALBASH" -e step.sh) > "$EW/step.err" 2>&1 \
     && [ "$(tr '\n' ' ' < "$EW/calls")" = "curl clean bash token-in-env " ]; then
     ok "release token: the Release step fetches module-ci.sh without RELEASE_TOKEN, the script gets it"
