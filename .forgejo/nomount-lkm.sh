@@ -6,7 +6,21 @@ set -euo pipefail
 kmi=$1 src=$(cd "$2" && pwd) out=$3
 mkdir -p "$out"; out=$(cd "$out" && pwd)
 [ -n "${KDIR:-}" ] && [ -f "$KDIR/Makefile" ] || { echo "KDIR not available: ${KDIR:-<empty>}" >&2; exit 1; }
-command -v llvm-strip >/dev/null || { echo "llvm-strip not available" >&2; exit 1; }
+for tool in llvm-strip llvm-nm modinfo; do command -v "$tool" >/dev/null || { echo "$tool not available" >&2; exit 1; }; done
+
+# The kernel refuses to load a module that uses a symbol it does not export, or an exported symbol whose namespace
+# the module does not import (MODULE_IMPORT_NS); the images' prebuilt modpost does not check namespaces. Every
+# undefined symbol of an arm64 .ko must be in the KMI's Module.symvers, and its namespace in the .ko's import_ns.
+#   check_imports <ko> <Module.symvers>
+check_imports() {
+    local bad
+    bad=$(llvm-nm -u "$1" | awk '{print $NF}' | awk -v imp=" $(modinfo -F import_ns "$1" | tr '\n' ' ') " '
+        NR == FNR { split($0, f, "\t"); ns[f[2]] = f[5]; next }
+        !($1 in ns) { print "  " $1 ": not exported by the kernel"; next }
+        ns[$1] != "" && !index(imp, " " ns[$1] " ") { print "  " $1 ": namespace " ns[$1] " not imported" }
+    ' "$2" -)
+    [ -z "$bad" ] || { printf '%s would not load:\n%s\n' "$1" "$bad" >&2; return 1; }
+}
 
 # x86_64 kdir, as upstream (.github/workflows/build-lkm.yml): x86_64_defconfig + modules_prepare
 # without vmlinux, so modpost prints "Module.symvers is missing" for every x86_64 build. That
@@ -48,6 +62,7 @@ for arch in arm64 x86_64; do
         name="nomount-$kmi.ko"
     fi
     install -Dm644 "$w/nomount.ko" "$out/$name"
+    if [ "$arch" = arm64 ]; then check_imports "$out/$name" "$KDIR/Module.symvers"; fi
     llvm-strip --strip-unneeded -R .BTF "$out/$name"
     rm -rf "$w"
     ls -l "$out/$name"

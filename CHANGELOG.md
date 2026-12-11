@@ -140,3 +140,6 @@ Notes:
 - CI: a release builds exactly the dispatched commit; upstream changes reach a release only through a merge committed to main beforehand, not by a merge made at release time.
 - CI: the kernel-module build images are pinned by digest.
 - Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
+
+### Fork fixes after v2.3.1-992
+- CI: the release build stops when an arm64 nomount.ko uses a symbol its KMI kernel does not export, or an exported symbol whose namespace the module does not import; the kernel refuses to load such a module.
