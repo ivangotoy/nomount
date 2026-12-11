@@ -120,6 +120,14 @@ missing=$(while read -r c; do grep -q "case $c:" "$K_SRC" || echo "$c"; done < "
 awk '/switch \(payload->cmd\)/,/^    kunmap\(page\);/' "$K_SRC" | grep -A1 'default:' | grep -q 'payload->status = -EINVAL' &&
     ok "driver: unknown command answers -EINVAL" || bad "driver: unknown command reports success"
 
+# --- driver: needs_proxy_count is bookkeeping only (static check). Upstream's readdir skips the pass-through when it
+# is 0; the fork does not take that skip (it would note no real positions, list hidden entries and end the real phase
+# on a getdents without room). Any reader of it needs the fork's readdir check first: then change this case.
+grep -n 'needs_proxy_count' "$R"/kernel/src/*.c "$R"/kernel/src/*.h | grep -v 'u8 needs_proxy_count;' |
+    grep -vE 'WRITE_ONCE\((node|parent)->needs_proxy_count, (0|(node|parent)->needs_proxy_count [+-] 1)\);' > "$W/proxy-readers"
+grep -q 'needs_proxy_count' "$R/kernel/src/nomount.h" && [ ! -s "$W/proxy-readers" ] && ok "driver: needs_proxy_count is only written, never read" ||
+    bad "driver: needs_proxy_count read (needs the readdir check): $(cat "$W/proxy-readers")"
+
 # --- driver: ADD_RULE/DEL_RULE parse one kernel copy of the request, never the caller's shared page
 for c in ADD_RULE DEL_RULE; do
     awk -v c="case NM_CMD_$c:" 'index($0, c) { on = 1 } on { print } on && /^        }$/ { exit }' "$K_SRC" > "$W/case"
