@@ -381,9 +381,19 @@ else bad "post-fs-data.sh driver present (rc=$rc)"; cat "$W/script.out" "$L"; fi
 
 reset_state; export NM_STUB_NO_DRIVER=1
 run_script post-fs-data.sh; rc=$?
-if [ "$rc" -eq 1 ] && [ -e "$D/disable" ] && grep -q 'Kernel not patched' "$M/module.prop" &&
-   grep -q "lkmloader $M/lkm/nomount.ko" "$L"; then ok "post-fs-data.sh: no driver disables the module"
+if [ "$rc" -eq 1 ] && [ ! -e "$D/disable" ] && [ ! -e "$D/.booting" ] && grep -q 'Kernel not patched' "$M/module.prop" &&
+   grep -q "lkmloader $M/lkm/nomount.ko" "$L"; then ok "post-fs-data.sh: no driver stops this boot, sets no safe mode flag"
 else bad "post-fs-data.sh no driver (rc=$rc)"; cat "$W/script.out" "$L"; fi
+
+# a boot without the driver (another kernel) and then a boot with it: the second boot injects the enabled modules
+reset_state; export NOMOUNT_MODULES_DIR="$W/modules" NM_STUB_NO_DRIVER=1; mkdir -p "$W/modules/alpha"
+run_script post-fs-data.sh; run_script metamount.sh; rc1=$?
+unset NM_STUB_NO_DRIVER; : > "$L"
+run_script post-fs-data.sh; run_script metamount.sh; rc2=$?
+if [ "$rc1" -eq 1 ] && [ "$rc2" -eq 0 ] && [ "$(grep '^module' "$L")" = "module load $W/modules/alpha" ] && [ ! -e "$D/disable" ] &&
+   grep -q '^description=A metamodule' "$M/module.prop"; then ok "post-fs-data.sh + metamount.sh: a boot without the driver does not block the next boot's injection"
+else bad "boot without driver, then with it (rc1=$rc1 rc2=$rc2)"; cat "$W/script.out" "$L"; fi
+unset NOMOUNT_MODULES_DIR
 
 reset_state; echo other-boot > "$D/.booting"
 run_script post-fs-data.sh; rc=$?

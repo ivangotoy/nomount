@@ -22,10 +22,18 @@ try() {
     return 1
 }
 
-disable_module() {
-    touch "$NOMOUNT_DATA/disable"
+# ends NoMount's start for this boot: the reason goes into the description, the boot semaphore is cleared.
+# The next boot tries again (a kernel without the driver is a per-boot state).
+stop_boot() {
     sed -i "s|^description=.*|description=[$1] \\\\n$BASE_DESC|" "$PROP_FILE"
     rm -f "$BOOT_SEMAPHORE"
+}
+
+# Safe mode: as stop_boot, and every later boot skips NoMount until the WebUI switch, a reinstall or removing
+# $NOMOUNT_DATA/disable clears it
+disable_module() {
+    touch "$NOMOUNT_DATA/disable"
+    stop_boot "$1"
 }
 
 load_ko() {

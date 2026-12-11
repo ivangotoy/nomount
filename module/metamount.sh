@@ -15,7 +15,7 @@ if ! bootloop_check; then
 fi
 
 if ! ensure_lkm_loaded; then
-    disable_module "❌ Kernel not patched or module failed to load"
+    stop_boot "❌ Kernel not patched or module failed to load"
     exit 1
 fi
 
