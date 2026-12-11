@@ -839,6 +839,26 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
     [ "$rc" -eq 0 ] && grep -q '^cmd=11 uid=0 arg1=1 ' "$W/drv.log" && ok "nm uid block_isolated on: sent" || bad "nm uid block_isolated on (rc=$rc)"
     nm_split version; rc=$?
     [ "$rc" -eq 0 ] && [ "$(cat "$W/nm.stdout")" = 23 ] && [ ! -s "$W/nm.stderr" ] && ok "nm version: driver version on stdout" || bad "nm version (rc=$rc)"
+    # no driver (the request fails and no status is written): one line on stderr per run, stdout and exit codes as before
+    absent='nm: no NoMount driver answered: errno 19'
+    export NM_FAKE_ABSENT=1
+    nm_split version; rc=$?
+    [ "$rc" -eq 1 ] && [ ! -s "$W/nm.stdout" ] && [ "$(cat "$W/nm.stderr")" = "$absent" ] && ok "nm version without a driver: says so on stderr, exit 1" ||
+        bad "nm version without a driver (rc=$rc) stdout: $(cat "$W/nm.stdout") stderr: $(cat "$W/nm.stderr")"
+    nm_split uid add 10001 10002 10003; rc=$?
+    [ "$rc" -eq 1 ] && [ "$(grep -c '^cmd=' "$W/drv.log")" -eq 3 ] && [ "$(cat "$W/nm.stderr")" = "$absent" ] && ok "nm uid add of 3 uids without a driver: one line for 3 requests" ||
+        bad "nm uid add without a driver (rc=$rc) stderr: $(cat "$W/nm.stderr")"
+    nm_split rule list --json; rc=$?
+    [ "$rc" -eq 1 ] && [ "$(cat "$W/nm.stdout")" = "$(printf '[\n\n]')" ] && [ "$(cat "$W/nm.stderr")" = "$absent" ] && ok "nm rule list --json without a driver: same stdout, the line on stderr" ||
+        bad "nm rule list --json without a driver (rc=$rc) stdout: $(cat "$W/nm.stdout") stderr: $(cat "$W/nm.stderr")"
+    nm_split module load "$W/fmod" --targets=etc; rc=$?
+    [ "$rc" -eq 1 ] && [ "$(grep -c "^$absent\$" "$W/nm.stderr")" -eq 1 ] && grep -q '^nm_load_status=1$' "$W/nm.stderr" && ok "nm module load without a driver: the line once, nm_load_status=1 kept" ||
+        bad "nm module load without a driver (rc=$rc) stderr: $(cat "$W/nm.stderr")"
+    unset NM_FAKE_ABSENT
+    # an error the driver answers is named for the commands that print nothing of their own
+    export NM_FAKE_ADD_ERRNO=22; nm_split rule add /a /b; rc=$?; unset NM_FAKE_ADD_ERRNO
+    [ "$rc" -eq 1 ] && [ "$(cat "$W/nm.stderr")" = 'nm: the driver refused the request: errno 22' ] && ok "nm rule add refused by the driver: errno on stderr" ||
+        bad "nm rule add refused by the driver (rc=$rc) stderr: $(cat "$W/nm.stderr")"
 else
     if [ -n "$CC" ]; then bad "nm.c fake-driver build"; cat "$W/cc.out"; else skp "nm CLI fake-driver tests (no C compiler)"; fi
 fi

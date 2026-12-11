@@ -300,6 +300,7 @@ int main(int argc, char **argv) {
     }
 
 do_exit:
+    if (exit_code && nm_driver_error) nm_error("the driver refused the request", nm_driver_error);
     return exit_code;
 uid_zero:
     /* the driver reads the range 0-0 as the rule for all UIDs */

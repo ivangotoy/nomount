@@ -10,6 +10,7 @@
  *   NM_FAKE_ADD_ERRNO=<n>, NM_FAKE_DEL_ERRNO=<n>: add/del answer -n
  *   NM_FAKE_UIDS="<uid> ...", NM_FAKE_RULES=<count>: what the lists hold
  *   NM_FAKE_PAGE=<n>: entries per list page (default 2)
+ *   NM_FAKE_ABSENT=1: no driver: every request fails with ENODEV and no status
  */
 #include <errno.h>
 #include <stdarg.h>
@@ -90,6 +91,11 @@ long nm_test_syscall(long nr, ...)
 
     if (log && (f = fopen(log, "a")))
         fprintf(f, "cmd=%u uid=%u arg1=%u size=%u\n", p->cmd, p->target_uid, p->arg1, p->data_size);
+    if (getenv("NM_FAKE_ABSENT")) {
+        if (f) fclose(f);
+        errno = ENODEV;
+        return -1;
+    }
     if (p->magic != FAKE_MAGIC) {
         if (f) fclose(f);
         errno = EFAULT;

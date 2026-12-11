@@ -442,11 +442,26 @@ static noinline int nm_invalid_path(const char *path, int error) {
     return error;
 }
 
+static int nm_error(const char *what, int error);
+/* the first error the driver answered in this process: main() reports it for the commands that print none */
+static int nm_driver_error;
+
 static noinline int nm_send_payload(struct nm_payload *payload) {
+    static int absent_reported;
     payload->status = INT_MIN;
     unsigned long ptr = (unsigned long)payload;
     long ret = syscall(SYS_add_key, "nomount", "trigger", &ptr, sizeof(ptr), -1);
-    return payload->status == INT_MIN ? (ret < 0 ? -errno : -EIO) : payload->status;
+    if (payload->status != INT_MIN) {
+        if (payload->status < 0 && !nm_driver_error) nm_driver_error = payload->status;
+        return payload->status;
+    }
+    /* no driver wrote a status: said once per process, for every command */
+    int error = ret < 0 ? -errno : -EIO;
+    if (!absent_reported) {
+        absent_reported = 1;
+        nm_error("no NoMount driver answered", error);
+    }
+    return error;
 }
 
 /* --- module walk helpers --- */
