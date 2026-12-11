@@ -2,7 +2,8 @@
  * Host test double for the nomount driver. userspace/src/nm.c is compiled with
  * -Dsyscall=nm_test_syscall -Dmain=nm_main and linked with this file; every
  * request nm sends is appended to $NM_FAKE_LOG as one line, followed by one
- * "path=<vpath>" line per rule an add or del request carries.
+ * "path=<vpath>" line per rule an add or del request carries; an add also logs
+ * "rule flags=<flags> <vpath> -> <real path>".
  *
  * As the driver: a request without the magic fails with EFAULT and no status;
  * add/del walk their records from arg1 to data_size and write back where they
@@ -67,6 +68,11 @@ static void walk_rules(struct fake_payload *p, FILE *f, int add, const char *err
         }
         if (!v_len || v_len + r_len > p->data_size - pos - hdr) { p->status = -EINVAL; break; }
         if (f) fprintf(f, "path=%.*s\n", (int)v_len, p->buffer + pos + hdr);
+        if (f && add) {
+            struct fake_rule_hdr h;
+            memcpy(&h, p->buffer + pos, sizeof(h));
+            fprintf(f, "rule flags=%u %.*s -> %.*s\n", h.flags, (int)v_len, p->buffer + pos + hdr, (int)r_len, p->buffer + pos + hdr + v_len);
+        }
         if (!p->status && getenv(errno_env)) p->status = -atoi(getenv(errno_env));
         pos += hdr + v_len + r_len;
     }
