@@ -142,4 +142,5 @@ Notes:
 - Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
 
 ### Fork fixes after v2.3.1-992
+- Also in this release: upstream's dev changes after v2.3.1-992. The android17-6.18 module imports the VFS namespace that kernel requires of filesystems; virtual files and directories that have a backing are no longer hidden from LSMs (their labels come from the backing's xattrs); a virtual inode takes the backing's device number, link count and immutable/append/sync flags; a rule whose backing is a symlink now shows the symlink itself instead of its target; adding a rule drops a cached dentry of that name; the backing inode is cached per virtual inode. The fork keeps its own open, mmap, setattr and xattr-set handling.
 - CI: the release build stops when an arm64 nomount.ko uses a symbol its KMI kernel does not export, or an exported symbol whose namespace the module does not import; the kernel refuses to load such a module.
