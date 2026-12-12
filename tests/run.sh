@@ -197,7 +197,8 @@ awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep 'nm_can_read_direct(' | grep
     ok "driver: no direct read through a virtual inode's own empty mapping" || bad "driver: direct read through a virtual inode's own empty mapping"
 # a direct read never opens the backing file, so fsverity_file_open() never loads the verity info: ext4/f2fs then read
 # a verity file's pages unverified into the shared page cache; verity files open the backing file (static check)
-awk '/^static bool nm_can_read_direct\(/,/^}$/' "$R/kernel/src/nomount.h" | awk '/IS_VERITY\(r_inode\)/ && /return false/ { v = NR } /s_magic/ { m = NR } END { exit !(v && m && v < m) }' &&
+awk '/^static bool nm_can_read_direct\(/,/^}$/' "$R/kernel/src/nomount.h" | awk '/!info->direct_ok \|\|/ { d = NR } /IS_VERITY\(r_inode\)/ && /return false/ { v = NR } /return true;/ { t = NR } END { exit !(d && v && t && d < v && v < t) }' &&
+    awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'info->direct_ok = nm_is_direct_fs_supported(r_inode->i_sb);' &&
     ok "driver: no direct read of an fs-verity file" || bad "driver: direct read of an fs-verity file skips its verification"
 # reads and writes move the virtual file's position only: the backing file's f_pos is stale, so a SEEK_CUR answered by
 # the backing file counted from the wrong place; it gets the virtual position first (static check)
@@ -233,7 +234,7 @@ awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep -q 'if (real_file->f_mode & 
     ok "driver: open with O_DIRECT of a redirected file works where the backing filesystem allows it" || bad "driver: open with O_DIRECT of a redirected file fails with EINVAL"
 # a direct-read open skipped the LSM check a backed open runs on the backing file for the opener (virtual inodes are
 # S_PRIVATE, which LSMs skip): the direct path now needs read permission on the backing inode, else the open is backed
-awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep 'nm_can_read_direct(inode, file, r_inode)' | grep -q '!nm_inode_permission(r_inode, MAY_READ)' &&
+awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep 'nm_can_read_direct(inode, file, info, r_inode)' | grep -q '!nm_inode_permission(r_inode, MAY_READ)' &&
     ok "driver: a direct-read open checks read permission on the backing inode" || bad "driver: a direct-read open skips the backing inode's permission check"
 # before FMODE_CAN_ODIRECT the kernel checks O_DIRECT against the opened file's a_ops: a virtual file with its own mapping
 # (FUSE, overlayfs) had none and open(O_DIRECT) failed with EINVAL; that mapping now has a direct_IO where the backing's has
