@@ -2422,7 +2422,9 @@ static int nm_prepare_rule(const char *r_path, u32 flags, unsigned int uid, unsi
     out->deny_start = deny_start;
     out->deny_end = deny_end;
     if (backed) {
-        int err = kern_path(r_path, 0, &out->r_path);
+        /* a final symlink is the backing itself, except for an opaque (directory) rule: a module directory reached
+         * through a directory symlink is replaced by the directory it points to */
+        int err = kern_path(r_path, (flags & NM_FLAG_OPAQUE) ? LOOKUP_FOLLOW : 0, &out->r_path);
         if (err) return err;
         err = nm_unwrap_virtual_backing(&out->r_path);
         if (err) {

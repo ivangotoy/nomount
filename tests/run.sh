@@ -128,6 +128,11 @@ grep -n 'needs_proxy_count' "$R"/kernel/src/*.c "$R"/kernel/src/*.h | grep -v 'u
 grep -q 'needs_proxy_count' "$R/kernel/src/nomount.h" && [ ! -s "$W/proxy-readers" ] && ok "driver: needs_proxy_count is only written, never read" ||
     bad "driver: needs_proxy_count read (needs the readdir check): $(cat "$W/proxy-readers")"
 
+# --- driver: an opaque rule follows a final symlink (nm sends the module path of a .replace directory reached through a
+# directory symlink, see the walk test); other rules expose the symlink itself (static check)
+awk '/^static int nm_prepare_rule\(/,/^}$/' "$K_SRC" | grep -q 'kern_path(r_path, (flags & NM_FLAG_OPAQUE) ? LOOKUP_FOLLOW : 0, &out->r_path)' &&
+    ok "driver: an opaque rule on a symlinked directory takes the directory it points to" || bad "driver: an opaque rule on a symlinked directory is refused (the symlink is no directory)"
+
 # --- driver: ADD_RULE/DEL_RULE parse one kernel copy of the request, never the caller's shared page
 for c in ADD_RULE DEL_RULE; do
     awk -v c="case NM_CMD_$c:" 'index($0, c) { on = 1 } on { print } on && /^        }$/ { exit }' "$K_SRC" > "$W/case"
@@ -868,23 +873,27 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
     export NM_FAKE_ADD_ERRNO=22; nm_split rule add /a /b; rc=$?; unset NM_FAKE_ADD_ERRNO
     [ "$rc" -eq 1 ] && [ "$(cat "$W/nm.stderr")" = 'nm: the driver refused the request: errno 22' ] && ok "nm rule add refused by the driver: errno on stderr" ||
         bad "nm rule add refused by the driver (rc=$rc) stderr: $(cat "$W/nm.stderr")"
-    # the module walk: a plain file, .remove and .replace (with and without content), a file and a directory symlink,
+    # the module walk: a plain file, .remove and .replace (with and without content), a file and a directory symlink, a
+    # .replace directory reached through a directory symlink (sent with the link's path: the driver follows it),
     # a dangling symlink and a symlink loop. Character devices and trusted.overlay.opaque need root to create: not here.
     wm="$W/wmod"; mkdir -p "$wm/etc/plain" "$wm/etc/rm_dir" "$wm/etc/rep_dir" "$wm/etc/empty_rep" "$wm/ext/dir"
     : > "$wm/etc/plain/file.conf"; : > "$wm/etc/rm_dir/.remove"; : > "$wm/etc/rm_dir/hidden"; : > "$wm/etc/rep_dir/.replace"; : > "$wm/etc/rep_dir/a"
     : > "$wm/etc/empty_rep/.replace"; : > "$wm/ext/target.txt"; : > "$wm/ext/dir/f"
     ln -s ../ext/target.txt "$wm/etc/link_file"; ln -s ../ext/dir "$wm/etc/link_dir"; ln -s .. "$wm/etc/plain/loop"; ln -s missing "$wm/etc/dangling"
+    mkdir -p "$wm/ext/rdir"; : > "$wm/ext/rdir/.replace"; : > "$wm/ext/rdir/g"; ln -s ../ext/rdir "$wm/etc/link_rdir"
     nm_split module load "$wm" --targets=etc; rc=$?
     grep '^rule ' "$W/drv.log" | sed "s|$wm|M|g" | LC_ALL=C sort > "$W/walk.got"
     printf '%s\n' 'rule flags=0 /etc/link_dir/f -> M/etc/link_dir/f' 'rule flags=0 /etc/link_file -> M/etc/link_file' \
+        'rule flags=0 /etc/link_rdir/g -> M/etc/link_rdir/g' \
         'rule flags=0 /etc/plain/file.conf -> M/etc/plain/file.conf' 'rule flags=0 /etc/rep_dir/a -> M/etc/rep_dir/a' \
-        'rule flags=4 /etc/empty_rep -> ' 'rule flags=4 /etc/rm_dir -> ' 'rule flags=8 /etc/rep_dir -> M/etc/rep_dir' > "$W/walk.want"
+        'rule flags=4 /etc/empty_rep -> ' 'rule flags=4 /etc/rm_dir -> ' 'rule flags=8 /etc/link_rdir -> M/etc/link_rdir' \
+        'rule flags=8 /etc/rep_dir -> M/etc/rep_dir' > "$W/walk.want"
     [ "$rc" -eq 0 ] && cmp -s "$W/walk.got" "$W/walk.want" && grep -q "^nm: skipping symlink loop: $wm/etc/plain/loop\$" "$W/nm.stderr" &&
         grep -q '^nm_load_status=0$' "$W/nm.stderr" &&
         ok "nm module load: walk rules for files, .remove, .replace, symlinks; dangling link skipped, loop warned" ||
         bad "nm module load walk (rc=$rc): $(diff "$W/walk.want" "$W/walk.got") $(cat "$W/nm.stderr")"
     nm_split module unload "$wm" --targets=etc; rc=$?
-    [ "$rc" -eq 0 ] && [ "$(grep '^path=' "$W/drv.log" | LC_ALL=C sort | tr '\n' ' ')" = 'path=/etc/empty_rep path=/etc/link_dir/f path=/etc/link_file path=/etc/plain/file.conf path=/etc/rep_dir path=/etc/rep_dir/a path=/etc/rm_dir path=/etc/rm_dir/hidden ' ] &&
+    [ "$rc" -eq 0 ] && [ "$(grep '^path=' "$W/drv.log" | LC_ALL=C sort | tr '\n' ' ')" = 'path=/etc/empty_rep path=/etc/link_dir/f path=/etc/link_file path=/etc/link_rdir path=/etc/link_rdir/g path=/etc/plain/file.conf path=/etc/rep_dir path=/etc/rep_dir/a path=/etc/rm_dir path=/etc/rm_dir/hidden ' ] &&
         ok "nm module unload: also walks under a .remove dir, deletes every rule" || bad "nm module unload walk (rc=$rc): $(grep '^path=' "$W/drv.log" | tr '\n' ' ')"
 else
     if [ -n "$CC" ]; then bad "nm.c fake-driver build"; cat "$W/cc.out"; else skp "nm CLI fake-driver tests (no C compiler)"; fi
