@@ -353,6 +353,10 @@ grep -q 'inode_lock_shared(r_dir)' "$W/viterate" && grep -q 'inode_unlock_shared
 awk '/^static int __init nomount_init\(/,/^}$/' "$K_SRC" | awk '/get_random_bytes\(&nm_name_salt, sizeof\(nm_name_salt\)\);/ { s = NR } /register_key_type\(/ { r = NR } END { exit !(s && r && s < r) }' &&
     ! cat "$K_SRC" "$R"/kernel/src/*.h | grep -q 'get_random_u64(' &&
     ok "driver: the name-hash salt is set before the driver takes requests, from a symbol every KMI lists" || bad "driver: the name-hash salt is set after the driver takes requests, or from get_random_u64"
+# unloading the driver never crashes the device: a failed re-add of the module's sysfs node at exit is logged, not a
+# panic (static check)
+awk '/^static void __exit nomount_exit\(/,/^}$/' "$K_SRC" > "$W/exit" && grep -q 'kobject_add(' "$W/exit" && ! grep -q 'panic(' "$W/exit" &&
+    ok "driver: a failed sysfs re-add at unload is logged, the device does not panic" || bad "driver: unload panics when the module's sysfs node cannot be added back"
 
 # --- nm with the three zig command lines of build() in .forgejo/module-ci.conf
 if have zig; then
