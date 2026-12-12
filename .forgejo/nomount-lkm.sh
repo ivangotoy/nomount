@@ -14,6 +14,8 @@ for tool in llvm-strip llvm-nm modinfo; do command -v "$tool" >/dev/null || { ec
 #   check_imports <ko> <Module.symvers>
 check_imports() {
     local bad
+    # an empty list would let every symbol through (awk would read the module's symbols as the list)
+    [ -s "$2" ] || { echo "$2 is missing or empty: cannot check $1" >&2; return 1; }
     bad=$(llvm-nm -u "$1" | awk '{print $NF}' | awk -v imp=" $(modinfo -F import_ns "$1" | tr '\n' ' ') " '
         NR == FNR { split($0, f, "\t"); ns[f[2]] = f[5]; next }
         !($1 in ns) { print "  " $1 ": not exported by the kernel"; next }

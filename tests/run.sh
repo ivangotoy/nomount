@@ -109,6 +109,11 @@ if have bash; then
     lkm_build unexp; rc=$?
     [ "$rc" -ne 0 ] && ! grep -q reached "$K/unexp.out" && [ "$(grep -c 'not_exported: not exported by the kernel' "$K/unexp.out")" -eq 1 ] &&
         ok "nomount-lkm.sh: a .ko using a symbol the kernel does not export stops the build" || bad "nomount-lkm.sh: unexported symbol (rc=$rc): $(cat "$K/unexp.out")"
+    # an empty Module.symvers (a broken image) checks nothing: the build stops instead of passing every symbol
+    cp "$K/Module.symvers" "$K/Module.symvers.keep"; : > "$K/Module.symvers"
+    lkm_build good; rc=$?; mv "$K/Module.symvers.keep" "$K/Module.symvers"
+    [ "$rc" -ne 0 ] && ! grep -q reached "$K/good.out" && grep -q 'Module.symvers is missing or empty' "$K/good.out" &&
+        ok "nomount-lkm.sh: an empty Module.symvers stops the build" || bad "nomount-lkm.sh: empty Module.symvers passes every symbol (rc=$rc): $(cat "$K/good.out")"
 else skp "nomount-lkm.sh import check (bash missing)"
 fi
 
