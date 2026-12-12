@@ -3116,13 +3116,17 @@ static struct key_type nm_key_type = {
 static struct kobject *mod_kobj_parent_backup;
 static int __init nomount_init(void)
 {
-    int ret = register_key_type(&nm_key_type);
+    int ret;
+
+    /* the salt is in place before the key type takes requests: a rule added earlier would hash with another salt.
+     * get_random_bytes, not get_random_u64: android13-5.10 does not list get_random_u64 for modules */
+    get_random_bytes(&nm_name_salt, sizeof(nm_name_salt));
+    ret = register_key_type(&nm_key_type);
     if (ret) {
         nm_err("Failed to register key type (err: %d)\n", ret);
         return ret;
     } else {
         nm_info("Loaded successfully\n");
-        nm_name_salt = get_random_u64();
 #ifdef MODULE
     	mod_kobj_parent_backup = THIS_MODULE->mkobj.kobj.parent;
     	kobject_del(&THIS_MODULE->mkobj.kobj);

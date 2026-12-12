@@ -348,6 +348,11 @@ awk '/^static int nm_dir_iterate_dir\(/,/^}$/' "$K_SRC" > "$W/viterate"
 grep -q 'inode_lock_shared(r_dir)' "$W/viterate" && grep -q 'inode_unlock_shared(r_dir)' "$W/viterate" &&
     grep -q 'inode_lock(r_dir)' "$W/viterate" && grep -q 'inode_unlock(r_dir)' "$W/viterate" &&
     ok "driver: a virtual directory lists its backing under the backing's lock" || bad "driver: a virtual directory lists its backing without the backing's lock"
+# the rule-name hash salt is set before the key type takes requests (a rule added before it would hash with salt 0
+# and never be found again), with get_random_bytes: get_random_u64 is not in android13-5.10's GKI symbol list (static check)
+awk '/^static int __init nomount_init\(/,/^}$/' "$K_SRC" | awk '/get_random_bytes\(&nm_name_salt, sizeof\(nm_name_salt\)\);/ { s = NR } /register_key_type\(/ { r = NR } END { exit !(s && r && s < r) }' &&
+    ! cat "$K_SRC" "$R"/kernel/src/*.h | grep -q 'get_random_u64(' &&
+    ok "driver: the name-hash salt is set before the driver takes requests, from a symbol every KMI lists" || bad "driver: the name-hash salt is set after the driver takes requests, or from get_random_u64"
 
 # --- nm with the three zig command lines of build() in .forgejo/module-ci.conf
 if have zig; then
