@@ -246,8 +246,8 @@ awk '/^static ssize_t nm_read_iter\(/,/^}$/' "$K_SRC" > "$W/read" && grep -q 'nm
 # open: open(O_DIRECT) of a redirected file failed with EINVAL there; the backing file's bit now carries over (static check)
 awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep -q 'if (real_file->f_mode & FMODE_CAN_ODIRECT) file->f_mode |= FMODE_CAN_ODIRECT;' &&
     ok "driver: open with O_DIRECT of a redirected file works where the backing filesystem allows it" || bad "driver: open with O_DIRECT of a redirected file fails with EINVAL"
-# a direct-read open skipped the LSM check a backed open runs on the backing file for the opener (virtual inodes are
-# S_PRIVATE, which LSMs skip): the direct path now needs read permission on the backing inode, else the open is backed
+# a direct-read open skips the backing open and the LSM file-open check it runs on the backing file for the opener:
+# the direct path needs read permission on the backing inode, else the open is backed
 awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep 'nm_can_read_direct(inode, file, info, r_inode)' | grep -q '!nm_inode_permission(r_inode, MAY_READ)' &&
     ok "driver: a direct-read open checks read permission on the backing inode" || bad "driver: a direct-read open skips the backing inode's permission check"
 # before FMODE_CAN_ODIRECT the kernel checks O_DIRECT against the opened file's a_ops: a virtual file with its own mapping
