@@ -213,6 +213,9 @@ static const struct file_operations nm_dir_fops;
 static const struct inode_operations nm_dir_iops;
 static const struct dentry_operations nm_dops;
 
+/* inode flags a virtual inode takes from its backing inode (nm_init_prealloc_inode, compared by nm_inode_flags_match) */
+#define NM_BACKING_IFLAGS (S_IMMUTABLE | S_SYNC | S_DIRSYNC | S_APPEND | S_VERITY)
+
 /*** forward declarations ***/
 extern int vfs_path_lookup(struct dentry *, struct vfsmount *, const char *, unsigned int, struct path *);
 static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags);

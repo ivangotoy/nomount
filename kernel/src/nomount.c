@@ -182,7 +182,7 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
 #else
         inode->i_fop = S_ISDIR(r_inode->i_mode) ? &nm_dir_fops : &nm_file_fops;
 #endif
-        inode->i_flags |= (r_inode->i_flags & (S_IMMUTABLE | S_SYNC | S_DIRSYNC | S_APPEND | S_VERITY));
+        inode->i_flags |= (r_inode->i_flags & NM_BACKING_IFLAGS);
         info->direct_ok = nm_is_direct_fs_supported(r_inode->i_sb);
     } else {
         info->direct_ok = false;
@@ -230,9 +230,16 @@ static __always_inline bool nm_backing_name_matches(struct dentry *dentry, struc
 }
 
 /** Inode attribute helpers **/
+/* the flags a virtual inode copies at creation: a chattr of the backing afterwards (an immutable flag removed, say)
+ * makes the binding stale, so the next lookup builds a virtual inode with the backing's current flags */
+static __always_inline bool nm_inode_flags_match(struct inode *inode, struct inode *r_inode)
+{
+    return !((READ_ONCE(inode->i_flags) ^ READ_ONCE(r_inode->i_flags)) & NM_BACKING_IFLAGS);
+}
+
 static bool nm_inode_matches_attrs(struct inode *inode, struct inode *r_inode)
 {
-    return !r_inode || nm_inode_is_new(inode) || (inode->i_mode == nm_visible_mode(r_inode->i_mode) && uid_eq(inode->i_uid, r_inode->i_uid) && gid_eq(inode->i_gid, r_inode->i_gid));
+    return !r_inode || nm_inode_is_new(inode) || (inode->i_mode == nm_visible_mode(r_inode->i_mode) && uid_eq(inode->i_uid, r_inode->i_uid) && gid_eq(inode->i_gid, r_inode->i_gid) && nm_inode_flags_match(inode, r_inode));
 }
 
 static bool nm_inode_matches_binding(struct inode *inode, const struct path *path, const void *node, bool opaque)
@@ -257,7 +264,7 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
     if (unlikely(!(r_inode = READ_ONCE(info->r_inode)) || !r_inode->i_nlink || !(d = READ_ONCE(info->r_path.dentry))))
         return false;
     if (likely(d == READ_ONCE(rule->r_path.dentry)))
-        return true;
+        return nm_inode_flags_match(inode, r_inode);
     if (unlikely(!(rd = READ_ONCE(rule->r_path.dentry)) || d->d_parent != rd->d_parent ||
               d->d_name.len != rd->d_name.len || memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len)))
         return false;

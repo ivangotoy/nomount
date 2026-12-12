@@ -133,6 +133,15 @@ grep -q 'needs_proxy_count' "$R/kernel/src/nomount.h" && [ ! -s "$W/proxy-reader
 awk '/^static int nm_prepare_rule\(/,/^}$/' "$K_SRC" | grep -q 'kern_path(r_path, (flags & NM_FLAG_OPAQUE) ? LOOKUP_FOLLOW : 0, &out->r_path)' &&
     ok "driver: an opaque rule on a symlinked directory takes the directory it points to" || bad "driver: an opaque rule on a symlinked directory is refused (the symlink is no directory)"
 
+# --- driver: a virtual inode copies the backing's immutable/append/sync flags at creation; a later chattr of the backing
+# makes the binding stale (file rules too, also when the rule's dentry is the bound one), so the next lookup builds a
+# virtual inode with the current flags; before, a removed immutable flag kept failing write opens (static check)
+awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'inode->i_flags |= (r_inode->i_flags & NM_BACKING_IFLAGS);' &&
+    awk '/nm_inode_flags_match\(struct inode \*inode, struct inode \*r_inode\)$/,/^}$/' "$K_SRC" | grep -q '& NM_BACKING_IFLAGS);' &&
+    awk '/^static bool nm_inode_matches_attrs\(/,/^}$/' "$K_SRC" | grep -q '&& nm_inode_flags_match(inode, r_inode));' &&
+    awk '/^static bool nm_binding_matches_rule\(/,/^}$/' "$K_SRC" | grep -A1 'if (likely(d == READ_ONCE(rule->r_path.dentry)))' | grep -q 'return nm_inode_flags_match(inode, r_inode);' &&
+    ok "driver: a chattr of the backing after the virtual inode exists rebinds it with the new flags" || bad "driver: a virtual inode keeps the backing's flags of its creation time"
+
 # --- driver: ADD_RULE/DEL_RULE parse one kernel copy of the request, never the caller's shared page
 for c in ADD_RULE DEL_RULE; do
     awk -v c="case NM_CMD_$c:" 'index($0, c) { on = 1 } on { print } on && /^        }$/ { exit }' "$K_SRC" > "$W/case"
