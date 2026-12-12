@@ -3126,11 +3126,11 @@ static int __init nomount_init(void)
         nm_err("Failed to register key type (err: %d)\n", ret);
         return ret;
     } else {
-        nm_info("Loaded successfully\n");
 #ifdef MODULE
-    	mod_kobj_parent_backup = THIS_MODULE->mkobj.kobj.parent;
-    	kobject_del(&THIS_MODULE->mkobj.kobj);
+        mod_kobj_parent_backup = THIS_MODULE->mkobj.kobj.parent;
+        kobject_del(&THIS_MODULE->mkobj.kobj);
 #endif
+        nm_info("Loaded successfully\n");
     }
     return 0;
 }
@@ -3138,9 +3138,11 @@ static int __init nomount_init(void)
 static void __exit nomount_exit(void)
 {
 #ifdef MODULE
-	int ret = kobject_add(&THIS_MODULE->mkobj.kobj, mod_kobj_parent_backup, "%s", THIS_MODULE->name);
-	pr_info("kobject_add ret: %d\n", ret);
-	if (ret) panic("kobj add failed!\n");
+    if (!THIS_MODULE->mkobj.kobj.state_in_sysfs) {
+        int ret = kobject_add(&THIS_MODULE->mkobj.kobj, mod_kobj_parent_backup, "%s", THIS_MODULE->name);
+        nm_debug("kobject_add ret: %d\n", ret);
+        if (ret) nm_err("kobject_add failed at exit: %d\n", ret);
+	}
 #endif
     unregister_key_type(&nm_key_type);
     nm_clear_state(NM_CLEAR_UIDS | NM_CLEAR_RULES | NM_CLEAR_EXIT);
