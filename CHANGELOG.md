@@ -154,3 +154,8 @@ Notes:
 - kernel/ (behaviour change): a redirected file follows a later `chattr` of its backing file: an immutable, append-only, sync, dirsync or verity flag set or cleared on the backing file applies to the virtual file from its next lookup. Before, the virtual file kept the flags it was created with until it was evicted, so after `chattr -i` writes through it still failed with `EPERM`. Files already open keep the flags they were opened with.
 - CI: the release build stops when a KMI's `Module.symvers` is missing or empty, instead of passing every symbol of the module's import check.
 - Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
+
+### Fork fixes after v2.3.1-1034
+- Also in this release: upstream's dev changes after v2.3.1-1034. The loaded module removes its `/sys/module/nomount` directory and adds it back when it is unloaded; a caller without `CAP_SYS_ADMIN` gets `ENODEV` from the driver instead of `EPERM` (so `nm` run without root says `nm: no NoMount driver answered: errno 19`); the hash of rule names takes a random salt at load.
+- kernel/: the random salt is set before the driver takes requests (a rule added in between would never be found again) and comes from `get_random_bytes`: the `get_random_u64` upstream uses is not exported to modules by the android13-5.10 GKI kernel, where the module would not load.
+- Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
