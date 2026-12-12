@@ -2693,6 +2693,7 @@ static int __init nomount_init(void)
         return ret;
     } else {
         nm_info("Loaded successfully\n");
+        nm_name_salt = get_random_u64();
 #ifdef MODULE
     	mod_kobj_parent_backup = THIS_MODULE->mkobj.kobj.parent;
     	kobject_del(&THIS_MODULE->mkobj.kobj);
