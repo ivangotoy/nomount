@@ -169,6 +169,7 @@ struct nm_walk {
     size_t root_len;
     int has_injectable;
     int retry;
+    int per_rule;
     int error;
     const char *targets;
     char path[PATH_MAX];
@@ -692,6 +693,7 @@ static void nm_emit(struct nm_walk *ctx, unsigned flags) {
     } else {
         const char *real = ctx->payload->cmd == NM_CMD_ADD_RULE && !(flags & NM_FLAG_WHITEOUT) ? ctx->path : NULL;
         rc = nm_queue_rule(ctx->payload, &global_rule, flags, NULL, nm_vpath(ctx), real);
+        if (!rc && ctx->per_rule) rc = nm_flush_rules(ctx->payload);
     }
     if (rc && (!ctx->error || (ctx->error == -EEXIST && rc != -EEXIST))) ctx->error = rc;
 }
@@ -995,6 +997,10 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             payload->arg1 = payload->data_size = 0;
             ctx.retry = 0;
             ctx.error = 0;
+            /* An older (one-page) driver answers a request with the status of its first failed rule. On the second
+             * pass the first rules are the ones already added (-EEXIST): one rule per request keeps a refused rule
+             * from hiding behind them. */
+            ctx.per_rule = pass && !nm_enable_multipage(payload);
             rc = nm_walk_partitions(&ctx, targets);
             if (rc) break;
             flush = nm_flush_rules(payload);

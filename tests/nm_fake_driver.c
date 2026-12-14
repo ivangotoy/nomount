@@ -19,8 +19,14 @@
  *   NM_FAKE_PAGE=<n>: entries per list page (default 2)
  *   NM_FAKE_ABSENT=1: no driver: every request fails with ENODEV and no status
  *   NM_FAKE_GONE_AFTER=<n>: the driver goes away after n requests, as NM_FAKE_ABSENT
+ *   NM_FAKE_ADD_FAIL=<vpath>:<n>: an add answers -n for that one rule
+ *   NM_FAKE_DUP=1: an add of a vpath this process already added answers -EEXIST
+ *   NM_FAKE_TOUCH=<file>: created after each add request (a target that appears
+ *     once the driver took a batch)
  *   NM_FAKE_ONE_PAGE=1: an older driver: the 16-byte form fails with EINVAL
- *     and no status, as before multipage requests existed
+ *     and no status, as before multipage requests existed, and a request's
+ *     status is its first failed rule's (the current driver lets a real error
+ *     replace -EEXIST)
  */
 #include <errno.h>
 #include <stdarg.h>
@@ -90,7 +96,23 @@ static void walk_rules(struct fake_payload *p, unsigned int avail, FILE *f, int 
             memcpy(&h, p->buffer + pos, sizeof(h));
             fprintf(f, "rule flags=%u %.*s -> %.*s\n", h.flags, (int)v_len, p->buffer + pos + hdr, (int)r_len, p->buffer + pos + hdr + v_len);
         }
-        if (!p->status && getenv(errno_env)) p->status = -atoi(getenv(errno_env));
+        {
+            int err = getenv(errno_env) ? -atoi(getenv(errno_env)) : 0;
+            const char *fail = add ? getenv("NM_FAKE_ADD_FAIL") : NULL, *colon = fail ? strrchr(fail, ':') : NULL;
+            if (colon && (size_t)(colon - fail) == v_len && !memcmp(fail, p->buffer + pos + hdr, v_len)) err = -atoi(colon + 1);
+            if (add && !err && getenv("NM_FAKE_DUP")) {
+                static char seen[256][512];
+                static int nseen;
+                int k;
+                for (k = 0; k < nseen; k++)
+                    if (strlen(seen[k]) == v_len && !memcmp(seen[k], p->buffer + pos + hdr, v_len)) break;
+                if (k < nseen) err = -EEXIST;
+                else if (nseen < 256 && v_len < 512) { memcpy(seen[nseen], p->buffer + pos + hdr, v_len); seen[nseen++][v_len] = 0; }
+            }
+            /* an older driver keeps the batch's first error; the current one lets a real error replace -EEXIST */
+            if (err && (!p->status || (!getenv("NM_FAKE_ONE_PAGE") && p->status == -EEXIST && err != -EEXIST)))
+                p->status = err;
+        }
         pos += hdr + v_len + r_len;
     }
     p->arg1 = pos;
@@ -155,6 +177,7 @@ long nm_test_syscall(long nr, ...)
         break;
     case 2: /* NM_CMD_ADD_RULE */
         walk_rules(p, avail, f, 1, "NM_FAKE_ADD_ERRNO");
+        if (getenv("NM_FAKE_TOUCH")) { FILE *t = fopen(getenv("NM_FAKE_TOUCH"), "a"); if (t) fclose(t); }
         break;
     case 3: /* NM_CMD_DEL_RULE */
         walk_rules(p, avail, f, 0, "NM_FAKE_DEL_ERRNO");

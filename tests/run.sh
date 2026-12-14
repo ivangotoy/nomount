@@ -1018,6 +1018,20 @@ assert r[8].get("default") is True and "uid" not in r[8] and (r[7]["deny_start"]
         grep -q "^nm: skipping symlink loop: $wm/etc/plain/loop\$" "$W/nm.stderr" && grep -q '^nm_load_status=0$' "$W/nm.stderr" &&
         ok "nm module load: walk rules for files, .remove, .replace, symlinks; dangling link skipped after a second pass, loop warned" ||
         bad "nm module load walk (rc=$rc): $(diff "$W/walk.want" "$W/walk.got") $(cat "$W/nm.stderr")"
+    # the second pass sends the first pass's rules again (each answers -EEXIST) and the rules whose target appeared
+    # meanwhile: a rule the driver refuses there fails the load with the current driver and with an older one-page
+    # driver, which answers a request with the status of its first failed rule (that pass goes one rule a request).
+    # The .replace dir is queued before the dangling link inside it, so the refused rule never comes first.
+    lm="$W/latemod"; mkdir -p "$lm/etc/d"; : > "$lm/etc/d/.replace"; ln -s ../../tgt "$lm/etc/d/late"
+    for drv in current older; do
+        rm -f "$lm/tgt"; [ "$drv" = older ] && export NM_FAKE_ONE_PAGE=1
+        export NM_FAKE_DUP=1 NM_FAKE_TOUCH="$lm/tgt" NM_FAKE_ADD_FAIL=/etc/d/late:22
+        nm_split module load "$lm" --targets=etc; rc=$?
+        unset NM_FAKE_DUP NM_FAKE_TOUCH NM_FAKE_ADD_FAIL NM_FAKE_ONE_PAGE
+        [ "$rc" -eq 1 ] && grep -q '^path=/etc/d/late$' "$W/drv.log" && grep -q 'errno 22' "$W/nm.stderr" && grep -q '^nm_load_status=1$' "$W/nm.stderr" &&
+            ok "nm module load ($drv driver): a rule refused on the second pass fails the load, nm_load_status=1" ||
+            bad "nm module load second-pass refusal, $drv driver (rc=$rc): $(grep '^cmd=\|^path=' "$W/drv.log" | tr '\n' ' ') $(cat "$W/nm.stderr")"
+    done
     nm_split module unload "$wm" --targets=etc; rc=$?
     [ "$rc" -eq 0 ] && [ "$(grep '^path=' "$W/drv.log" | LC_ALL=C sort | tr '\n' ' ')" = 'path=/etc/empty_rep path=/etc/link_dir/f path=/etc/link_file path=/etc/link_rdir path=/etc/link_rdir/g path=/etc/plain/file.conf path=/etc/rep_dir path=/etc/rep_dir/a path=/etc/rm_dir path=/etc/rm_dir/hidden ' ] &&
         ok "nm module unload: also walks under a .remove dir, deletes every rule" || bad "nm module unload walk (rc=$rc): $(grep '^path=' "$W/drv.log" | tr '\n' ' ')"
@@ -1062,11 +1076,13 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
     # the host has): the enabled module's rules reach the driver, the boot lock is nm's own --try-lock
     em="$W/e2e-mod"; ed="$W/e2e-mods"; rm -rf "$em" "$ed" "$W/e2e-data"; mkdir -p "$em/bin" "$ed/alpha/etc/rm" "$ed/beta/etc" "$ed/gamma/etc"
     cp "$R"/module/*.sh "$R/module/module.prop" "$em/"; ed=$(cd -P "$ed" && pwd)
+    # the kernel log of this copy is a file
+    sed -i "s|> /dev/kmsg|>> \"$W/e2e.kmsg\"|" "$em/common.sh"
     : > "$ed/alpha/etc/x.conf"; : > "$ed/alpha/etc/rm/.remove"; : > "$ed/beta/etc/b.conf"; : > "$ed/beta/disable"; : > "$ed/gamma/etc/g.conf"; : > "$ed/gamma/skip_mount"
     if "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main '-DNM_DEFAULT_TARGETS="etc"' -c "$R/userspace/src/nm.c" -o "$W/nm-e2e.o" 2>"$W/cc.out" &&
        "$CC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$W/nm-e2e.o" -o "$em/bin/nm" 2>>"$W/cc.out"; then
         e2e_boot() {
-            sed -i 's/^description=.*/description=[old status] x/' "$em/module.prop"; rm -rf "$W/e2e-data"; : > "$W/drv.log"
+            sed -i 's/^description=.*/description=[old status] x/' "$em/module.prop"; rm -rf "$W/e2e-data"; : > "$W/drv.log"; : > "$W/e2e.kmsg"
             NOMOUNT_DATA="$W/e2e-data" NOMOUNT_MODULES_DIR="$ed" NM_FAKE_LOG="$W/drv.log" $to sh "$em/metamount.sh" > "$W/e2e.out" 2>&1
         }
         e2e_boot; rc=$?
@@ -1079,6 +1095,18 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
         [ "$rc" -eq 1 ] && grep -q '^nm_load_status=1$' "$W/e2e.out" && grep -q '^description=\[old status\]' "$em/module.prop" &&
             ok "metamount.sh + nm: a rule the driver refuses fails the boot's injection, the description is kept" ||
             bad "metamount.sh + nm refused rule (rc=$rc): $(cat "$W/e2e.out")"
+        # with an older one-page driver: a rule refused on a module's second pass (after the already added rules,
+        # which answer -EEXIST) fails the boot's injection too; the other modules still load
+        # (module aa is loaded first: the target its second pass needs appears only with its own first batch)
+        mkdir -p "$ed/aa/etc/d"; : > "$ed/aa/etc/d/.replace"; ln -s ../../tgt "$ed/aa/etc/d/late"
+        export NM_FAKE_ONE_PAGE=1 NM_FAKE_DUP=1 NM_FAKE_TOUCH="$ed/aa/tgt" NM_FAKE_ADD_FAIL=/etc/d/late:22
+        e2e_boot; rc=$?
+        unset NM_FAKE_ONE_PAGE NM_FAKE_DUP NM_FAKE_TOUCH NM_FAKE_ADD_FAIL
+        [ "$rc" -eq 1 ] && grep -q '^path=/etc/x.conf$' "$W/drv.log" && grep -q '^path=/etc/d/late$' "$W/drv.log" &&
+            grep -q '^<3>nomount: Injection completed with errors.$' "$W/e2e.kmsg" && grep -q '^description=\[old status\]' "$em/module.prop" &&
+            ok "metamount.sh + nm, older driver: a rule refused on the second pass fails the boot's injection, the other modules load" ||
+            bad "metamount.sh + nm second-pass refusal (rc=$rc): $(grep '^path=' "$W/drv.log" | tr '\n' ' ') $(cat "$W/e2e.kmsg" "$W/e2e.out")"
+        rm -rf "$ed/aa"
     else bad "nm.c build with NM_DEFAULT_TARGETS"; cat "$W/cc.out"
     fi
 else
