@@ -14,6 +14,8 @@
  * for by arg1.
  *   NM_FAKE_ADD_ERRNO=<n>, NM_FAKE_DEL_ERRNO=<n>: add/del answer -n
  *   NM_FAKE_UIDS="<uid> ...", NM_FAKE_RULES=<count>: what the lists hold
+ *   NM_FAKE_RULE_FILE=<file>: the rule list instead, one rule per line:
+ *     "<flags> <uid> <uid_end> <deny_start> <deny_end> <vpath> <rpath>" (rpath - for none)
  *   NM_FAKE_PAGE=<n>: entries per list page (default 2)
  *   NM_FAKE_ABSENT=1: no driver: every request fails with ENODEV and no status
  *   NM_FAKE_ONE_PAGE=1: an older driver: the 16-byte form fails with EINVAL
@@ -154,19 +156,38 @@ long nm_test_syscall(long nr, ...)
     case 3: /* NM_CMD_DEL_RULE */
         walk_rules(p, avail, f, 0, "NM_FAKE_DEL_ERRNO");
         break;
-    case 9: { /* NM_CMD_GET_LIST: rule k is /v<k> -> /r<k> */
-        unsigned int total = env_uint("NM_FAKE_RULES", 0), k = p->arg1;
+    case 9: { /* NM_CMD_GET_LIST: rule k is line k of NM_FAKE_RULE_FILE, else /v<k> -> /r<k> */
+        const char *rule_file = getenv("NM_FAKE_RULE_FILE");
+        FILE *rf = rule_file ? fopen(rule_file, "r") : NULL;
+        unsigned int total = rf ? ~0U : env_uint("NM_FAKE_RULES", 0), k = p->arg1, idx = 0;
+        char line[1024];
         p->data_size = 0;
-        for (; k < total && n < page; k++, n++) {
+        while (k < total && n < page) {
             struct fake_rule_hdr h = { 0 };
-            char v[16], r[16];
-            h.v_len = (unsigned short)snprintf(v, sizeof(v), "/v%u", k);
-            h.r_len = (unsigned short)snprintf(r, sizeof(r), "/r%u", k);
+            char v[512], r[512];
+            if (rf) {
+                if (!fgets(line, sizeof(line), rf)) { total = k; break; }
+                if (idx++ < k) continue;
+                if (sscanf(line, "%u %u %u %u %u %511s %511s", &h.flags, &h.uid, &h.uid_end, &h.deny_start, &h.deny_end, v, r) != 7) {
+                    p->status = -EINVAL;
+                    break;
+                }
+                if (!strcmp(r, "-")) r[0] = 0;
+                h.v_len = (unsigned short)strlen(v);
+                h.r_len = (unsigned short)strlen(r);
+            } else {
+                h.v_len = (unsigned short)snprintf(v, sizeof(v), "/v%u", k);
+                h.r_len = (unsigned short)snprintf(r, sizeof(r), "/r%u", k);
+            }
             memcpy(p->buffer + p->data_size, &h, sizeof(h));
             memcpy(p->buffer + p->data_size + sizeof(h), v, h.v_len);
             memcpy(p->buffer + p->data_size + sizeof(h) + h.v_len, r, h.r_len);
             p->data_size += sizeof(h) + h.v_len + h.r_len;
+            k++, n++;
         }
+        /* a rule file has more lines when the next one can be read */
+        if (rf && k < total && (!fgets(line, sizeof(line), rf))) total = k;
+        if (rf) fclose(rf);
         p->arg1 = k < total ? k : ~0U;
         break;
     }

@@ -871,6 +871,46 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
     export NM_FAKE_RULES=3; nm_split rule list; rc=$?; unset NM_FAKE_RULES
     [ "$rc" -eq 0 ] && [ "$(cat "$W/nm.stdout")" = "$(printf '/v0 -> /r0\n/v1 -> /r1\n/v2 -> /r2')" ] && ok "nm rule list: every page" ||
         bad "nm rule list over two pages (rc=$rc): $(cat "$W/nm.stdout")"
+    # every kind of rule the driver lists, as text and as JSON: plain, whiteout, virtual dir, opaque, one uid, a uid range,
+    # excluded uids (one and a range), the global rule with an excluded range, and a name JSON has to escape
+    printf '%s\n' '0 0 0 0 0 /system/etc/plain /data/r/plain' '4 0 0 0 0 /system/etc/gone -' '2 0 0 0 0 /system/vdir -' \
+        '8 0 0 0 0 /system/etc/opq /data/r/opq' '0 10123 10123 0 0 /system/etc/one /data/r/one' '0 10000 19999 0 0 /system/etc/range /data/r/range' \
+        '0 0 4294967295 10100 10100 /system/etc/excl1 /data/r/excl1' '0 0 4294967295 10100 10199 /system/etc/excl /data/r/excl' \
+        '0 0 0 10100 10199 /system/etc/defx /data/r/defx' '0 0 0 0 0 /system/etc/q"b\c /data/r/q' > "$W/kinds"
+    export NM_FAKE_RULE_FILE="$W/kinds"
+    nm_split rule list; rc=$?
+    printf '%s\n' '/system/etc/plain -> /data/r/plain' '/system/etc/gone (whiteout)' '/system/vdir (virtual dir)' \
+        '/system/etc/opq -> /data/r/opq (opaque)' '/system/etc/one -> /data/r/one [UID: 10123]' '/system/etc/range -> /data/r/range [UID: 10000-19999]' \
+        '/system/etc/excl1 -> /data/r/excl1 [UID: 0-4294967295 excl 10100]' '/system/etc/excl -> /data/r/excl [UID: 0-4294967295 excl 10100-10199]' \
+        '/system/etc/defx -> /data/r/defx' '/system/etc/q"b\c -> /data/r/q' > "$W/kinds.want"
+    [ "$rc" -eq 0 ] && cmp -s "$W/nm.stdout" "$W/kinds.want" && [ ! -s "$W/nm.stderr" ] && ok "nm rule list: every rule kind as text" ||
+        bad "nm rule list of every kind (rc=$rc): $(diff "$W/kinds.want" "$W/nm.stdout")"
+    nm_split rule list --json; rc=$?
+    cp "$W/nm.stdout" "$W/kinds.json"
+    {
+        printf '[\n  {\n    "virtual": "/system/etc/plain",\n    "real": "/data/r/plain"\n  },\n'
+        printf '  {\n    "virtual": "/system/etc/gone",\n    "whiteout": true\n  },\n'
+        printf '  {\n    "virtual": "/system/vdir",\n    "virtual_dir": true\n  },\n'
+        printf '  {\n    "virtual": "/system/etc/opq",\n    "real": "/data/r/opq",\n    "opaque": true\n  },\n'
+        printf '  {\n    "virtual": "/system/etc/one",\n    "real": "/data/r/one",\n    "uid": 10123,\n    "uid_end": 10123\n  },\n'
+        printf '  {\n    "virtual": "/system/etc/range",\n    "real": "/data/r/range",\n    "uid": 10000,\n    "uid_end": 19999\n  },\n'
+        printf '  {\n    "virtual": "/system/etc/excl1",\n    "real": "/data/r/excl1",\n    "uid": 0,\n    "uid_end": 4294967295,\n    "deny_start": 10100,\n    "deny_end": 10100\n  },\n'
+        printf '  {\n    "virtual": "/system/etc/excl",\n    "real": "/data/r/excl",\n    "uid": 0,\n    "uid_end": 4294967295,\n    "deny_start": 10100,\n    "deny_end": 10199\n  },\n'
+        printf '  {\n    "virtual": "/system/etc/defx",\n    "real": "/data/r/defx",\n    "default": true,\n    "deny_start": 10100,\n    "deny_end": 10199\n  },\n'
+        printf '  {\n    "virtual": "/system/etc/q\\"b\\\\c",\n    "real": "/data/r/q"\n  }\n]\n'
+    } > "$W/kinds.json.want"
+    [ "$rc" -eq 0 ] && cmp -s "$W/kinds.json" "$W/kinds.json.want" && [ ! -s "$W/nm.stderr" ] && ok "nm rule list --json: every rule kind" ||
+        bad "nm rule list --json of every kind (rc=$rc): $(diff "$W/kinds.json.want" "$W/kinds.json")"
+    if have python3; then
+        python3 -I -c 'import json,sys
+r=json.load(open(sys.argv[1]))
+assert [x["virtual"] for x in r][-1] == "/system/etc/q\"b\\c"
+assert r[1].get("whiteout") is True and "real" not in r[1] and r[2].get("virtual_dir") is True and r[3].get("opaque") is True
+assert r[8].get("default") is True and "uid" not in r[8] and (r[7]["deny_start"], r[7]["deny_end"]) == (10100, 10199)' "$W/kinds.json" &&
+            ok "nm rule list --json: valid JSON with the escaped name" || bad "nm rule list --json is not valid JSON: $(cat "$W/kinds.json")"
+    else skp "nm rule list --json parse (python3 missing)"
+    fi
+    unset NM_FAKE_RULE_FILE
     nm_split rule add "/$(printf '%0300d' 0)" /b; rc=$?
     [ "$rc" -ne 0 ] && [ ! -s "$W/nm.stdout" ] && grep -q 'invalid path' "$W/nm.stderr" && ok "nm: invalid path goes to stderr" ||
         bad "nm invalid path (rc=$rc) stdout: $(cat "$W/nm.stdout")"
