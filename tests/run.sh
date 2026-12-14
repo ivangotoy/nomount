@@ -1382,6 +1382,11 @@ EOF
     rel_vc notesvc "" LIST_JSON='[{"id": 2, "draft": false, "body": "Built by module-release #6.\nsha256 x\n\n### Fork fixes\nversionCode 900"}]'
     [ "$rv_rc" -eq 0 ] && [ "$rv_shipped" = 105 ] && ok "module-ci.sh release: a versionCode line in a release's changelog section is not read as its versionCode" ||
         { bad "release changelog versionCode (rc=$rv_rc shipped=$rv_shipped)"; tail -n 3 "$RV/notesvc/out"; }
+    # a release text edited in the forge's web editor has CRLF line ends: its versionCode line is still read, its
+    # changelog section still is not
+    rel_vc notescrlf "" LIST_JSON='[{"id": 2, "draft": false, "body": "Built by module-release #6.\r\nversionCode 110\r\nsha256 x\r\n\r\n### Fork fixes\r\nversionCode 900"}]'
+    [ "$rv_rc" -eq 0 ] && [ "$rv_shipped" = 111 ] && ok "module-ci.sh release: a release text with CRLF line ends gives its versionCode, not its changelog's" ||
+        { bad "release CRLF text (rc=$rv_rc shipped=$rv_shipped)"; tail -n 3 "$RV/notescrlf/out"; }
     rel_vc notnum '{"versionCode": "abc"}'
     [ "$rv_rc" -ne 0 ] && [ "$rv_published" = 0 ] && [ "$rv_moved" = no ] && ok "module-ci.sh release: non-number versionCode in update.json -> nothing published" ||
         { bad "release non-number update.json (rc=$rv_rc published=$rv_published pushed=$rv_moved)"; tail -n 3 "$RV/notnum/out"; }
