@@ -1302,7 +1302,7 @@ if have bash && have python3 && have git && have zip && have unzip; then
 #!/bin/sh
 m=GET; o=; w=; att=; prev=; u=
 for a in "$@"; do case $prev in -X) m=$a ;; -o) o=$a ;; -w) w=1 ;; -F) att=${a#attachment=@} ;; esac; prev=$a; u=$a; done
-echo "$m $u" >> "$C/calls"; echo "$*" >> "$C/argv"
+echo "$m $u" >> "$C/calls"; printf '%s\n' "$*" >> "$C/argv"
 [ -n "$w" ] && { printf 404; exit 0; }
 case "$m $u" in
     "GET "*"/releases?"*) [ -n "${LIST_FAIL:-}" ] && { echo "forge error" >&2; exit 22; }; printf '%s' "${LIST_JSON:-[]}" ;;
