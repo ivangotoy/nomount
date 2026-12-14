@@ -1001,7 +1001,7 @@ assert r[8].get("default") is True and "uid" not in r[8] and (r[7]["deny_start"]
         bad "nm rule add refused by the driver (rc=$rc) stderr: $(cat "$W/nm.stderr")"
     # the module walk: a plain file, .remove and .replace (with and without content), a file and a directory symlink, a
     # .replace directory reached through a directory symlink (sent with the link's path: the driver follows it),
-    # a dangling symlink and a symlink loop. Character devices and trusted.overlay.opaque need root to create: not here.
+    # a dangling symlink and a symlink loop. Character devices and trusted.overlay.opaque have their own case below.
     wm="$W/wmod"; mkdir -p "$wm/etc/plain" "$wm/etc/rm_dir" "$wm/etc/rep_dir" "$wm/etc/empty_rep" "$wm/ext/dir"
     : > "$wm/etc/plain/file.conf"; : > "$wm/etc/rm_dir/.remove"; : > "$wm/etc/rm_dir/hidden"; : > "$wm/etc/rep_dir/.replace"; : > "$wm/etc/rep_dir/a"
     : > "$wm/etc/empty_rep/.replace"; : > "$wm/ext/target.txt"; : > "$wm/ext/dir/f"
@@ -1021,6 +1021,21 @@ assert r[8].get("default") is True and "uid" not in r[8] and (r[7]["deny_start"]
         grep -q "^nm: skipping symlink loop: $wm/etc/plain/loop\$" "$W/nm.stderr" && grep -q '^nm_load_status=0$' "$W/nm.stderr" &&
         ok "nm module load: walk rules for files, .remove, .replace, symlinks; dangling link skipped after a second pass, loop warned" ||
         bad "nm module load walk (rc=$rc): $(diff "$W/walk.want" "$W/walk.got") $(cat "$W/nm.stderr")"
+    # a character device is a whiteout, a directory with trusted.overlay.opaque=y an opaque dir (a whiteout when empty).
+    # Creating them needs root, and CAP_SYS_ADMIN for the trusted.* xattr: skipped elsewhere
+    om="$W/opqmod"; rm -rf "$om"; mkdir -p "$om/etc/odir" "$om/etc/oempty"; : > "$om/etc/odir/f"
+    if [ "$(id -u)" = 0 ] && have python3 && mknod "$om/etc/cdev" c 0 0 2>/dev/null &&
+       python3 -I -c 'import os,sys
+for d in sys.argv[1:]: os.setxattr(d, "trusted.overlay.opaque", b"y")' "$om/etc/odir" "$om/etc/oempty" 2>/dev/null; then
+        nm_split module load "$om" --targets=etc; rc=$?
+        grep '^rule ' "$W/drv.log" | sed "s|$om|M|g" | LC_ALL=C sort -u > "$W/opq.got"
+        printf '%s\n' 'rule flags=0 /etc/odir/f -> M/etc/odir/f' 'rule flags=4 /etc/cdev -> ' 'rule flags=4 /etc/oempty -> ' \
+            'rule flags=8 /etc/odir -> M/etc/odir' > "$W/opq.want"
+        [ "$rc" -eq 0 ] && cmp -s "$W/opq.got" "$W/opq.want" &&
+            ok "nm module load: a character device is a whiteout, a trusted.overlay.opaque dir is opaque (empty: a whiteout)" ||
+            bad "nm module load of a char device and opaque dirs (rc=$rc): $(diff "$W/opq.want" "$W/opq.got") $(cat "$W/nm.stderr")"
+    else skp "nm module load of a character device and trusted.overlay.opaque dirs (needs root with CAP_SYS_ADMIN and python3)"
+    fi
     # the second pass sends the first pass's rules again (each answers -EEXIST) and the rules whose target appeared
     # meanwhile: a rule the driver refuses there fails the load with the current driver and with an older one-page
     # driver, which answers a request with the status of its first failed rule (that pass goes one rule a request).
