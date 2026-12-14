@@ -86,18 +86,21 @@ for f in "$R/.github/workflows/build.yml" "$R/.forgejo/module-ci.conf"; do
 done
 grep -q 'mv "$MODPATH/bin/lkmloader-$ARCH_BIN"' "$R/module/customize.sh" && ok "customize.sh takes lkmloader-\$ARCH_BIN" || bad "customize.sh lkmloader name changed"
 
-# --- nomount-lkm.sh: an arm64 .ko the kernel would refuse stops the release build. The build loop and check_imports
-# are cut from the script and run under its set -euo pipefail; stub make installs the fixture .ko, stub llvm-nm and
+# --- nomount-lkm.sh: an arm64 .ko the kernel would refuse stops the release build. The build loop, check_imports and
+# check_builtin are cut from the script and run under its set -euo pipefail; stub make installs the fixture .ko (the
+# built-in compile, CONFIG_NOMOUNT=y, warns with LKM_BUILTIN=warn and fails with LKM_BUILTIN=fail), stub llvm-nm and
 # modinfo print the fixture's undefined symbols (<fixture>.u) and imported namespaces (<fixture>.ns)
 if have bash; then
     K="$W/lkm"; L="$R/.forgejo/nomount-lkm.sh"; mkdir -p "$K/bin" "$K/src"
-    printf '#!/bin/sh\nfor a; do case $a in M=*) cp "$LKM_FIX" "${a#M=}/nomount.ko" ;; esac; done\n' > "$K/bin/make"
+    printf '#!/bin/sh\nfor a; do case $a in M=*) cp "$LKM_FIX" "${a#M=}/nomount.ko" ;; esac; done\n%s\n%s\n' \
+        '[ "$CONFIG_NOMOUNT" = y ] && [ "$LKM_BUILTIN" = warn ] && echo "nomount.c:1:1: warning: unused variable x"' \
+        '[ "$CONFIG_NOMOUNT" = y ] && [ "$LKM_BUILTIN" = fail ] && exit 2; exit 0' > "$K/bin/make"
     printf '#!/bin/sh\ncat "$LKM_FIX.u"\n' > "$K/bin/llvm-nm"; printf '#!/bin/sh\ncat "$LKM_FIX.ns"\n' > "$K/bin/modinfo"
     printf '#!/bin/sh\n:\n' > "$K/bin/llvm-strip"; chmod +x "$K/bin/"*
     printf '0x00000000\tdput\tvmlinux\tEXPORT_SYMBOL\t\n0x00000000\tiget5_locked\tvmlinux\tEXPORT_SYMBOL\tVFS_NS\n' > "$K/Module.symvers"
     for f in good nons unexp; do printf '                 U dput\n                 U iget5_locked\n' > "$K/$f.ko.u"; echo VFS_NS > "$K/$f.ko.ns"; echo "$f" > "$K/$f.ko"; done
     : > "$K/nons.ko.ns"; echo '                 U not_exported' >> "$K/unexp.ko.u"
-    { printf 'set -euo pipefail\n'; sed -n '/^check_imports() {/,/^}/p' "$L"
+    { printf 'set -euo pipefail\n'; sed -n '/^check_imports() {/,/^}/p; /^check_builtin() {/,/^}/p' "$L"
       printf 'kmi=android99-9.9 src=%s out=$1 KDIR=%s KDIR_X64=%s\n' "$K/src" "$K" "$K"; sed -n '/^for arch in arm64 x86_64; do/,/^done/p' "$L"; echo 'echo reached'; } > "$K/build.sh"
     lkm_build() { rm -rf "$K/out-$1"; mkdir -p "$K/out-$1"; LKM_FIX="$K/$1.ko" PATH="$K/bin:$PATH" bash "$K/build.sh" "$K/out-$1" > "$K/$1.out" 2>&1; }
     lkm_build good && grep -q reached "$K/good.out" && [ -s "$K/out-good/nomount-android99-9.9.ko" ] && [ -s "$K/out-good/nomount-android99-9.9-x86_64.ko" ] &&
@@ -109,6 +112,13 @@ if have bash; then
     lkm_build unexp; rc=$?
     [ "$rc" -ne 0 ] && ! grep -q reached "$K/unexp.out" && [ "$(grep -c 'not_exported: not exported by the kernel' "$K/unexp.out")" -eq 1 ] &&
         ok "nomount-lkm.sh: a .ko using a symbol the kernel does not export stops the build" || bad "nomount-lkm.sh: unexported symbol (rc=$rc): $(cat "$K/unexp.out")"
+    # the built-in compile (as kernels with NoMount built in use the source) stops the build on a warning or a failure
+    for b in warn fail; do
+        LKM_BUILTIN=$b lkm_build good; rc=$?
+        [ "$rc" -ne 0 ] && ! grep -q reached "$K/good.out" && grep -q "built-in compile of .* \(has warnings\|failed\)" "$K/good.out" &&
+            { [ "$b" = fail ] || grep -q 'warning: unused variable x' "$K/good.out"; } &&
+            ok "nomount-lkm.sh: a built-in compile that ${b}s stops the build" || bad "nomount-lkm.sh: built-in compile $b (rc=$rc): $(cat "$K/good.out")"
+    done
     # an empty Module.symvers (a broken image) checks nothing: the build stops instead of passing every symbol
     cp "$K/Module.symvers" "$K/Module.symvers.keep"; : > "$K/Module.symvers"
     lkm_build good; rc=$?; mv "$K/Module.symvers.keep" "$K/Module.symvers"

@@ -24,6 +24,20 @@ check_imports() {
     [ -z "$bad" ] || { printf '%s would not load:\n%s\n' "$1" "$bad" >&2; return 1; }
 }
 
+# Kernels that build NoMount in (CONFIG_NOMOUNT=y) compile the code the module build leaves out (#ifndef MODULE,
+# unused-only-in-modules statics) and stop on warnings: the source is also compiled that way against the arm64 kdir,
+# and a failed compile or any warning stops the build.
+#   check_builtin <kernel/src> <work dir>
+check_builtin() {
+    local log rc=0
+    rm -rf "$2"; cp -r "$1" "$2"
+    log=$(CONFIG_NOMOUNT=y make -j"$(nproc)" -C "$KDIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$2" nomount.o 2>&1) || rc=$?
+    rm -rf "$2"
+    printf '%s\n' "$log" >&2
+    [ "$rc" -eq 0 ] || { echo "built-in compile of $1 failed" >&2; return 1; }
+    if printf '%s\n' "$log" | grep -q 'warning:'; then echo "built-in compile of $1 has warnings" >&2; return 1; fi
+}
+
 # x86_64 kdir, as upstream (.github/workflows/build-lkm.yml): x86_64_defconfig + modules_prepare
 # without vmlinux, so modpost prints "Module.symvers is missing" for every x86_64 build. That
 # defconfig leaves MODVERSIONS and MODULE_SIG off, so the x86_64 .ko has no symbol CRCs and a plain
@@ -61,6 +75,7 @@ for arch in arm64 x86_64; do
         name="nomount-$kmi-x86_64.ko"
     else
         CONFIG_NOMOUNT=m make -j"$(nproc)" -C "$KDIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$w" modules >&2
+        check_builtin "$src" "$out/builtin-$kmi"
         name="nomount-$kmi.ko"
     fi
     install -Dm644 "$w/nomount.ko" "$out/$name"
