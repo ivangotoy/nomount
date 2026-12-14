@@ -123,6 +123,11 @@ struct nm_args {
     const char *mod_only;        /* comma-separated, NULL = all */
 };
 
+/* where KernelSU and APatch keep the installed modules (a test build of nm points it at a fixture) */
+#ifndef NM_MODULES_DIR
+#define NM_MODULES_DIR "/data/adb/modules"
+#endif
+
 #define NM_DEFAULT_TARGETS \
     "system system_ext vendor odm product apex oem optics prism mi_ext " \
     "my_bigball my_carrier my_company my_engineering my_heytap my_manifest " \
@@ -1000,7 +1005,7 @@ static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *ar
     int rc = 0;
 
     if (args->mod_all) {
-        static const char *modules_dir = "/data/adb/modules";
+        static const char *modules_dir = NM_MODULES_DIR;
         DIR *d = opendir(modules_dir);
         char (*names)[256] = NULL;
         int n = 0, cap = 0;
@@ -1087,7 +1092,7 @@ static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *ar
 /* --- module listing iteration --- */
 
 static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
-    static const char *modules_dir = "/data/adb/modules";
+    static const char *modules_dir = NM_MODULES_DIR;
     DIR *d = opendir(modules_dir);
     if (!d) return nm_error("module list", -errno);
     struct nm_output out = { ws->cwd, 0, STDOUT_FILENO };

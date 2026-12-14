@@ -971,6 +971,42 @@ assert r[8].get("default") is True and "uid" not in r[8] and (r[7]["deny_start"]
     nm_split module unload "$wm" --targets=etc; rc=$?
     [ "$rc" -eq 0 ] && [ "$(grep '^path=' "$W/drv.log" | LC_ALL=C sort | tr '\n' ' ')" = 'path=/etc/empty_rep path=/etc/link_dir/f path=/etc/link_file path=/etc/link_rdir path=/etc/link_rdir/g path=/etc/plain/file.conf path=/etc/rep_dir path=/etc/rep_dir/a path=/etc/rm_dir path=/etc/rm_dir/hidden ' ] &&
         ok "nm module unload: also walks under a .remove dir, deletes every rule" || bad "nm module unload walk (rc=$rc): $(grep '^path=' "$W/drv.log" | tr '\n' ' ')"
+    # nm module list --json, the listing the WebUI reads, over a modules dir of fixtures (nm built with NM_MODULES_DIR):
+    # name from module.prop (JSON-escaped), disable and skip_mount, file counts from the driver's rules by real path and
+    # whiteouts by virtual path; a dir without module.prop, NoMount itself, dot dirs and plain files are not modules.
+    # The fixtures use the partition etc (--targets=etc): a partition counts only where the host has that directory
+    md="$W/mods"; mkdir -p "$md/alpha/etc/rmdir" "$md/alpha/etc/bin" "$md/beta/etc" "$md/gamma" "$md/delta/etc" \
+        "$md/nomount" "$md/.hidden"; md=$(cd -P "$md" && pwd)
+    printf 'id=alpha\nname=Alpha "One"\n' > "$md/alpha/module.prop"; : > "$md/alpha/etc/a.conf"; : > "$md/alpha/etc/bin/tool"
+    : > "$md/alpha/etc/rmdir/.remove"; printf 'name=Beta\n' > "$md/beta/module.prop"; : > "$md/beta/disable"; : > "$md/beta/etc/b.conf"
+    printf 'name=Gamma\n' > "$md/gamma/module.prop"; : > "$md/gamma/skip_mount"; : > "$md/delta/etc/d.conf"; printf 'name=NoMount\n' > "$md/nomount/module.prop"
+    printf 'name=Hidden\n' > "$md/.hidden/module.prop"; : > "$md/zfile"
+    printf '%s\n' "0 0 0 0 0 /etc/a.conf $md/alpha/etc/a.conf" "0 0 0 0 0 /etc/bin/tool $md/alpha/etc/bin/tool" \
+        '4 0 0 0 0 /etc/rmdir -' "0 0 0 0 0 /etc/b.conf $md/beta/etc/b.conf" '0 0 0 0 0 /etc/other /data/elsewhere' \
+        '2 0 0 0 0 /etc/vdir -' > "$W/modrules"
+    if "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main "-DNM_MODULES_DIR=\"$md\"" -c "$R/userspace/src/nm.c" -o "$W/nm-mods.o" 2>"$W/cc.out" &&
+       "$CC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$W/nm-mods.o" -o "$W/nm-mods" 2>>"$W/cc.out"; then
+        nm_mods() { : > "$W/drv.log"; NM_FAKE_RULE_FILE="$W/modrules" NM_FAKE_LOG="$W/drv.log" $to "$W/nm-mods" "$@" > "$W/nm.stdout" 2> "$W/nm.stderr"; }
+        nm_mods module list --json --targets=etc; rc=$?
+        grep '"modId"' "$W/nm.stdout" | sed 's/,$//; s/^ *//' | LC_ALL=C sort > "$W/mods.got"
+        printf '%s\n' '{"modId": "alpha", "realName": "Alpha \"One\"", "disable": false, "skipMount": false, "hasInjectable": true, "fileCount": 3}' \
+            '{"modId": "beta", "realName": "Beta", "disable": true, "skipMount": false, "hasInjectable": true, "fileCount": 1}' \
+            '{"modId": "gamma", "realName": "Gamma", "disable": false, "skipMount": true, "hasInjectable": false, "fileCount": 0}' > "$W/mods.want"
+        [ "$rc" -eq 0 ] && cmp -s "$W/mods.got" "$W/mods.want" && [ ! -s "$W/nm.stderr" ] && head -2 "$W/nm.stdout" | tr -d '\n' | grep -q '^{  "mods": \[' &&
+            ok "nm module list --json: names, disable, skip_mount and file counts of the modules dir" ||
+            bad "nm module list --json (rc=$rc): $(diff "$W/mods.want" "$W/mods.got") $(cat "$W/nm.stderr")"
+        if have python3; then
+            python3 -I -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/nm.stdout" && ok "nm module list --json: valid JSON" ||
+                bad "nm module list --json is not valid JSON: $(cat "$W/nm.stdout")"
+        else skp "nm module list --json parse (python3 missing)"
+        fi
+        nm_mods module list --only=gamma,alpha --targets=etc; rc=$?
+        [ "$rc" -eq 0 ] && [ "$(grep -o '"modId": "[a-z]*"' "$W/nm.stdout" | LC_ALL=C sort | tr '\n' ' ')" = '"modId": "alpha" "modId": "gamma" ' ] &&
+            ok "nm module list --only: only the named modules" || bad "nm module list --only (rc=$rc): $(cat "$W/nm.stdout")"
+    else bad "nm.c build with NM_MODULES_DIR"; cat "$W/cc.out"
+    fi
 else
     if [ -n "$CC" ]; then bad "nm.c fake-driver build"; cat "$W/cc.out"; else skp "nm CLI fake-driver tests (no C compiler)"; fi
 fi
