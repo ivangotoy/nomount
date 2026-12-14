@@ -125,11 +125,12 @@ You can restrict any rule to specific User IDs or ranges. This is useful for inj
 Instead of scoping rules, you can globally isolate a UID so it sees the stock filesystem.
 | Command | Description |
 | --- | --- |
-| `nm uid add <uid>` | Add an app UID to the exception list. |
-| `nm uid del <uid>` | Remove an app UID from the exception list. |
+| `nm uid add <uid> [<uid> ...]` | Add app UIDs to the exception list (one request per UID). |
+| `nm uid del <uid> [<uid> ...]` | Remove app UIDs from the exception list. |
 | `nm uid list` | List all isolated UIDs. |
 | `nm uid clear` | Clear all isolated UIDs. |
-| `nm uid block_isolated on/off` | Toggle blocking for Android isolated processes (UIDs 90000-99999). |
+| `nm uid block_isolated on/off` | Toggle blocking for Android isolated processes (UIDs 90000-99999); `1` and `0` work too. |
+| `nm uid block_isolated` | Print the blocking state: `1` (on) or `0` (off). |
 
 ### Module Commands
 | Command | Description |
@@ -148,6 +149,7 @@ Instead of scoping rules, you can globally isolate a UID so it sees the stock fi
 | `nm clear uid` | Clear all isolated UIDs (same as `nm uid clear`). |
 | `nm version` | Show the kernel subsystem version. |
 | `nm --help`, `nm -h` | Show the usage. |
+| `nm --try-lock` | Take an exclusive lock on the file open as stdin (the boot scripts' lock, e.g. `nm --try-lock <&9`): exit code `0` taken, `1` held by another process, `2` error. The lock lasts as long as that file stays open. |
 
 ### Short Forms
 The first word alone also works for the common commands:
