@@ -163,3 +163,17 @@ Notes:
 ### Fork fixes after v2.3.1-1041
 - Also in this release: upstream's rewritten dev changes after v2.3.1-1041. Unloading the driver no longer crashes the device when its `/sys/module/nomount` directory cannot be added back: the failure is logged, and the directory is re-added only when it is missing. v2.3.1-1041 panicked there.
 - Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
+
+### Fork fixes after v2.3.1-1047
+- Also in this release: upstream's dev changes after v2.3.1-1047.
+  - One request can now carry up to 1 MiB instead of one page: `nm` asks the driver once and falls back to one page when an older driver refuses. An older `nm` still works with the new driver.
+  - `nm module load --all` / `nm module unload --all` load or unload every enabled module in one run. The boot script of this fork still loads the modules one by one: an older `nm` that the installer puts back would not know `--all`.
+  - A `.replace` directory whose only children are empty directories now becomes an opaque rule; it was a whiteout before.
+  - `nm module load` of a module that is already loaded exits 0 and prints `nm: module load: duplicate entry exists, continuing`.
+  - A module with a dangling symlink is walked a second time after its first batch, so a symlink to another file of the same module is found in one load.
+  - The `system/<partition>` alias of a partition directory is skipped, and the module walk and the module list are faster.
+  - kernel/: revalidation and inode lookups reuse cached rule data, unloading waits for pending node callbacks, and the payload buffer is not checked by the bounds sanitizer.
+  - WebUI: fewer reloads, the app list is scanned on demand, and the package list can come from `ksu.pm`.
+- kernel/: the fork keeps its own directory-rule revalidation check (a removed backing directory still drops the virtual dentry) and its salt order; a built-in kernel build no longer has an unused variable.
+- `nm: out of memory` goes to stderr like the other errors.
+- Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.

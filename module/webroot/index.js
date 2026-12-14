@@ -192,6 +192,12 @@ function renderEmptyState(container, face, text) {
         )
     );
 }
+function renderSkeletonList(container, count = 6, itemClass = '') {
+    if (!container) return;
+    const list = el('div', { class: 'skeleton-list' });
+    for (let i = 0; i < count; i++) list.appendChild(el('div', { class: `skeleton-item ${itemClass}`.trim() }));
+    container.replaceChildren(list);
+}
 
 // Icons
 customElements.define('md-icon', class extends HTMLElement {});
@@ -327,19 +333,19 @@ function hexToHSL(hex) {
 const _PALETTE_ROLES = {
     light: {
         primary:                ['primary', 40, 0.85],
-        onPrimary:              ['primary', 90, 0.40],
-        primaryContainer:       ['primary', 90, 0.55],
-        onPrimaryContainer:     ['primary', 10, 0.75],
-        secondaryContainer:     ['secondary', 35, 0.50],
-        onSecondaryContainer:   ['secondary', 90, 0.45],
-        surface:                ['neutral', 98, 0.40],
-        background:             ['neutral', 92, 0.80],
-        surfaceContainer:       ['neutral', 88, 0.40],
-        surfaceContainerHigh:   ['neutral', 90, 0.50],
-        surfaceContainerHighest:['neutral', 94, 0.60],
+        onPrimary:              ['primary', 100, 0.00],
+        primaryContainer:       ['primary', 90, 0.60],
+        onPrimaryContainer:     ['primary', 10, 0.80],
+        secondaryContainer:     ['secondary', 30, 0.75],
+        onSecondaryContainer:   ['secondary', 100, 0.90],
+        surface:                ['neutral', 96, 0.60],
+        background:             ['neutral', 98, 0.60],
+        surfaceContainer:       ['neutral', 94, 0.85],
+        surfaceContainerHigh:   ['neutral', 92, 0.65],
+        surfaceContainerHighest:['neutral', 90, 0.65],
         onSurface:              ['neutral', 10, 0.80],
-        onSurfaceVariant:       ['neutralVariant', 30, 0.16],
-        outline:                ['neutralVariant', 50, 0.20],
+        onSurfaceVariant:       ['neutralVariant', 30, 0.20],
+        outline:                ['neutralVariant', 50, 0.24],
         error:                  ['error', 40, 0.85],
         onError:                ['error', 100, 0.00],
         errorContainer:         ['error', 90, 0.55],
@@ -371,11 +377,11 @@ const _PALETTE_ROLES = {
 };
 
 _PALETTE_ROLES.amoled = Object.assign({}, _PALETTE_ROLES.dark, {
-    surface:                ['neutral', 0, 0],
-    background:             ['neutral', 0, 0],
-    surfaceContainer:       ['neutral', 4, 0.08],
-    surfaceContainerHigh:   ['neutral', 8, 0.12],
-    surfaceContainerHighest:['neutral', 12, 0.16],
+    surface:                ['neutral', 4, 0.20],
+    background:             ['neutral', 2, 0.20],
+    surfaceContainer:       ['neutral', 8, 0.20],
+    surfaceContainerHigh:   ['neutral', 12, 0.20],
+    surfaceContainerHighest:['neutral', 16, 0.20],
 });
 
 const _PALETTE_HUES = {
@@ -399,7 +405,7 @@ const hslToHex = (h, s, l) => {
 
 function _tone(h, s, tone) {
     const t = tone / 100;
-    const bell = Math.pow(Math.sin(Math.PI * t), 0.9);
+    const bell = Math.pow(Math.sin(Math.PI * t), t > 0.5 ? 0.35 : 0.55);
     const sat = Math.min(1, s * bell);
     return hslToHex(h * 360, sat * 100, tone);
 }
@@ -1128,62 +1134,93 @@ function readAppsCache() {
     }
 }
 
+function ksuPm() {
+    return (typeof ksu !== 'undefined' && typeof ksu.pm === 'function') ? ksu.pm() : null;
+}
+
+async function listAppEntries() {
+    const pm = ksuPm();
+    if (pm && typeof pm.listPackages === 'function' && typeof pm.getPackagesInfo === 'function') {
+        try {
+            const pkgs = JSON.parse(pm.listPackages('all') || '[]');
+            if (Array.isArray(pkgs) && pkgs.length > 0) {
+                const out = [];
+                for (let i = 0; i < pkgs.length; i += 200) {
+                    const info = JSON.parse(pm.getPackagesInfo(JSON.stringify(pkgs.slice(i, i + 200))) || '[]');
+                    if (Array.isArray(info)) {
+                        for (const app of info) {
+                            if (app && !app.error) out.push(app);
+                        }
+                    }
+                    if (i + 200 < pkgs.length) await delay(0);
+                }
+                if (out.length) return out;
+            }
+        } catch (e) {
+            console.warn('ksu.pm package scan failed, falling back to legacy scan', e);
+        }
+    }
+
+    let pkgsRaw = ksu.listPackages('all');
+    let retries = 6;
+    while ((!pkgsRaw || pkgsRaw === '[]' || pkgsRaw === '') && retries > 0) {
+        await delay(500);
+        pkgsRaw = ksu.listPackages('all');
+        retries--;
+    }
+    if (!pkgsRaw || pkgsRaw === '[]' || pkgsRaw === '') return null;
+
+    const pkgs = JSON.parse(pkgsRaw);
+    const tempCache = [];
+    for (let i = 0; i < pkgs.length; i += 200) {
+        const chunkInfo = ksu.getPackagesInfo(JSON.stringify(pkgs.slice(i, i + 200)));
+        if (chunkInfo) tempCache.push(...JSON.parse(chunkInfo));
+        if (i + 200 < pkgs.length) await delay(0);
+    }
+
+    // legacy fallback: pm shell resolves per-user UIDs/clones
+    const uidEntries = await getRealUidEntries();
+    const seenPkg = new Set();
+    const expanded = [];
+    for (const app of tempCache) {
+        if (seenPkg.has(app.packageName)) continue;
+        seenPkg.add(app.packageName);
+
+        const instances = uidEntries.get(app.packageName);
+        if (!instances || instances.length === 0) { expanded.push(app); continue; }
+        for (const { uid, userId } of instances) {
+            expanded.push({ ...app, uid, userId, isClone: userId !== '0' });
+        }
+    }
+    return expanded;
+}
+
 function refreshAppsCache() {
     if (appLoadingPromise) return appLoadingPromise;
     appLoadingPromise = (async () => {
         try {
             let ksuWait = 10;
-            while ((typeof ksu === 'undefined' || !ksu.listPackages) && ksuWait > 0) {
+            while ((typeof ksu === 'undefined' || (!ksu.listPackages && !ksu.pm)) && ksuWait > 0) {
                 await delay(200); ksuWait--;
             }
-            if (typeof ksu === 'undefined' || !ksu.listPackages) throw new Error("KSU interface not ready");
+            if (typeof ksu === 'undefined' || (!ksu.listPackages && !ksu.pm)) throw new Error("KSU interface not ready");
 
-            let pkgsRaw = ksu.listPackages("all");
-            let retries = 6;
-            while ((!pkgsRaw || pkgsRaw === '[]' || pkgsRaw === '') && retries > 0) {
-                await delay(500);
-                pkgsRaw = ksu.listPackages("all");
-                retries--;
-            }
+            const entries = await listAppEntries();
+            if (!entries) return;
 
-            if (!pkgsRaw || pkgsRaw === '[]' || pkgsRaw === '') return;
-            const pkgs = JSON.parse(pkgsRaw);
-            const chunkSize = 200;
-            const tempCache = [];
-
-            for (let i = 0; i < pkgs.length; i += chunkSize) {
-                const chunkInfo = ksu.getPackagesInfo(JSON.stringify(pkgs.slice(i, i + chunkSize)));
-                if (chunkInfo) tempCache.push(...JSON.parse(chunkInfo));
-                await delay(15); 
-            }
-
-            // uses pm to list package uid per user, keep ksu's label/isSystem
-            const uidEntries = await getRealUidEntries();
-            const seenPkg = new Set(); // package already seen / previously appeared
-            const expandedCache = [];
-            for (const app of tempCache) {
-                // ksu.listPackages("all") already lists a multi-user app more than once
-                // (with a wrong/duplicate uid), so we dedupe by name here since the
-                // real instance count comes from pm (uidEntries) below, not from ksu
-                if (seenPkg.has(app.packageName)) continue;
-                seenPkg.add(app.packageName);
-
-                const instances = uidEntries.get(app.packageName);
-                if (!instances || instances.length === 0) { expandedCache.push(app); continue; }
-                for (const { uid, userId } of instances) {
-                    expandedCache.push({ ...app, uid, userId, isClone: userId !== '0' });
-                }
-            }
-
-            allAppsCache = expandedCache.map(app => ({
-                uid: String(app.uid),
-                packageName: app.packageName,
-                appLabel: app.appLabel || app.packageName,
-                isSystem: Boolean(app.isSystem),
-                isClone: Boolean(app.isClone),
-                userId: app.userId,
-                _search: (app.appLabel || app.packageName).toLowerCase() + app.packageName.toLowerCase()
-            })).sort((a, b) => a.appLabel < b.appLabel ? -1 : (a.appLabel > b.appLabel ? 1 : 0));
+            allAppsCache = entries.map(app => {
+                const uid = String(app.uid);
+                const userId = app.userId ?? String(Math.floor(Number(uid) / 100000));
+                return {
+                    uid,
+                    packageName: app.packageName,
+                    appLabel: app.appLabel || app.packageName,
+                    isSystem: Boolean(app.isSystem),
+                    isClone: Boolean(app.isClone) || String(userId) !== '0',
+                    userId: String(userId),
+                    _search: (app.appLabel || app.packageName).toLowerCase() + app.packageName.toLowerCase()
+                };
+            }).sort((a, b) => a.appLabel < b.appLabel ? -1 : (a.appLabel > b.appLabel ? 1 : 0));
 
             try {
                 localStorage.setItem('nm_apps_cache', JSON.stringify(allAppsCache));
@@ -1191,14 +1228,6 @@ function refreshAppsCache() {
             } catch (e) {
                 console.warn("Failed to save apps cache to LocalStorage. Data might be too large.", e);
             }
-            
-            setTimeout(() => {
-                for (const app of allAppsCache.slice(0, 50)) {
-                    const img = new Image();
-                    img.decoding = 'async';
-                    img.src = `ksu://icon/${app.packageName}`;
-                }
-            }, 100);
 
             renderAppsIfOpen();
         } catch (e) {
@@ -1253,7 +1282,7 @@ function closeAppSelector(fromHistory = false) {
     if (!fromHistory && nmHistory.level >= 2) history.back();
 }
 
-function openAppSelector() {
+async function openAppSelector() {
     const modal = document.getElementById('app-selector-modal'), 
           container = document.getElementById('app-list-container'), 
           searchInput = document.getElementById('app-search-input');
@@ -1279,6 +1308,7 @@ function openAppSelector() {
     }, { root: container, rootMargin: '400px' });
 
     const bindHandlers = () => {
+        if (modal.dataset.handlersBound) return;
         searchInput.oninput = (e) => filterAndRender(e.target.value);
         document.getElementById('btn-filter-toggle').onclick = () => document.getElementById('filter-menu').classList.toggle('active');
         if (sysSwitch) sysSwitch.onchange = (e) => { 
@@ -1286,6 +1316,7 @@ function openAppSelector() {
             localStorage.setItem('nm_show_system_apps', showSystemApps);
             filterAndRender(searchInput.value);
         };
+        modal.dataset.handlersBound = '1';
     };
 
     if (allAppsCache.length > 0) {
@@ -1294,16 +1325,15 @@ function openAppSelector() {
         return;
     }
 
-    container.replaceChildren(el('div', { class: 'loading-spinner' }, translate('loading') || 'Loading apps...'));
-    setTimeout(async () => {
-        try {
-            await ensureAppsCache();
-            renderFilteredApps('');
-            bindHandlers();
-        } catch (e) { 
-            renderTextState(container, 'error-message', `${translate('load_failed') || 'Failed'}`); 
-        }
-    }, 250);
+    renderSkeletonList(container, 8);
+    await delay(0);
+    try {
+        await ensureAppsCache();
+        renderFilteredApps('');
+        bindHandlers();
+    } catch (e) { 
+        renderTextState(container, 'error-message', `${translate('load_failed') || 'Failed'}`); 
+    }
 }
 
 function renderFilteredApps(searchTerm = '') {
@@ -1362,13 +1392,6 @@ function renderNextAppBatch() {
     container.appendChild(frag);
     appListRenderIndex += batch.length;
     if (listObserver && last) listObserver.observe(last);
-
-    const nextBatch = currentlyDisplayedApps.slice(appListRenderIndex, appListRenderIndex + 25);
-    for (const app of nextBatch) {
-        const img = new Image();
-        img.decoding = 'async';
-        img.src = `ksu://icon/${app.packageName}`;
-    }
 }
 
 async function removeExclusion(uid, name, domItem) {
@@ -1582,14 +1605,6 @@ function initOptionsUI() {
 
             updateLive();
         };
-        customColCard.onclick = () => {
-            originalColor = customColor;
-            history.pushState({ dialog: 'colorPresets' }, '');
-            dialogPresets.classList.add('show');
-            renderPresets();
-        };
-
-
         nmDialogClosers.presets = () => { dialogPresets.classList.remove('show'); };
         nmDialogClosers.advanced = () => {
             if (!isAdvOpen) return;
@@ -1743,6 +1758,7 @@ function attachPullToRefresh(containerSelector, indicatorSelector, threshold, re
     if (!container || !indicator) return;
 
     let startY = 0, pullDist = 0;
+    const hiddenY = -56;
 
     container.addEventListener('touchstart', (e) => {
         if (!isGlobalLoading && container.scrollTop <= 0 && canRefresh()) {
@@ -1759,7 +1775,7 @@ function attachPullToRefresh(containerSelector, indicatorSelector, threshold, re
         
         if (pullDist > 0 && container.scrollTop <= 0) {
             if (e.cancelable) e.preventDefault(); 
-            indicator.style.transform = `translate3d(0, ${Math.min(pullDist, threshold)}px, 0)`;
+            indicator.style.transform = `translate3d(0, ${Math.min(pullDist, threshold) + hiddenY}px, 0)`;
             indicator.style.opacity = Math.min(1, pullDist / threshold);
             if (indicatorIcon) indicatorIcon.style.transform = `rotate(${Math.min(180, (pullDist / threshold) * 180)}deg)`;
         }
@@ -1767,12 +1783,12 @@ function attachPullToRefresh(containerSelector, indicatorSelector, threshold, re
 
     container.addEventListener('touchend', async () => {
         if (startY === 0 || isGlobalLoading) return;
-        indicator.style.transition = 'all 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275)';
+        indicator.style.transition = 'transform 0.25s cubic-bezier(0.2, 0, 0, 1), opacity 0.2s ease';
 
         if (pullDist >= threshold) {
             isGlobalLoading = true; 
             indicator.classList.add('refreshing');
-            indicator.style.transform = `translate3d(0, ${threshold - 6}px, 0)`; 
+            indicator.style.transform = `translate3d(0, ${threshold + hiddenY}px, 0)`; 
             indicator.style.opacity = '1';
 
             try { 
@@ -1792,7 +1808,7 @@ function attachPullToRefresh(containerSelector, indicatorSelector, threshold, re
     function resetIndicator() {
         isGlobalLoading = false; 
         indicator.classList.remove('refreshing');
-        indicator.style.transform = 'translate3d(0, 0, 0)'; 
+        indicator.style.transform = `translate3d(0, ${hiddenY}px, 0)`; 
         indicator.style.opacity = '0';
         setTimeout(() => { if (indicatorIcon) indicatorIcon.style.transform = 'rotate(0deg)'; }, 300);
     }
@@ -2121,9 +2137,7 @@ function initDelegationAndAttach() {
     });
 
     attachPullToRefresh('#app-list-container', '#app-modal-refresh-indicator', 70, async () => {
-        document.getElementById('app-list-container').replaceChildren(
-            el('div', { class: 'loading-spinner' }, translate('loading') || 'Refreshing...')
-        );
+        renderSkeletonList(document.getElementById('app-list-container'), 8);
         await ensureAppsCache(true);
         await filterAndRender(document.getElementById('app-search-input')?.value || '');
     });
@@ -2157,15 +2171,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     loadHome(readInitialModules);
     restoreThemeFromDisk();
     document.body.classList.remove('loading');
-    if ('requestIdleCallback' in window) {
-        requestIdleCallback(() => ensureAppsCache());
-    } else {
-        setTimeout(() => ensureAppsCache(), 200);
-    }
 
     try {
-        if (!viewLoadState['view-modules']) loadModules(readInitialModules);
-        if (!viewLoadState['view-exclusions']) loadExclusions();
-        if (!viewLoadState['view-options']) loadOptions();
+        if (!viewLoadState['view-modules']) { viewLoadState['view-modules'] = true; loadModules(readInitialModules); }
+        if (!viewLoadState['view-exclusions']) { viewLoadState['view-exclusions'] = true; loadExclusions(); }
+        if (!viewLoadState['view-options']) { viewLoadState['view-options'] = true; loadOptions(); }
     } catch {}
 });

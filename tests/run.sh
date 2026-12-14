@@ -853,6 +853,16 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
     reqs=$(grep -c '^cmd=2 ' "$W/drv.log"); paths=$(grep '^path=' "$W/drv.log" | sort -u | wc -l); all=$(grep -c '^path=' "$W/drv.log")
     [ "$rc" -eq 0 ] && [ "$reqs" -gt 1 ] && [ "$paths" -eq 40 ] && [ "$all" -eq 40 ] && ok "nm rule add: 40 rules over $reqs requests, each sent once" ||
         bad "nm rule add of 40 rules (rc=$rc requests=$reqs distinct=$paths sent=$all)"
+    big=$(awk '$1 == "cmd=2" { sub("size=", "", $4); if ($4 + 0 > 4068) n++ } END { print n + 0 }' "$W/drv.log")
+    [ "$big" -ge 1 ] && [ ! -s "$W/nm.stderr" ] && ok "nm rule add: after the first page the rest goes in one multipage request" ||
+        bad "nm rule add multipage (requests over one page: $big) stderr: $(cat "$W/nm.stderr")"
+    # an older driver (a kernel that pins an older NoMount) refuses the 16-byte multipage form: nm stays on one page, silently
+    export NM_FAKE_ONE_PAGE=1; nm_split rule add "$@"; rc=$?; unset NM_FAKE_ONE_PAGE
+    big=$(awk '$1 == "cmd=2" { sub("size=", "", $4); if ($4 + 0 > 4068) n++ } END { print n + 0 }' "$W/drv.log")
+    all=$(grep -c '^path=' "$W/drv.log"); paths=$(grep '^path=' "$W/drv.log" | sort -u | wc -l)
+    [ "$rc" -eq 0 ] && [ "$big" -eq 0 ] && [ "$paths" -eq 40 ] && [ "$all" -eq 40 ] && [ ! -s "$W/nm.stderr" ] &&
+        ok "nm rule add with an older one-page driver: 40 rules in one-page requests, each once, nothing on stderr" ||
+        bad "nm rule add with an older driver (rc=$rc over-one-page=$big distinct=$paths sent=$all) stderr: $(cat "$W/nm.stderr")"
     set --
     # the lists come in pages: nm asks for the next page until the driver says there is none
     export NM_FAKE_UIDS="10001 10002 10003"; nm_split uid list; rc=$?; unset NM_FAKE_UIDS
@@ -904,16 +914,19 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
     : > "$wm/etc/empty_rep/.replace"; : > "$wm/ext/target.txt"; : > "$wm/ext/dir/f"
     ln -s ../ext/target.txt "$wm/etc/link_file"; ln -s ../ext/dir "$wm/etc/link_dir"; ln -s .. "$wm/etc/plain/loop"; ln -s missing "$wm/etc/dangling"
     mkdir -p "$wm/ext/rdir"; : > "$wm/ext/rdir/.replace"; : > "$wm/ext/rdir/g"; ln -s ../ext/rdir "$wm/etc/link_rdir"
+    # the dangling link makes nm walk the module a second time after the first batch (its target may be a rule of
+    # that batch): every rule is sent once per pass
     nm_split module load "$wm" --targets=etc; rc=$?
-    grep '^rule ' "$W/drv.log" | sed "s|$wm|M|g" | LC_ALL=C sort > "$W/walk.got"
+    grep '^rule ' "$W/drv.log" | sed "s|$wm|M|g" | LC_ALL=C sort > "$W/walk.all"
+    LC_ALL=C sort -u "$W/walk.all" > "$W/walk.got"
     printf '%s\n' 'rule flags=0 /etc/link_dir/f -> M/etc/link_dir/f' 'rule flags=0 /etc/link_file -> M/etc/link_file' \
         'rule flags=0 /etc/link_rdir/g -> M/etc/link_rdir/g' \
         'rule flags=0 /etc/plain/file.conf -> M/etc/plain/file.conf' 'rule flags=0 /etc/rep_dir/a -> M/etc/rep_dir/a' \
         'rule flags=4 /etc/empty_rep -> ' 'rule flags=4 /etc/rm_dir -> ' 'rule flags=8 /etc/link_rdir -> M/etc/link_rdir' \
         'rule flags=8 /etc/rep_dir -> M/etc/rep_dir' > "$W/walk.want"
-    [ "$rc" -eq 0 ] && cmp -s "$W/walk.got" "$W/walk.want" && grep -q "^nm: skipping symlink loop: $wm/etc/plain/loop\$" "$W/nm.stderr" &&
-        grep -q '^nm_load_status=0$' "$W/nm.stderr" &&
-        ok "nm module load: walk rules for files, .remove, .replace, symlinks; dangling link skipped, loop warned" ||
+    [ "$rc" -eq 0 ] && cmp -s "$W/walk.got" "$W/walk.want" && [ "$(wc -l < "$W/walk.all")" -eq $((2 * $(wc -l < "$W/walk.want"))) ] &&
+        grep -q "^nm: skipping symlink loop: $wm/etc/plain/loop\$" "$W/nm.stderr" && grep -q '^nm_load_status=0$' "$W/nm.stderr" &&
+        ok "nm module load: walk rules for files, .remove, .replace, symlinks; dangling link skipped after a second pass, loop warned" ||
         bad "nm module load walk (rc=$rc): $(diff "$W/walk.want" "$W/walk.got") $(cat "$W/nm.stderr")"
     nm_split module unload "$wm" --targets=etc; rc=$?
     [ "$rc" -eq 0 ] && [ "$(grep '^path=' "$W/drv.log" | LC_ALL=C sort | tr '\n' ' ')" = 'path=/etc/empty_rep path=/etc/link_dir/f path=/etc/link_file path=/etc/link_rdir path=/etc/link_rdir/g path=/etc/plain/file.conf path=/etc/rep_dir path=/etc/rep_dir/a path=/etc/rm_dir path=/etc/rm_dir/hidden ' ] &&

@@ -5,21 +5,29 @@
  * "path=<vpath>" line per rule an add or del request carries; an add also logs
  * "rule flags=<flags> <vpath> -> <real path>".
  *
- * As the driver: a request without the magic fails with EFAULT and no status;
- * add/del walk their records from arg1 to data_size and write back where they
- * stopped; the rule and uid lists come in pages that nm asks for by arg1.
+ * As the driver: the key data is the 8-byte payload address (one page) or the
+ * 16-byte multipage form (address, total size up to 1 MiB, flags 0); any other
+ * length or a bad 16-byte form fails with EINVAL and no status. A request
+ * without the magic fails with EFAULT and no status; add/del walk their records
+ * from arg1 to data_size (at most the buffer the request carries) and write
+ * back where they stopped; the rule and uid lists come in pages that nm asks
+ * for by arg1.
  *   NM_FAKE_ADD_ERRNO=<n>, NM_FAKE_DEL_ERRNO=<n>: add/del answer -n
  *   NM_FAKE_UIDS="<uid> ...", NM_FAKE_RULES=<count>: what the lists hold
  *   NM_FAKE_PAGE=<n>: entries per list page (default 2)
  *   NM_FAKE_ABSENT=1: no driver: every request fails with ENODEV and no status
+ *   NM_FAKE_ONE_PAGE=1: an older driver: the 16-byte form fails with EINVAL
+ *     and no status, as before multipage requests existed
  */
 #include <errno.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define FAKE_MAGIC 0x4E4F4D4F554E54ULL
+#define FAKE_MAX_PAYLOAD (1024 * 1024)
 
 struct fake_payload {
     unsigned long long magic;
@@ -29,6 +37,12 @@ struct fake_payload {
     unsigned int arg1;
     unsigned int data_size;
     char buffer[4068];
+} __attribute__((packed));
+
+struct fake_key_payload {
+    unsigned long long user_addr;
+    unsigned int total_size;
+    unsigned int flags;
 } __attribute__((packed));
 
 struct fake_rule_hdr {
@@ -50,10 +64,10 @@ static unsigned int env_uint(const char *name, unsigned int def)
 }
 
 /* add (r_len present) or del records from arg1 to data_size, as the driver walks them */
-static void walk_rules(struct fake_payload *p, FILE *f, int add, const char *errno_env)
+static void walk_rules(struct fake_payload *p, unsigned int avail, FILE *f, int add, const char *errno_env)
 {
     unsigned int pos = p->arg1, hdr = add ? sizeof(struct fake_rule_hdr) : sizeof(struct fake_del_hdr);
-    if (p->data_size > sizeof(p->buffer) || pos > p->data_size) { p->status = -EINVAL; return; }
+    if (p->data_size > avail || pos > p->data_size) { p->status = -EINVAL; return; }
     while (pos < p->data_size) {
         unsigned int v_len, r_len = 0;
         if (p->data_size - pos < hdr) { p->status = -EINVAL; break; }
@@ -82,7 +96,9 @@ static void walk_rules(struct fake_payload *p, FILE *f, int add, const char *err
 long nm_test_syscall(long nr, ...)
 {
     va_list ap;
-    unsigned long *ptr;
+    const void *key;
+    size_t key_len;
+    unsigned int avail = sizeof(((struct fake_payload *)0)->buffer);
     struct fake_payload *p;
     const char *log = getenv("NM_FAKE_LOG");
     FILE *f = NULL;
@@ -91,9 +107,28 @@ long nm_test_syscall(long nr, ...)
     va_start(ap, nr);
     (void)va_arg(ap, const char *);
     (void)va_arg(ap, const char *);
-    ptr = va_arg(ap, unsigned long *);
+    key = va_arg(ap, const void *);
+    key_len = va_arg(ap, size_t);
     va_end(ap);
-    p = (struct fake_payload *)*ptr;
+    if (key_len == sizeof(struct fake_key_payload)) {
+        struct fake_key_payload kp;
+        memcpy(&kp, key, sizeof(kp));
+        if (getenv("NM_FAKE_ONE_PAGE") || kp.flags || kp.total_size < sizeof(*p)) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (kp.total_size > FAKE_MAX_PAYLOAD) {
+            errno = ECANCELED;
+            return -1;
+        }
+        p = (struct fake_payload *)(unsigned long)kp.user_addr;
+        avail = kp.total_size - (unsigned int)offsetof(struct fake_payload, buffer);
+    } else if (key_len == sizeof(unsigned long)) {
+        p = (struct fake_payload *)*(const unsigned long *)key;
+    } else {
+        errno = EINVAL;
+        return -1;
+    }
 
     if (log && (f = fopen(log, "a")))
         fprintf(f, "cmd=%u uid=%u arg1=%u size=%u\n", p->cmd, p->target_uid, p->arg1, p->data_size);
@@ -114,10 +149,10 @@ long nm_test_syscall(long nr, ...)
         p->data_size = 2;
         break;
     case 2: /* NM_CMD_ADD_RULE */
-        walk_rules(p, f, 1, "NM_FAKE_ADD_ERRNO");
+        walk_rules(p, avail, f, 1, "NM_FAKE_ADD_ERRNO");
         break;
     case 3: /* NM_CMD_DEL_RULE */
-        walk_rules(p, f, 0, "NM_FAKE_DEL_ERRNO");
+        walk_rules(p, avail, f, 0, "NM_FAKE_DEL_ERRNO");
         break;
     case 9: { /* NM_CMD_GET_LIST: rule k is /v<k> -> /r<k> */
         unsigned int total = env_uint("NM_FAKE_RULES", 0), k = p->arg1;
