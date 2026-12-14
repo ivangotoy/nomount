@@ -18,6 +18,7 @@
  *     "<flags> <uid> <uid_end> <deny_start> <deny_end> <vpath> <rpath>" (rpath - for none)
  *   NM_FAKE_PAGE=<n>: entries per list page (default 2)
  *   NM_FAKE_ABSENT=1: no driver: every request fails with ENODEV and no status
+ *   NM_FAKE_GONE_AFTER=<n>: the driver goes away after n requests, as NM_FAKE_ABSENT
  *   NM_FAKE_ONE_PAGE=1: an older driver: the 16-byte form fails with EINVAL
  *     and no status, as before multipage requests existed
  */
@@ -134,7 +135,9 @@ long nm_test_syscall(long nr, ...)
 
     if (log && (f = fopen(log, "a")))
         fprintf(f, "cmd=%u uid=%u arg1=%u size=%u\n", p->cmd, p->target_uid, p->arg1, p->data_size);
-    if (getenv("NM_FAKE_ABSENT")) {
+    static unsigned int requests;
+    requests++;
+    if (getenv("NM_FAKE_ABSENT") || (getenv("NM_FAKE_GONE_AFTER") && requests > env_uint("NM_FAKE_GONE_AFTER", 0))) {
         if (f) fclose(f);
         errno = ENODEV;
         return -1;

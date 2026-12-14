@@ -483,6 +483,9 @@ static int nm_error(const char *what, int error);
 /* the first error the driver answered in this process: main() reports it for the commands that print none */
 static int nm_driver_error;
 
+/* set while nm_enable_multipage asks whether the driver takes a multipage request */
+static int nm_probing;
+
 static noinline int nm_send_payload(struct nm_payload *payload, size_t total_size) {
     static int absent_reported;
     long ret;
@@ -502,8 +505,8 @@ static noinline int nm_send_payload(struct nm_payload *payload, size_t total_siz
         return payload->status;
     }
     int error = ret < 0 ? -errno : -EIO;
-    /* no driver wrote a status: said once per process; a multipage request an older driver refuses is not that */
-    if (total_size <= sizeof(struct nm_payload) && !absent_reported) {
+    /* no driver wrote a status: said once per process; the multipage probe an older driver refuses is not that */
+    if (!nm_probing && !absent_reported) {
         absent_reported = 1;
         nm_error("no NoMount driver answered", error);
     }
@@ -518,7 +521,9 @@ static int nm_enable_multipage(struct nm_payload *payload) {
         int status = payload->status;
 
         payload->cmd = NM_CMD_GET_VERSION;
+        nm_probing = 1;
         int rc = nm_send_payload(payload, NM_LIST_START);
+        nm_probing = 0;
         workspace->multipage = rc ? NM_MULTIPAGE_UNSUPPORTED : NM_MULTIPAGE_SUPPORTED;
         workspace->payload_size = rc ? sizeof(*payload) : NM_MAX_PAYLOAD;
         payload->cmd = cmd;

@@ -178,3 +178,6 @@ Notes:
 - `nm: out of memory` goes to stderr like the other errors.
 - `nm --help` and `nm -h` print the usage and exit 0; they exited 1 like an unknown command, which still does (as does `nm` without a command).
 - Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
+
+### Fork fixes after v2.3.1-1085
+- A multipage request that no driver answers prints `nm: no NoMount driver answered: errno <n>` like a one-page request; it printed nothing and exited 1.

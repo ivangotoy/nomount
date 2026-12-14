@@ -907,6 +907,12 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
     [ "$rc" -eq 0 ] && [ "$big" -eq 0 ] && [ "$paths" -eq 40 ] && [ "$all" -eq 40 ] && [ ! -s "$W/nm.stderr" ] &&
         ok "nm rule add with an older one-page driver: 40 rules in one-page requests, each once, nothing on stderr" ||
         bad "nm rule add with an older driver (rc=$rc over-one-page=$big distinct=$paths sent=$all) stderr: $(cat "$W/nm.stderr")"
+    # the driver goes away after the first page and the multipage probe: the multipage request that gets no answer
+    # is reported as a one-page one is (it was silent)
+    export NM_FAKE_GONE_AFTER=2; nm_split rule add "$@"; rc=$?; unset NM_FAKE_GONE_AFTER
+    [ "$rc" -eq 1 ] && [ "$(grep -c '^cmd=' "$W/drv.log")" -eq 3 ] && [ "$(cat "$W/nm.stderr")" = 'nm: no NoMount driver answered: errno 19' ] &&
+        ok "nm rule add: a multipage request no driver answers is reported on stderr, exit 1" ||
+        bad "nm rule add, driver gone before the multipage request (rc=$rc requests=$(grep -c '^cmd=' "$W/drv.log")) stderr: $(cat "$W/nm.stderr")"
     set --
     # the lists come in pages: nm asks for the next page until the driver says there is none
     export NM_FAKE_UIDS="10001 10002 10003"; nm_split uid list; rc=$?; unset NM_FAKE_UIDS

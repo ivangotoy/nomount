@@ -173,7 +173,7 @@ Lists and the version go to stdout; every error goes to stderr.
 Lines on stderr that scripts can match:
 | Line | Meaning |
 | --- | --- |
-| `nm: no NoMount driver answered: errno <n>` | No driver took the request: the driver is not loaded, or `nm` does not run as root (`errno 19`). Printed once per run. |
+| `nm: no NoMount driver answered: errno <n>` | No driver took the request: the driver is not loaded, or `nm` does not run as root (`errno 19`). Printed once per run, for a one-page and a multipage request alike; the check whether the driver takes multipage requests prints nothing. |
 | `nm: the driver refused the request: errno <n>` | The driver answered with an error and the command printed nothing else. |
 | `nm_load_status=<0\|1>`, `nm_unload_status=<0\|1>` | Result of `nm module load` / `nm module unload` for one module path. |
 | `nm: a rule was refused: its backing is on the same filesystem as its target (EXDEV); the rest of the batch was still processed` | A rule's real path is on the filesystem it would be injected into. |
