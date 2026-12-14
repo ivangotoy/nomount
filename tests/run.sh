@@ -88,12 +88,14 @@ grep -q 'mv "$MODPATH/bin/lkmloader-$ARCH_BIN"' "$R/module/customize.sh" && ok "
 
 # --- nomount-lkm.sh: an arm64 .ko the kernel would refuse stops the release build. The build loop, check_imports and
 # check_builtin are cut from the script and run under its set -euo pipefail; stub make installs the fixture .ko (the
-# built-in compile, CONFIG_NOMOUNT=y, warns with LKM_BUILTIN=warn and fails with LKM_BUILTIN=fail), stub llvm-nm and
+# built-in compile, CONFIG_NOMOUNT=y, warns with LKM_BUILTIN=warn, warns before 300 KB of output with LKM_BUILTIN=warnlong and
+# fails with LKM_BUILTIN=fail), stub llvm-nm and
 # modinfo print the fixture's undefined symbols (<fixture>.u) and imported namespaces (<fixture>.ns)
 if have bash; then
     K="$W/lkm"; L="$R/.forgejo/nomount-lkm.sh"; mkdir -p "$K/bin" "$K/src"
     printf '#!/bin/sh\nfor a; do case $a in M=*) cp "$LKM_FIX" "${a#M=}/nomount.ko" ;; esac; done\n%s\n%s\n' \
-        '[ "$CONFIG_NOMOUNT" = y ] && [ "$LKM_BUILTIN" = warn ] && echo "nomount.c:1:1: warning: unused variable x"' \
+        '[ "$CONFIG_NOMOUNT" = y ] && [ "$LKM_BUILTIN" = warn ] && echo "nomount.c:1:1: warning: unused variable x"
+[ "$CONFIG_NOMOUNT" = y ] && [ "$LKM_BUILTIN" = warnlong ] && { echo "nomount.c:1:1: warning: unused variable x"; i=0; while [ $i -lt 3000 ]; do printf "%099d\\n" $i; i=$((i + 1)); done; }' \
         '[ "$CONFIG_NOMOUNT" = y ] && [ "$LKM_BUILTIN" = fail ] && exit 2; exit 0' > "$K/bin/make"
     printf '#!/bin/sh\ncat "$LKM_FIX.u"\n' > "$K/bin/llvm-nm"; printf '#!/bin/sh\ncat "$LKM_FIX.ns"\n' > "$K/bin/modinfo"
     printf '#!/bin/sh\n:\n' > "$K/bin/llvm-strip"; chmod +x "$K/bin/"*
@@ -113,11 +115,12 @@ if have bash; then
     [ "$rc" -ne 0 ] && ! grep -q reached "$K/unexp.out" && [ "$(grep -c 'not_exported: not exported by the kernel' "$K/unexp.out")" -eq 1 ] &&
         ok "nomount-lkm.sh: a .ko using a symbol the kernel does not export stops the build" || bad "nomount-lkm.sh: unexported symbol (rc=$rc): $(cat "$K/unexp.out")"
     # the built-in compile (as kernels with NoMount built in use the source) stops the build on a warning or a failure
-    for b in warn fail; do
+    for b in warn warnlong fail; do
         LKM_BUILTIN=$b lkm_build good; rc=$?
         [ "$rc" -ne 0 ] && ! grep -q reached "$K/good.out" && grep -q "built-in compile of .* \(has warnings\|failed\)" "$K/good.out" &&
             { [ "$b" = fail ] || grep -q 'warning: unused variable x' "$K/good.out"; } &&
-            ok "nomount-lkm.sh: a built-in compile that ${b}s stops the build" || bad "nomount-lkm.sh: built-in compile $b (rc=$rc): $(cat "$K/good.out")"
+            ok "nomount-lkm.sh: a built-in compile that $(case $b in warn) echo warns ;; warnlong) echo 'warns before 300 KB of output' ;; *) echo fails ;; esac) stops the build" ||
+            bad "nomount-lkm.sh: built-in compile $b (rc=$rc): $(tail -c 2000 "$K/good.out")"
     done
     # an empty Module.symvers (a broken image) checks nothing: the build stops instead of passing every symbol
     cp "$K/Module.symvers" "$K/Module.symvers.keep"; : > "$K/Module.symvers"

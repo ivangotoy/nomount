@@ -35,7 +35,9 @@ check_builtin() {
     rm -rf "$2"
     printf '%s\n' "$log" >&2
     [ "$rc" -eq 0 ] || { echo "built-in compile of $1 failed" >&2; return 1; }
-    if printf '%s\n' "$log" | grep -q 'warning:'; then echo "built-in compile of $1 has warnings" >&2; return 1; fi
+    # matched in the shell: a pipe into grep -q would end its writer with SIGPIPE on a long log, and pipefail would
+    # turn the match into "no warning"
+    case $log in *warning:*) echo "built-in compile of $1 has warnings" >&2; return 1 ;; esac
 }
 
 # x86_64 kdir, as upstream (.github/workflows/build-lkm.yml): x86_64_defconfig + modules_prepare
