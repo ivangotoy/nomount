@@ -711,15 +711,15 @@ else bad "post-fs-data.sh normal path (rc=$rc)"; cat "$W/script.out" "$L"; fi
 # which loader takes the driver, at install (customize.sh) and at boot (common.sh): the root manager's own insmod (ksud
 # before apd) when its help lists insmod, else lkmloader. Stubs per case: <tool> -h lists insmod unless RM_NO_INSMOD=1,
 # <tool> insmod logs "<tool> insmod <ko>" and loads it; lkmloader is the module's failing stub
-for c in ksud apd both oldksud none; do
+for c in ksud apd both oldksud oldapd none; do
     rm -rf "$W/rm-$c"; mkdir -p "$W/rm-$c"; cp "$K/uname" "$W/rm-$c/"
-    case $c in ksud|oldksud) tools=ksud ;; apd) tools=apd ;; both) tools="ksud apd" ;; none) tools= ;; esac
+    case $c in ksud|oldksud) tools=ksud ;; apd|oldapd) tools=apd ;; both) tools="ksud apd" ;; none) tools= ;; esac
     for t in $tools; do
         printf '#!/bin/sh\ncase $1 in\n  -h) [ -n "${RM_NO_INSMOD:-}" ] && echo "  module    Manage modules" || echo "  insmod    Load a kernel module"; exit 0 ;;\n  insmod) echo "%s insmod $2" >> "$NM_STUB_LOG"; touch "$NM_STUB_LOG.loaded"; exit 0 ;;\nesac\nexit 1\n' "$t" > "$W/rm-$c/$t"
         chmod +x "$W/rm-$c/$t"
     done
-    case $c in ksud|both) want="ksud insmod" ;; apd) want="apd insmod" ;; oldksud|none) want=lkmloader ;; esac
-    [ "$c" = oldksud ] && nox=1 || nox=
+    case $c in ksud|both) want="ksud insmod" ;; apd) want="apd insmod" ;; oldksud|oldapd|none) want=lkmloader ;; esac
+    case $c in old*) nox=1 ;; *) nox= ;; esac
     reset_state; old_module OLD; : > "$W/proc-modules"
     Kkeep=$K; K="$W/rm-$c"; RM_NO_INSMOD=$nox NM_STUB_NO_DRIVER=1 inst; rc=$?; K=$Kkeep
     got=$(grep -E '^(ksud insmod|apd insmod|lkmloader) ' "$L" | head -1 | sed -E 's/^(ksud insmod|apd insmod|lkmloader) .*/\1/')
