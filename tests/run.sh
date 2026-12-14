@@ -705,6 +705,29 @@ reset_state; echo NEW > "$M/lkm/nomount.ko"; echo OLD > "$D/nomount-fallback.ko"
 NM_STUB_NO_DRIVER=1 KSUD_OK=nomount.ko PATH="$K:$PATH" sh "$M/post-fs-data.sh" > "$W/script.out" 2>&1; rc=$?
 if [ "$rc" -eq 0 ] && ! grep -q 'nomount-fallback.ko' "$L" && [ "$(cat "$M/lkm/nomount.ko")" = NEW ]; then ok "post-fs-data.sh: new ko loads -> fallback untouched"
 else bad "post-fs-data.sh normal path (rc=$rc)"; cat "$W/script.out" "$L"; fi
+# which loader takes the driver, at install (customize.sh) and at boot (common.sh): the root manager's own insmod (ksud
+# before apd) when its help lists insmod, else lkmloader. Stubs per case: <tool> -h lists insmod unless RM_NO_INSMOD=1,
+# <tool> insmod logs "<tool> insmod <ko>" and loads it; lkmloader is the module's failing stub
+for c in ksud apd both oldksud none; do
+    rm -rf "$W/rm-$c"; mkdir -p "$W/rm-$c"; cp "$K/uname" "$W/rm-$c/"
+    case $c in ksud|oldksud) tools=ksud ;; apd) tools=apd ;; both) tools="ksud apd" ;; none) tools= ;; esac
+    for t in $tools; do
+        printf '#!/bin/sh\ncase $1 in\n  -h) [ -n "${RM_NO_INSMOD:-}" ] && echo "  module    Manage modules" || echo "  insmod    Load a kernel module"; exit 0 ;;\n  insmod) echo "%s insmod $2" >> "$NM_STUB_LOG"; touch "$NM_STUB_LOG.loaded"; exit 0 ;;\nesac\nexit 1\n' "$t" > "$W/rm-$c/$t"
+        chmod +x "$W/rm-$c/$t"
+    done
+    case $c in ksud|both) want="ksud insmod" ;; apd) want="apd insmod" ;; oldksud|none) want=lkmloader ;; esac
+    [ "$c" = oldksud ] && nox=1 || nox=
+    reset_state; old_module OLD; : > "$W/proc-modules"
+    Kkeep=$K; K="$W/rm-$c"; RM_NO_INSMOD=$nox NM_STUB_NO_DRIVER=1 inst; rc=$?; K=$Kkeep
+    got=$(grep -E '^(ksud insmod|apd insmod|lkmloader) ' "$L" | head -1 | sed -E 's/^(ksud insmod|apd insmod|lkmloader) .*/\1/')
+    { [ "$want" = lkmloader ] || [ "$rc" -eq 0 ]; } && [ "$got" = "$want" ] && ! grep -v "^$want " "$L" | grep -q 'insmod ' &&
+        ok "customize.sh: loader with $c on PATH is $want" || { bad "customize.sh loader with $c (rc=$rc, first: $got, want $want)"; cat "$L"; }
+    reset_state; echo NEW > "$M/lkm/nomount.ko"
+    RM_NO_INSMOD=$nox NM_STUB_NO_DRIVER=1 PATH="$W/rm-$c:$PATH" sh "$M/post-fs-data.sh" > "$W/script.out" 2>&1; rc=$?
+    got=$(grep -E '^(ksud insmod|apd insmod|lkmloader) ' "$L" | head -1 | sed -E 's/^(ksud insmod|apd insmod|lkmloader) .*/\1/')
+    { [ "$want" = lkmloader ] || [ "$rc" -eq 0 ]; } && [ "$got" = "$want" ] && ! grep -v "^$want " "$L" | grep -q 'insmod ' &&
+        ok "post-fs-data.sh: loader with $c on PATH is $want" || { bad "post-fs-data.sh loader with $c (rc=$rc, first: $got, want $want)"; cat "$W/script.out" "$L"; }
+done
 grep -q '^rm -rf /data/adb/nomount/ ' "$R/module/uninstall.sh" && grep -q 'NOMOUNT_DATA/nomount-fallback.ko' "$R/module/common.sh" &&
     ok "uninstall.sh removes the data dir that holds the fallback ko" || bad "fallback ko not under the uninstalled data dir"
 # both boot scripts load at once (no lock): the other one's driver arrives during this load, which then
