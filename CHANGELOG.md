@@ -182,3 +182,4 @@ Notes:
 ### Fork fixes after v2.3.1-1085
 - `nm module load` with an older one-page driver: a rule the driver refused on the second walk of a module (a module with a dangling symlink) was hidden behind the rules already added and the load reported `nm_load_status=0`; that walk now sends one rule per request, so the load exits 1 with `nm_load_status=1`, as with the current driver.
 - A multipage request that no driver answers prints `nm: no NoMount driver answered: errno <n>` like a one-page request; it printed nothing and exited 1.
+- `nm --help` lists `nm clear rules`, `nm clear uid`, `--targets` of `nm module list`, several uids for `nm uid add/del` and the state print of `nm uid block_isolated`.
