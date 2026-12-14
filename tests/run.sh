@@ -135,7 +135,7 @@ K_SRC="$R/kernel/src/nomount.c"
 grep -o 'NM_CMD_[A-Z_]*' "$R/userspace/src/nm.c" "$R/userspace/src/nm.h" | sed 's/.*://' | grep -v '^NM_CMD_UNSPEC$' | sort -u > "$W/sent"
 missing=$(while read -r c; do grep -q "case $c:" "$K_SRC" || echo "$c"; done < "$W/sent")
 [ -s "$W/sent" ] && [ -z "$missing" ] && ok "driver handles all $(wc -l < "$W/sent") commands nm sends" || bad "driver lacks cases: $missing"
-awk '/switch \(payload->cmd\)/,/^    kunmap\(page\);/' "$K_SRC" | grep -A1 'default:' | grep -q 'payload->status = -EINVAL' &&
+awk '/switch \(payload->cmd\)/,/^    }$/' "$K_SRC" | grep -A1 'default:' | grep -q 'payload->status = -EINVAL' &&
     ok "driver: unknown command answers -EINVAL" || bad "driver: unknown command reports success"
 
 # --- driver: needs_proxy_count is bookkeeping only (static check). Upstream's readdir skips the pass-through when it
