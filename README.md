@@ -105,7 +105,7 @@ The subsystem is controlled via the `nm` binary. The CLI uses a simple command s
 | `nm rule add --opaque <vdir> <rdir>` | Hide the original contents of `vdir` and use `rdir` as the new base. |
 | `nm rule del <vpath>` | Remove a specific injection rule. |
 | `nm rule list` | Show currently active injection rules. |
-| `nm rule list --json` | Show currently active injection rules in JSON format. |
+| `nm rule list --json` | Show currently active injection rules in JSON format (`json` without the dashes works too). |
 | `nm rule clear` | Flush all rules immediately. |
 
 > **Rules whose target is on a writable mount are root-only configuration.** Module rules target the read-only system partitions. A rule for a path on a writable mount (for example under `/data`) is supported, but only root should set one up, and only for files nothing else renames or links: on a writable mount, a `RENAME_EXCHANGE` started from a directory NoMount does not manage, or a hardlink into such a directory, hands the redirected file to the filesystem underneath, which then works on a file that is not its own. Such a rule also ties two filesystems together: a write through the redirected file waits while its backing filesystem is frozen, so on kernels that freeze filesystems for suspend, a write in flight can hang the suspend.
@@ -134,15 +134,51 @@ Instead of scoping rules, you can globally isolate a UID so it sees the stock fi
 ### Module Commands
 | Command | Description |
 | --- | --- |
-| `nm module load <mod_path> [--targets="system vendor ..."]` | Inject every partition of a module (default: all known partitions). |
-| `nm module unload <mod_path> [--targets="..."]` | Remove all rules belonging to a module. |
-| `nm module list [--only=<a,b,...>]` | List the modules in `/data/adb/modules` with their injected file count (JSON). |
+| `nm module load <mod_path> [--targets="system vendor ..."]` | Inject every partition of a module (default: all known partitions). Prints `nm_load_status=0` or `nm_load_status=1` on stderr. |
+| `nm module load --all [--only=<a,b,...>] [--targets="..."]` | Load every module in `/data/adb/modules`, in name order. NoMount itself and modules with a `disable`, `remove` or `skip_mount` file are skipped; `--only` keeps the named modules. |
+| `nm module unload <mod_path> [--targets="..."]` | Remove all rules belonging to a module. Prints `nm_unload_status=0` or `nm_unload_status=1` on stderr. |
+| `nm module unload --all [--only=<a,b,...>] [--targets="..."]` | Unload the same set of modules that `--all` loads. |
+| `nm module list [--json] [--only=<a,b,...>] [--targets="..."]` | List the modules in `/data/adb/modules` with their injected file count. The output is always JSON; `--json` is accepted. |
 
 ### General Commands
 | Command | Description |
 | --- | --- |
-| `nm clear all` | Flush all rules and UID blocks immediately. |
+| `nm clear all` | Flush all rules and UID blocks immediately (`nm clear` alone does the same). |
+| `nm clear rules` | Flush all rules (same as `nm rule clear`). |
+| `nm clear uid` | Clear all isolated UIDs (same as `nm uid clear`). |
 | `nm version` | Show the kernel subsystem version. |
+
+### Short Forms
+The first word alone also works for the common commands:
+| Short form | Same as |
+| --- | --- |
+| `nm add <vpath> <rpath>`, `nm a ...` | `nm rule add <vpath> <rpath>` |
+| `nm whiteout <vpath>`, `nm w <vpath>` | `nm rule add --whiteout <vpath>` |
+| `nm del <vpath>`, `nm d <vpath>` | `nm rule del <vpath>` |
+| `nm block <uid>`, `nm b <uid>` | `nm uid add <uid>` |
+| `nm unblock <uid>`, `nm u <uid>` | `nm uid del <uid>` |
+| `nm list`, `nm l` | `nm rule list` |
+| `nm list uid`, `nm l uid` | `nm uid list` |
+| `nm v`, `nm -v` | `nm version` |
+
+### Exit Codes and Messages
+Lists and the version go to stdout; every error goes to stderr.
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Done. |
+| `1` | A command failed, or no command was given: an unknown or missing command prints the usage. |
+| `3` | `nm rule add` / `nm rule del`: a path did not fit into one request; the other rules were still sent. |
+
+Lines on stderr that scripts can match:
+| Line | Meaning |
+| --- | --- |
+| `nm: no NoMount driver answered: errno <n>` | No driver took the request: the driver is not loaded, or `nm` does not run as root (`errno 19`). Printed once per run. |
+| `nm: the driver refused the request: errno <n>` | The driver answered with an error and the command printed nothing else. |
+| `nm_load_status=<0\|1>`, `nm_unload_status=<0\|1>` | Result of `nm module load` / `nm module unload` for one module path. |
+| `nm: a rule was refused: its backing is on the same filesystem as its target (EXDEV); the rest of the batch was still processed` | A rule's real path is on the filesystem it would be injected into. |
+| `nm: module load: duplicate entry exists, continuing` | `nm module load` found rules that already exist (a module loaded twice); it exits 0. |
+| `nm: skipping symlink loop: <path>` | The module walk left out a symlink that points back into its own path. |
+| `nm: invalid path: <path>` | A path could not be resolved (` (name too long)` is added for an overlong name). |
 
 ### Examples
 
