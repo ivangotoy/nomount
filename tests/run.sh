@@ -1230,6 +1230,7 @@ if have bash && have python3 && have git && have zip && have unzip; then
         export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
         printf 'ZIP_PREFIX=Mod\nVERSION_CODE_FLOOR=0\nVERSION_CODE_OFFSET=5\n' > "$_c/seed/.forgejo/module-ci.conf"
         [ -n "$_uj" ] && printf '%s\n' "$_uj" > "$_c/seed/.forgejo/update.json"
+        [ -n "${RV_CHANGELOG:-}" ] && { printf '%s\n' "$RV_CHANGELOG" > "$_c/seed/CHANGELOG.md"; echo CHANGELOG_PATH=CHANGELOG.md >> "$_c/seed/.forgejo/module-ci.conf"; }
         git init -q --bare "$_c/forge/owner/repo.git" && git init -q "$_c/seed" &&
             (cd "$_c/seed" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm seed &&
              git push -q "$_c/forge/owner/repo.git" HEAD:refs/heads/main) || { rv_rc=99; return; }
@@ -1283,6 +1284,17 @@ EOF
     RV_SRC=1111111111111111111111111111111111111111; rel_vc othersrc ""; RV_SRC=
     [ "$rv_rc" -eq 0 ] && [ "$rv_parent" = "$_base" ] && [ "$rv_target" = 1 ] && ok "module-ci.sh release: publishes the dispatched commit, no merge pushed" ||
         { bad "release othersrc (rc=$rv_rc main^=$rv_parent target=$rv_target)"; tail -n 3 "$RV/othersrc/out"; }
+    # the release text ends with the changelog's last section (its last "## "/"### " heading to the end), after an empty line
+    RV_CHANGELOG=$(printf '## Mod v1.0\n\nintro\n\n### Fork fixes after 1\n- old fix\n\n### Fork fixes after 2\n- new fix\n- versionCode 900 named in a note\n')
+    rel_vc notes ""; RV_CHANGELOG=
+    [ "$rv_rc" -eq 0 ] && [ "$rv_shipped" = 105 ] && grep -F '"body": "Built by module-release #7' "$RV/notes/argv" | grep -qF '\nupdateJson ' &&
+        grep -F '"body": "Built by' "$RV/notes/argv" | grep -qF '\n\n### Fork fixes after 2\n- new fix\n- versionCode 900 named in a note"' &&
+        ! grep -qF 'old fix' "$RV/notes/argv" && ok "module-ci.sh release: the release text carries the changelog's newest section" ||
+        { bad "release notes (rc=$rv_rc shipped=$rv_shipped): $(grep -F '"body"' "$RV/notes/argv")"; tail -n 3 "$RV/notes/out"; }
+    # a versionCode line in a release's changelog section (below its first empty line) is not the release's versionCode
+    rel_vc notesvc "" LIST_JSON='[{"id": 2, "draft": false, "body": "Built by module-release #6.\nsha256 x\n\n### Fork fixes\nversionCode 900"}]'
+    [ "$rv_rc" -eq 0 ] && [ "$rv_shipped" = 105 ] && ok "module-ci.sh release: a versionCode line in a release's changelog section is not read as its versionCode" ||
+        { bad "release changelog versionCode (rc=$rv_rc shipped=$rv_shipped)"; tail -n 3 "$RV/notesvc/out"; }
     rel_vc notnum '{"versionCode": "abc"}'
     [ "$rv_rc" -ne 0 ] && [ "$rv_published" = 0 ] && [ "$rv_moved" = no ] && ok "module-ci.sh release: non-number versionCode in update.json -> nothing published" ||
         { bad "release non-number update.json (rc=$rv_rc published=$rv_published pushed=$rv_moved)"; tail -n 3 "$RV/notnum/out"; }

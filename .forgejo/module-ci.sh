@@ -20,7 +20,8 @@
 #                                   above main's update.json and the published releases
 #   UPDATE_JSON_PATH                update.json path in main (default .forgejo/update.json)
 #   SYNC_ROOT_PROP                  fork-owned module.prop in main kept at the released version
-#   CHANGELOG_PATH                  changelog file in the tree ("" = none)
+#   CHANGELOG_PATH                  changelog file in the tree ("" = none); its last section (from its last
+#                                   "## " or "### " heading to the end) is added to the release text
 #   build()                         runs in the tree, leaves the module zip at "$OUT/module.zip"
 #   prebuilt()                      instead of build: puts an upstream release zip at
 #                                   "$OUT/module.zip" and a one-line source note in "$OUT/upstream-desc"
@@ -182,10 +183,13 @@ v=json.load(sys.stdin)["versionCode"]
 if type(v) is not int or v < 0: sys.exit("versionCode is not a non-negative integer")
 print(v)')" || die "$UPDATE_JSON_PATH on main has no integer versionCode"
 fi
+# the versionCode line is read from the release text above its first empty line: the changelog section below it
+# is never read as one
 REL_VC="$(api GET "/releases?limit=50" | python3 -I -c 'import json,re,sys
 best=0
 for r in json.load(sys.stdin):
-    m=None if r.get("draft") else re.search(r"^versionCode ([0-9]+)$", r.get("body") or "", re.M)
+    head=(r.get("body") or "").replace("\r\n", "\n").split("\n\n", 1)[0]
+    m=None if r.get("draft") else re.search(r"^versionCode ([0-9]+)$", head, re.M)
     if m: best=max(best, int(m.group(1)))
 print(best)')" || die "release list unreadable"
 [ "$REL_VC" -le "$LAST_VC" ] || LAST_VC="$REL_VC"
@@ -202,6 +206,12 @@ ZIP_URL="$SERVER_URL/$REPOSITORY/releases/download/$TAG/$ZIP_NAME"
 CHANGELOG_URL=""
 if [ -n "$CHANGELOG_PATH" ] && git cat-file -e "$SRC_SHA:$CHANGELOG_PATH" 2>/dev/null; then
     CHANGELOG_URL="$SERVER_URL/$REPOSITORY/raw/commit/$SRC_SHA/$CHANGELOG_PATH"
+    NOTES="$(git show "$SRC_SHA:$CHANGELOG_PATH" | python3 -I -c 'import re,sys
+t=sys.stdin.read()
+m=list(re.finditer(r"^#{2,3} ", t, re.M))
+print(t[m[-1].start():].strip() if m else "")')" || die "$CHANGELOG_PATH unreadable"
+else
+    NOTES=""
 fi
 log "version $VERSION versionCode $VC tag $TAG"
 
@@ -283,6 +293,7 @@ trap cleanup EXIT
 [ "$(http_code "/tags/$TAG")" = 404 ] || die "tag $TAG exists (or the check failed)"
 BODY="$(printf 'Built by module-release #%s from %s (%s).\nversionCode %s\nsha256 %s  %s\nupdateJson %s' \
     "$RUN_NUMBER" "${SRC_SHA:0:12}" "${DESC:-fork main}" "$VC" "$ZIP_SHA" "$ZIP_NAME" "$UPDATE_URL")"
+[ -z "$NOTES" ] || BODY="$(printf '%s\n\n%s' "$BODY" "$NOTES")"
 REQ="$(python3 -I -c 'import json,sys;print(json.dumps({"tag_name":sys.argv[1],"target_commitish":"main","name":sys.argv[2],"body":sys.argv[3],"draft":True}))' "$TAG" "$ZIP_PREFIX $VERSION" "$BODY")"
 DRAFT_REQUESTED=1
 RELEASE_ID="$(api POST /releases -H 'Content-Type: application/json' -d "$REQ" | jget id)"
