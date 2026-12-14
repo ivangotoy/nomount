@@ -36,10 +36,16 @@ disable_module() {
     stop_boot "$1"
 }
 
+# the root manager's own module loader, for customize.sh and load_ko: ksud, else apd, each only when its help lists
+# insmod; prints nothing when neither has it (lkmloader then)
+root_insmod_cmd() {
+    if command -v ksud >/dev/null 2>&1 && ksud -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then echo ksud
+    elif command -v apd >/dev/null 2>&1 && apd -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then echo apd; fi
+}
+
 load_ko() {
-    local root_cmd=""
-    if command -v ksud >/dev/null 2>&1 && ksud -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then root_cmd="ksud"
-    elif command -v apd >/dev/null 2>&1 && apd -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then root_cmd="apd"; fi
+    local root_cmd
+    root_cmd=$(root_insmod_cmd)
 
     if [ -n "$root_cmd" ]; then
         if try "$root_cmd" insmod "$1" && "$LOADER" version >/dev/null 2>&1; then

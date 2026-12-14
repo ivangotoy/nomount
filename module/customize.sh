@@ -32,15 +32,14 @@ mv "$MODPATH/bin/lkmloader-$ARCH_BIN" "$MODPATH/lkm/lkmloader" || abort "! Could
 set_perm "$MODPATH/lkm/lkmloader" 0 0 0755
 rm -rf "$MODPATH"/bin/nm-* "$MODPATH"/bin/lkmloader-*
 
+# root_insmod_cmd (the root manager's loader) is shared with the boot scripts
+MODDIR="$MODPATH"
+. "$MODPATH/common.sh"
+
 try_load_ko() {
   local output
-  local root_cmd=""
-
-  if command -v ksud >/dev/null 2>&1 && ksud -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then
-    root_cmd="ksud"
-  elif command -v apd >/dev/null 2>&1 && apd -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then
-    root_cmd="apd"
-  fi
+  local root_cmd
+  root_cmd=$(root_insmod_cmd)
 
   if [ -n "$root_cmd" ]; then
     if output=$("$root_cmd" insmod "$1" 2>&1) && "$MODPATH/bin/nm" version >/dev/null 2>&1; then

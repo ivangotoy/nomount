@@ -534,7 +534,7 @@ printf '#!/bin/sh\n[ "$1" = -r ] && echo 6.6.50-android15-8-g0000000\n' > "$K/un
 chmod +x "$K/ksud" "$K/uname"
 inst() {
     I="$W/inst"; O="$W/old"; rm -rf "$I" "$W/root-bin"; mkdir -p "$I/bin" "$I/lkm"
-    cp "$M/bin/nm" "$I/bin/nm-arm64"; cp "$M/lkm/lkmloader" "$I/bin/lkmloader-arm64"
+    cp "$M/bin/nm" "$I/bin/nm-arm64"; cp "$M/lkm/lkmloader" "$I/bin/lkmloader-arm64"; cp "$R/module/common.sh" "$I/"
     echo NEW > "$I/lkm/${INST_KO:-nomount-android15-6.6.ko}"
     PATH="$K:$PATH" MODPATH="$I" ARCH=arm64 KSU=true NOMOUNT_OLD_MODPATH="$O" NOMOUNT_PROC_MODULES="$W/proc-modules" \
         NOMOUNT_ROOT_BIN_DIR="$W/root-bin" sh -c 'ui_print() { echo "$*"; }; set_perm() { :; }; abort() { echo "ABORT: $*"; exit 1; }; . "$1"' \
