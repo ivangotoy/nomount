@@ -267,6 +267,9 @@ int main(int argc, char **argv) {
             break;
         }
 
+        case ACTION_HELP:
+            exit_code = 0;
+            /* fall through */
         case ACTION_NONE:
         default: {
             print_literal(
@@ -306,6 +309,7 @@ int main(int argc, char **argv) {
                 "General Commands:\n"
                 "  nm clear all                            Clear all rules and UIDs\n"
                 "  nm version, v, -v                       Show driver version\n"
+                "  nm --help, -h                           Show this usage\n"
             );
             break;
         }

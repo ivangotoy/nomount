@@ -53,6 +53,7 @@ enum nm_cli_action {
     ACTION_MODULE_LOAD,
     ACTION_MODULE_UNLOAD,
     ACTION_MODULE_LIST,
+    ACTION_HELP,
 };
 
 struct nm_payload {
@@ -358,6 +359,7 @@ static noinline void parse_arguments(long argc, char **argv, struct nm_args *par
         if (argc >= 3 && strcmp(argv[2], "uid") == 0) { parsed_args->action = ACTION_UID_LIST; parsed_args->data_start_idx = 3; }
         else { parsed_args->action = ACTION_RULE_LIST; }
     } else if (strcmp(c1, "version") == 0 || strcmp(c1, "v") == 0 || strcmp(c1, "-v") == 0) { parsed_args->action = ACTION_VERSION; }
+    else if (strcmp(c1, "--help") == 0 || strcmp(c1, "-h") == 0) { parsed_args->action = ACTION_HELP; }
 }
 
 static noinline void write_strn(int fd, const char *s, size_t len) {

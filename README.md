@@ -147,6 +147,7 @@ Instead of scoping rules, you can globally isolate a UID so it sees the stock fi
 | `nm clear rules` | Flush all rules (same as `nm rule clear`). |
 | `nm clear uid` | Clear all isolated UIDs (same as `nm uid clear`). |
 | `nm version` | Show the kernel subsystem version. |
+| `nm --help`, `nm -h` | Show the usage. |
 
 ### Short Forms
 The first word alone also works for the common commands:
@@ -166,7 +167,7 @@ Lists and the version go to stdout; every error goes to stderr.
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Done. |
-| `1` | A command failed, or no command was given: an unknown or missing command prints the usage. |
+| `1` | A command failed, or no command was given: an unknown or missing command prints the usage (`nm --help` and `nm -h` print it with exit code 0). |
 | `3` | `nm rule add` / `nm rule del`: a path did not fit into one request; the other rules were still sent. |
 
 Lines on stderr that scripts can match:

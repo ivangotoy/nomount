@@ -833,9 +833,20 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
             bad "nm rule $a --whiteot (rc=$rc) sent: $(cat "$W/drv.log") stderr: $(cat "$W/nm.stderr")"
     done
     nm_split rule add --whiteout /a; rc=$?; r1=$rc; nm_split rule add --opaque /a /b; rc=$?; r2=$rc
-    nm_split rule list --json; rc=$?; r3=$rc; nm_split rule list json; r4=$?; nm_split --help; r5=$?
-    [ "$r1$r2$r3$r4" = 0000 ] && [ "$r5" -eq 1 ] && grep -q 'Usage' "$W/nm.stdout" &&
-        ok "nm: --whiteout, --opaque, --json, json accepted; --help prints the usage" || bad "nm known options (rc $r1 $r2 $r3 $r4 help $r5)"
+    nm_split rule list --json; rc=$?; r3=$rc; nm_split rule list json; r4=$?
+    [ "$r1$r2$r3$r4" = 0000 ] && ok "nm: --whiteout, --opaque, --json, json accepted" || bad "nm known options (rc $r1 $r2 $r3 $r4)"
+    # --help and -h ask for the usage: exit 0; no command or an unknown one prints it too, as an error (exit 1)
+    for a in --help -h; do
+        nm_split "$a"; rc=$?
+        [ "$rc" -eq 0 ] && grep -q '^NoMount CLI' "$W/nm.stdout" && grep -q 'nm --help, -h' "$W/nm.stdout" && [ ! -s "$W/nm.stderr" ] && [ ! -s "$W/drv.log" ] &&
+            ok "nm $a: the usage on stdout, exit 0, nothing sent" || bad "nm $a (rc=$rc) stdout: $(head -2 "$W/nm.stdout") stderr: $(cat "$W/nm.stderr")"
+    done
+    for a in "" bogus "rule bogus"; do
+        # shellcheck disable=SC2086
+        nm_split $a; rc=$?
+        [ "$rc" -eq 1 ] && grep -q '^NoMount CLI' "$W/nm.stdout" && [ ! -s "$W/drv.log" ] && ok "nm ${a:-without a command}: the usage, exit 1" ||
+            bad "nm ${a:-without a command} (rc=$rc): $(head -2 "$W/nm.stdout")"
+    done
     # the driver refuses a rule whose backing is on the target's filesystem with EXDEV: nm says why
     mkdir -p "$W/fmod/etc/nm-fake-dir" && : > "$W/fmod/etc/nm-fake-dir/f"
     export NM_FAKE_ADD_ERRNO=18

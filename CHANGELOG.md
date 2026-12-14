@@ -176,4 +176,5 @@ Notes:
   - WebUI: fewer reloads, the app list is scanned on demand, and the package list can come from `ksu.pm`.
 - kernel/: the fork keeps its own directory-rule revalidation check (a removed backing directory still drops the virtual dentry) and its salt order; a built-in kernel build no longer has an unused variable.
 - `nm: out of memory` goes to stderr like the other errors.
+- `nm --help` and `nm -h` print the usage and exit 0; they exited 1 like an unknown command, which still does (as does `nm` without a command).
 - Kernel changes in this list are checked in the source and compiled for every KMI; they are not load-tested.
