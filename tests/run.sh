@@ -1028,6 +1028,30 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
             ok "nm module list --only: only the named modules" || bad "nm module list --only (rc=$rc): $(cat "$W/nm.stdout")"
     else bad "nm.c build with NM_MODULES_DIR"; cat "$W/cc.out"
     fi
+    # a boot end to end: metamount.sh of the module with the real nm (against the fake driver) as its bin/nm, over a
+    # modules dir with an enabled, a disabled and a skip_mount module (nm built with NM_DEFAULT_TARGETS=etc, the partition
+    # the host has): the enabled module's rules reach the driver, the boot lock is nm's own --try-lock
+    em="$W/e2e-mod"; ed="$W/e2e-mods"; rm -rf "$em" "$ed" "$W/e2e-data"; mkdir -p "$em/bin" "$ed/alpha/etc/rm" "$ed/beta/etc" "$ed/gamma/etc"
+    cp "$R"/module/*.sh "$R/module/module.prop" "$em/"; ed=$(cd -P "$ed" && pwd)
+    : > "$ed/alpha/etc/x.conf"; : > "$ed/alpha/etc/rm/.remove"; : > "$ed/beta/etc/b.conf"; : > "$ed/beta/disable"; : > "$ed/gamma/etc/g.conf"; : > "$ed/gamma/skip_mount"
+    if "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main '-DNM_DEFAULT_TARGETS="etc"' -c "$R/userspace/src/nm.c" -o "$W/nm-e2e.o" 2>"$W/cc.out" &&
+       "$CC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$W/nm-e2e.o" -o "$em/bin/nm" 2>>"$W/cc.out"; then
+        e2e_boot() {
+            sed -i 's/^description=.*/description=[old status] x/' "$em/module.prop"; rm -rf "$W/e2e-data"; : > "$W/drv.log"
+            NOMOUNT_DATA="$W/e2e-data" NOMOUNT_MODULES_DIR="$ed" NM_FAKE_LOG="$W/drv.log" $to sh "$em/metamount.sh" > "$W/e2e.out" 2>&1
+        }
+        e2e_boot; rc=$?
+        grep '^rule ' "$W/drv.log" | sed "s|$ed|E|g" | LC_ALL=C sort > "$W/e2e.got"
+        printf '%s\n' 'rule flags=0 /etc/x.conf -> E/alpha/etc/x.conf' 'rule flags=4 /etc/rm -> ' > "$W/e2e.want"
+        [ "$rc" -eq 0 ] && cmp -s "$W/e2e.got" "$W/e2e.want" && grep -q '^nm_load_status=0$' "$W/e2e.out" && grep -q '^description=A metamodule' "$em/module.prop" &&
+            ok "metamount.sh + nm: a boot injects the enabled module's rules, skips the disabled and skip_mount ones" ||
+            bad "metamount.sh + nm boot (rc=$rc): $(diff "$W/e2e.want" "$W/e2e.got") $(cat "$W/e2e.out")"
+        NM_FAKE_ADD_ERRNO=22 e2e_boot; rc=$?
+        [ "$rc" -eq 1 ] && grep -q '^nm_load_status=1$' "$W/e2e.out" && grep -q '^description=\[old status\]' "$em/module.prop" &&
+            ok "metamount.sh + nm: a rule the driver refuses fails the boot's injection, the description is kept" ||
+            bad "metamount.sh + nm refused rule (rc=$rc): $(cat "$W/e2e.out")"
+    else bad "nm.c build with NM_DEFAULT_TARGETS"; cat "$W/cc.out"
+    fi
 else
     if [ -n "$CC" ]; then bad "nm.c fake-driver build"; cat "$W/cc.out"; else skp "nm CLI fake-driver tests (no C compiler)"; fi
 fi

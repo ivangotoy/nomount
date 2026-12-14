@@ -129,10 +129,13 @@ struct nm_args {
 #define NM_MODULES_DIR "/data/adb/modules"
 #endif
 
+/* the partitions a module walk looks at without --targets (a test build of nm sets its own) */
+#ifndef NM_DEFAULT_TARGETS
 #define NM_DEFAULT_TARGETS \
     "system system_ext vendor odm product apex oem optics prism mi_ext " \
     "my_bigball my_carrier my_company my_engineering my_heytap my_manifest " \
     "my_preload my_product my_region my_reserve my_stock"
+#endif
 
 struct nm_modinfo {
     char *mod_id;
