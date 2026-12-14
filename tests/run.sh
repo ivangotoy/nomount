@@ -1113,6 +1113,18 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
         [ "$rc" -eq 1 ] && grep -q '^nm_load_status=1$' "$W/e2e.out" && grep -q '^description=\[old status\]' "$em/module.prop" &&
             ok "metamount.sh + nm: a rule the driver refuses fails the boot's injection, the description is kept" ||
             bad "metamount.sh + nm refused rule (rc=$rc): $(cat "$W/e2e.out")"
+        # the injection waits for the lock another boot script (or the WebUI) holds: an nm --try-lock holder keeps
+        # .inject.flock for 2 s and notes what reached the driver by then (no rule), the boot injects after it lets go
+        sed -i 's/^description=.*/description=[old status] x/' "$em/module.prop"; rm -rf "$W/e2e-data" "$W/e2e.held"
+        mkdir -p "$W/e2e-data"; : > "$W/drv.log"; : > "$W/e2e.kmsg"
+        ( exec 9>>"$W/e2e-data/.inject.flock"; "$em/bin/nm" --try-lock <&9 || exit 1; : > "$W/e2e.locked"; sleep 2
+          cp "$W/drv.log" "$W/e2e.held" ) &
+        i=0; while [ ! -e "$W/e2e.locked" ] && [ "$i" -lt 100 ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+        NOMOUNT_DATA="$W/e2e-data" NOMOUNT_MODULES_DIR="$ed" NM_FAKE_LOG="$W/drv.log" $to sh "$em/metamount.sh" > "$W/e2e.out" 2>&1; rc=$?
+        wait; rm -f "$W/e2e.locked"
+        [ "$rc" -eq 0 ] && [ -e "$W/e2e.held" ] && ! grep -q "^cmd=2 " "$W/e2e.held" && grep -q '^path=/etc/x.conf$' "$W/drv.log" &&
+            ok "metamount.sh + nm: the injection waits for the injection lock, then injects" ||
+            bad "metamount.sh + nm injection lock (rc=$rc, sent while held: $(cat "$W/e2e.held" 2>/dev/null | tr '\n' ' ')): $(cat "$W/e2e.out")"
         # with an older one-page driver: a rule refused on a module's second pass (after the already added rules,
         # which answer -EEXIST) fails the boot's injection too; the other modules still load
         # (module aa is loaded first: the target its second pass needs appears only with its own first batch)
