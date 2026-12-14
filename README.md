@@ -179,7 +179,7 @@ Lines on stderr that scripts can match:
 | `nm: the driver refused the request: errno <n>` | The driver answered with an error and the command printed nothing else. |
 | `nm_load_status=<0\|1>`, `nm_unload_status=<0\|1>` | Result of `nm module load` / `nm module unload` for one module path. `nm_load_status=1` (exit code 1) also when the driver refused a rule of the second walk of a module with a dangling symlink, with an older one-page driver as with the current one. |
 | `nm: a rule was refused: its backing is on the same filesystem as its target (EXDEV); the rest of the batch was still processed` | A rule's real path is on the filesystem it would be injected into. |
-| `nm: module load: duplicate entry exists, continuing` | `nm module load` found rules that already exist (a module loaded twice); it exits 0 unless the driver refused another rule of the module. |
+| `nm: module load: duplicate entry exists, continuing` | `nm module load` found rules that already exist (a module loaded twice); it exits 0 unless the driver refused another rule of the module. An older one-page driver answers each request of the first walk with its first failed rule only, so a rule it refuses after a duplicate in the same request is not reported there. |
 | `nm: skipping symlink loop: <path>` | The module walk left out a symlink that points back into its own path. |
 | `nm: invalid path: <path>` | A path could not be resolved (` (name too long)` is added for an overlong name). |
 
