@@ -4,7 +4,7 @@
 # - the release exists and is no draft, and its text names a versionCode, the zip's sha256 and name, and the updateJson URL
 # - the release has that zip, and its anonymous download has that sha256
 # - the zip's module.prop has that versionCode and updateJson
-# - the update feed offers a versionCode no lower; when it offers this release's zip, this versionCode
+# - the update feed offers this release's zip with this versionCode, or another zip with a higher versionCode
 # SERVER_URL and REPOSITORY name another forge or repo. Prints one line per check; exits 1 at the first failure.
 set -euo pipefail
 TAG="${1:?usage: release-check.sh <tag>}"
