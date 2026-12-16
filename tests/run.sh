@@ -410,7 +410,7 @@ cat > "$M/bin/nm" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$NM_STUB_LOG"
 case $1 in --try-lock) [ -n "${NM_STUB_LOCK_BUSY:-}" ] && exit 1; exit 0 ;; esac
-case $1 in version) [ -n "${NM_STUB_NO_DRIVER:-}" ] && [ ! -e "$NM_STUB_LOG.loaded" ] && exit 1; [ -n "${NM_STUB_OLD_PROTO:-}" ] && exit 1; echo 23; exit 0 ;; esac
+case $1 in version) [ -n "${NM_STUB_NO_DRIVER:-}" ] && [ ! -e "$NM_STUB_LOG.loaded" ] && exit 1; [ -n "${NM_STUB_OLD_PROTO:-}" ] && exit 1; echo "${NM_STUB_VER:-23}"; exit 0 ;; esac
 # as nm: a uid it cannot parse fails the whole call, before any uid reaches the driver
 case " $* " in *" ${NM_STUB_BAD_UID:-none} "*) exit 1 ;; esac
 exit "${NM_STUB_RC:-0}"
@@ -420,7 +420,7 @@ printf '#!/bin/sh\necho "rmmod $*" >> "$NM_STUB_LOG"\nrm -f "$NM_STUB_LOG.loaded
 printf '#!/bin/sh\necho "log $*" >> "$NM_STUB_LOG"\n' > "$S/log"
 chmod +x "$M/bin/nm" "$M/lkm/lkmloader" "$S"/*
 export NM_STUB_LOG="$L" NOMOUNT_DATA="$D" PATH="$S:$PATH"
-reset_state() { rm -rf "$D" "$L" "$L.loaded" "$W/modules"; mkdir -p "$D"; : > "$L"; cp "$R/module/module.prop" "$M/module.prop"; unset NM_STUB_NO_DRIVER NM_STUB_RC NM_STUB_BAD_UID; }
+reset_state() { rm -rf "$D" "$L" "$L.loaded" "$W/modules"; mkdir -p "$D"; : > "$L"; cp "$R/module/module.prop" "$M/module.prop"; unset NM_STUB_NO_DRIVER NM_STUB_RC NM_STUB_BAD_UID NM_STUB_VER; }
 run_script() { sh "$M/$1" > "$W/script.out" 2>&1; }
 
 reset_state
@@ -556,6 +556,24 @@ inst; rc=$?
 if [ "$rc" -eq 0 ] && [ "$(cat "$I/lkm/nomount.ko")" = OLD ] && [ ! -e "$D/nomount-fallback.ko" ] && [ ! -e "$I/lkm/nomount-android15-6.6.ko" ]; then
     ok "customize.sh: running driver, new ko rejected -> previous ko kept"
 else bad "customize.sh running driver + rejected ko (rc=$rc)"; cat "$W/inst.out"; fi
+
+# the driver version check (v22 required) against a driver that answers v21: a built-in driver aborts the install,
+# a running LKM with the new ko staged for the next boot only warns, a running LKM whose new ko is rejected aborts
+reset_state; old_module OLD; : > "$W/proc-modules"; export NM_STUB_VER=21
+inst; rc=$?; unset NM_STUB_VER
+if [ "$rc" -ne 0 ] && grep -qxF 'ABORT: ! Built-in driver v21 incompatible (v22 required)' "$W/inst.out"; then ok "customize.sh: a built-in driver older than v22 aborts the install"
+else bad "customize.sh built-in driver v21 (rc=$rc)"; cat "$W/inst.out"; fi
+reset_state; old_module OLD; echo 'nomount 65536 0 - Live 0x0' > "$W/proc-modules"; export NM_STUB_VER=21 KSUD_EXISTS=1
+inst; rc=$?; unset NM_STUB_VER KSUD_EXISTS
+if [ "$rc" -eq 0 ] && grep -qF '[!] Current driver: v21; this module requires v22+' "$W/inst.out" && grep -qF 'A v22 driver is staged for the next boot.' "$W/inst.out" &&
+   ! grep -q '^ABORT' "$W/inst.out" && [ "$(cat "$I/lkm/nomount.ko")" = NEW ]; then
+    ok "customize.sh: a running driver older than v22 with the new ko staged: install goes on with a warning"
+else bad "customize.sh running driver v21, new ko staged (rc=$rc)"; cat "$W/inst.out"; fi
+reset_state; old_module OLD; echo 'nomount 65536 0 - Live 0x0' > "$W/proc-modules"; export NM_STUB_VER=21
+inst; rc=$?; unset NM_STUB_VER
+if [ "$rc" -ne 0 ] && grep -qxF 'ABORT: ! Kernel driver v21 incompatible (v22 required)' "$W/inst.out"; then
+    ok "customize.sh: a running driver older than v22 and no new ko staged aborts the install"
+else bad "customize.sh running driver v21, new ko rejected (rc=$rc)"; cat "$W/inst.out"; fi
 
 # running driver, new ko rejected: the old ko is kept; the old nm only when the new nm cannot talk to the running driver
 old_nm() { printf '#!/bin/sh\n# old nm\necho "old $*" >> "$NM_STUB_LOG"\n[ "$1" = version ] && echo 23\nexit 0\n' > "$W/old/bin/nm"; chmod +x "$W/old/bin/nm"; }
