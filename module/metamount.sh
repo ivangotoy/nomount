@@ -40,7 +40,10 @@ for mod_path in "$MODULES_DIR"/*; do
     fi
 
     klog "loading module $mod_name"
-    "$MODDIR/bin/nm" module load "$mod_path" || status=1
+    if ! "$MODDIR/bin/nm" module load "$mod_path"; then
+        klogerr "failed loading module $mod_name"
+        status=1
+    fi
 done
 
 if [ "$status" -eq 0 ]; then
@@ -48,6 +51,8 @@ if [ "$status" -eq 0 ]; then
     sed -i "s|^description=.*|description=$BASE_DESC|" "$PROP_FILE"
 else
     klogerr "Injection completed with errors."
+    # the boot goes on (the other modules are injected): only the description says so, until a boot without errors
+    sed -i "s|^description=.*|description=[⚠️ Injection completed with errors (see dmesg)] \\\\n$BASE_DESC|" "$PROP_FILE"
 fi
 
 exit "$status"

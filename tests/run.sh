@@ -1110,9 +1110,10 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
             ok "metamount.sh + nm: a boot injects the enabled module's rules, skips the disabled and skip_mount ones" ||
             bad "metamount.sh + nm boot (rc=$rc): $(diff "$W/e2e.want" "$W/e2e.got") $(cat "$W/e2e.out")"
         NM_FAKE_ADD_ERRNO=22 e2e_boot; rc=$?
-        [ "$rc" -eq 1 ] && grep -q '^nm_load_status=1$' "$W/e2e.out" && grep -q '^description=\[old status\]' "$em/module.prop" &&
-            ok "metamount.sh + nm: a rule the driver refuses fails the boot's injection, the description is kept" ||
-            bad "metamount.sh + nm refused rule (rc=$rc): $(cat "$W/e2e.out")"
+        [ "$rc" -eq 1 ] && grep -q '^nm_load_status=1$' "$W/e2e.out" && grep -q '^<3>nomount: failed loading module alpha$' "$W/e2e.kmsg" &&
+            grep -qxF 'description=[⚠️ Injection completed with errors (see dmesg)] \nA metamodule that replaces OverlayFS/MagicMount with VFS path redirection.' "$em/module.prop" &&
+            ok "metamount.sh + nm: a rule the driver refuses fails the boot's injection: the kernel log names the module, the description says so" ||
+            bad "metamount.sh + nm refused rule (rc=$rc): $(grep '^description=' "$em/module.prop") $(cat "$W/e2e.kmsg" "$W/e2e.out")"
         # the injection waits for the lock another boot script (or the WebUI) holds: an nm --try-lock holder keeps
         # .inject.flock for 2 s and notes what reached the driver by then (no rule), the boot injects after it lets go
         sed -i 's/^description=.*/description=[old status] x/' "$em/module.prop"; rm -rf "$W/e2e-data" "$W/e2e.held"
@@ -1133,7 +1134,8 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
         e2e_boot; rc=$?
         unset NM_FAKE_ONE_PAGE NM_FAKE_DUP NM_FAKE_TOUCH NM_FAKE_ADD_FAIL
         [ "$rc" -eq 1 ] && grep -q '^path=/etc/x.conf$' "$W/drv.log" && grep -q '^path=/etc/d/late$' "$W/drv.log" &&
-            grep -q '^<3>nomount: Injection completed with errors.$' "$W/e2e.kmsg" && grep -q '^description=\[old status\]' "$em/module.prop" &&
+            grep -q '^<3>nomount: Injection completed with errors.$' "$W/e2e.kmsg" && grep -q '^<3>nomount: failed loading module aa$' "$W/e2e.kmsg" &&
+            ! grep -q 'failed loading module alpha' "$W/e2e.kmsg" && grep -q '^description=\[⚠️ Injection completed with errors' "$em/module.prop" &&
             ok "metamount.sh + nm, older driver: a rule refused on the second pass fails the boot's injection, the other modules load" ||
             bad "metamount.sh + nm second-pass refusal (rc=$rc): $(grep '^path=' "$W/drv.log" | tr '\n' ' ') $(cat "$W/e2e.kmsg" "$W/e2e.out")"
         rm -rf "$ed/aa"

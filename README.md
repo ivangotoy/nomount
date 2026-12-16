@@ -89,6 +89,8 @@ When NoMount does not start on a boot, the reason is shown in its module descrip
 * **❌ Kernel not patched or module failed to load**: no NoMount driver answered on this boot (the kernel has none built in and the bundled LKM did not load). Only this boot is affected: the next boot tries again, for example after booting back into a kernel NoMount supports.
 * **🚨 Bootloop Prevented**: the previous boot started NoMount but never completed. NoMount then turns on Safe Mode.
 
+When NoMount starts but a module fails to inject, the boot goes on with the other modules and the description shows **⚠️ Injection completed with errors (see dmesg)**. The kernel log has a `nomount: failed loading module <id>` line for each module that failed. The next boot without errors puts the normal description back.
+
 Safe Mode is the file `/data/adb/nomount/disable`, shown as the **Safe Mode** switch in the WebUI settings. While it exists, NoMount loads no driver and injects no modules on any boot. To leave it, turn the WebUI switch off, reinstall the module, or run `rm /data/adb/nomount/disable` in a root shell, then reboot. The switch also turns Safe Mode on by hand.
 
 **Dump rules** in the WebUI settings writes every rule to the Android log (logcat) on each completed boot; **Dump rules now** does it once.
