@@ -324,7 +324,7 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
             'renderTextState', 'showToast', 'translate',
             'let exclusionsLoadId = 0;\n' + pick(/const uidKey = .*\n/) + extract('parseExclusionsJson') + '\n' + extract('loadExclusions') +
             '\nreturn loadExclusions;')(
-            { getElementById: () => ({ replaceChildren() {} }), createDocumentFragment: () => ({ appendChild() {} }) },
+            { getElementById: () => ({ replaceChildren() {}, classList: { add() {} } }), createDocumentFragment: () => ({ appendChild() {} }) },
             async () => ({ uids: '[10123]', exclusions: '[{"uid":"010123","label":"Bank","pkg":"p.bank"}]' }),
             (f) => f(), (uid, app) => { cards.push({ uid, app }); return {}; }, () => {}, () => {}, () => {}, (k) => k);
         try {
