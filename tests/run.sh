@@ -1303,7 +1303,7 @@ EOF
         _b="$BW/$1"; mkdir -p "$_b/.forgejo"
         cp "$R/.forgejo/module-ci.sh" "$_b/.forgejo/"
         if [ "$1" = ok ]; then
-            printf 'build() { echo zip > "$OUT/module.zip"; }\n' > "$_b/.forgejo/module-ci.conf"
+            printf 'build() { echo zip > "$OUT/module.zip"; env | sed "s/=.*//" > "$OUT/env.names"; }\n' > "$_b/.forgejo/module-ci.conf"
         else
             printf 'build() { echo "stub build failed" >&2; return 1; }\n' > "$_b/.forgejo/module-ci.conf"
         fi
@@ -1312,17 +1312,21 @@ EOF
         if [ "$(PATH="$BW/bin:$PATH" command -v setpriv)" != "$BW/bin/setpriv" ]; then
             bad "build step $1: setpriv stub not first on PATH, not run"; return
         fi
-        _rc=0
+        _rc=0; _envbad=
+        # the build user gets no cache dir (Gradle home) and none of the signing or SDK variables of the job
         (cd "$_b" && env PATH="$BW/bin:$PATH" SETPRIV_LOG="$_b/setpriv.log" SERVER_URL=https://forge.invalid \
+            JAVA_HOME=/opt/jdk SIGN_KEY_PASSWORD=fixture GRADLE_USER_HOME=/ci/gradle ANDROID_HOME=/opt/android-sdk \
             REPOSITORY=owner/repo BASE_SHA="$(git rev-parse HEAD)" bash .forgejo/module-ci.sh build "$_b") > "$_b/out.log" 2>&1 || _rc=$?
         if [ "$1" = ok ]; then _want=0; [ -f "$_b/.ci-out/module.zip" ] && _res=zip || _res=missing
+            grep -qx OUT "$_b/.ci-out/env.names" && ! grep -qE '^(GRADLE_USER_HOME|JAVA_HOME.*|ANDROID_.*|SIGN_.*)$' "$_b/.ci-out/env.names" ||
+                { _res=missing; _envbad="build user env: $(grep -E '^(GRADLE_USER_HOME|JAVA_HOME|ANDROID_|SIGN_)' "$_b/.ci-out/env.names" 2>&1 | tr '\n' ' ')"; }
         else _want=1; grep -q "stub build failed" "$_b/out.log" && grep -q "^ERROR: module-ci.sh line [0-9]*: .* exited 1\$" "$_b/out.log" &&
             _res=stub-failure || _res=missing; fi
         if [ "$([ "$_rc" = 0 ] && echo 0 || echo 1)" = "$_want" ] && [ "$_res" != missing ] \
             && ! grep -q "unbound variable" "$_b/out.log" && grep -q 'kill-requested .*--reuid=1000 .*kill -9 -1' "$_b/setpriv.log"; then
-            ok "module-ci.sh build step $1: exit as expected (a failed build() is named in the log), build user's processes killed"
+            ok "module-ci.sh build step $1: exit as expected (a failed build() is named in the log), build user's processes killed$([ "$1" = ok ] && echo ', no cache dir or signing variables in its environment')"
         else
-            bad "module-ci.sh build step $1 (rc=$_rc, $_res, kills: $(grep -c kill-requested "$_b/setpriv.log")): $(tail -n 2 "$_b/out.log" | tr '\n' ' ')"
+            bad "module-ci.sh build step $1 (rc=$_rc, $_res, kills: $(grep -c kill-requested "$_b/setpriv.log")) $_envbad: $(tail -n 2 "$_b/out.log" | tr '\n' ' ')"
         fi
     }
     build_step ok
