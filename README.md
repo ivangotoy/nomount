@@ -77,9 +77,9 @@ For detailed instructions on how to patch your kernel source or compile a custom
 
 ### How to Install the NoMount Metamodule
 
-If your kernel already has NoMount integrated, or if you plan to use the included / compiled LKM, simply download the latest module from [Releases](https://github.com/maxsteeel/nomount/releases) or the [Nightly builds (dev branch)](https://nightly.link/maxsteeel/nomount/workflows/build/dev). Flash it via KernelSU/APatch and reboot your device.
+If your kernel already has NoMount integrated, or if you plan to use the included / compiled LKM, simply download the latest module of this fork from its [Releases](https://git.digtvbg.com/ivangotoy/nomount/releases). Flash it via KernelSU/APatch and reboot your device. These builds carry this fork's fixes on top of upstream, and KernelSU/APatch offers their updates from this fork's update feed.
 
-This fork's builds, with its own fixes on top of upstream, are published at https://git.digtvbg.com/ivangotoy/nomount/releases.
+Upstream's own builds are at its [Releases](https://github.com/maxsteeel/nomount/releases) and [Nightly builds (dev branch)](https://nightly.link/maxsteeel/nomount/workflows/build/dev); they do not have this fork's fixes and update from upstream's feed.
 
 After rebooting, just install your favorite modules (like audio mods or system tweaks) in KernelSU/APatch exactly as you normally would. NoMount's Metamodule will automatically intercept them at boot and use VFS injection instead of traditional mounts.
 
