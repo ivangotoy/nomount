@@ -1131,8 +1131,10 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
             ok "nm module list --only: only the named modules" || bad "nm module list --only (rc=$rc): $(cat "$W/nm.stdout")"
         # nm module load/unload --all over the same dir (a module with a remove marker added): every module dir in name
         # order except NoMount itself, dot dirs, plain files and the disabled, removed and skip_mount ones; --only narrows
-        # it; a module that fails is named on stderr and fails the run, the others still load
+        # it; a module that fails is named on stderr and fails the run, the others still load. NoMount, the dot dir and
+        # the skip_mount module get a file of their own here, so that loading one of them sends a rule
         mkdir -p "$md/eps/etc"; : > "$md/eps/remove"; : > "$md/eps/etc/e.conf"
+        for s in nomount .hidden gamma; do mkdir -p "$md/$s/etc"; : > "$md/$s/etc/$s.conf"; done
         mods_paths() { grep '^path=' "$W/drv.log" | tr '\n' ' '; }
         # alpha's three rules (in the walk's order), then delta's one
         mods_all() { [ "$(grep -c '^path=' "$W/drv.log")" = 4 ] && [ "$(grep '^path=' "$W/drv.log" | sed -n 4p)" = path=/etc/d.conf ] &&
@@ -1154,7 +1156,7 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
         [ "$rc" -eq 1 ] && grep -q "^path=/etc/d.conf\$" "$W/drv.log" && grep -qF "$md/alpha" "$W/nm.stderr" && ! grep -qF "$md/delta" "$W/nm.stderr" &&
             ok "nm module load --all: a refused rule names its module and fails the run, the next module still loads" ||
             bad "nm module load --all with a refused rule (rc=$rc): $(mods_paths) $(cat "$W/nm.stderr")"
-        rm -rf "$md/eps"
+        rm -rf "$md/eps" "$md/nomount/etc" "$md/.hidden/etc" "$md/gamma/etc"
     else bad "nm.c build with NM_MODULES_DIR"; cat "$W/cc.out"
     fi
     # a boot end to end: metamount.sh of the module with the real nm (against the fake driver) as its bin/nm, over a
