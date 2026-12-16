@@ -1493,6 +1493,45 @@ else
     skp "module-ci.sh release versionCode (bash/python3/git/zip/unzip missing)"
 fi
 
+# --- release-check.sh against an offline fake forge: a curl stub answers the release, its zip and the update feed
+if have bash && have python3 && have zip && have unzip && have sha256sum; then
+    RC="$W/relcheck"; mkdir -p "$RC/stub" "$RC/zip"
+    printf '#!/bin/sh\no=; prev=; u=\nfor a in "$@"; do [ "$prev" = -o ] && o=$a; prev=$a; u=$a; done\ncase $u in\n    *"/api/v1/repos/owner/repo/releases/tags/v1-ci7") src=$RC/release.json ;;\n    https://forge.invalid/dl/Mod-v1-ci7.zip) src=$RC/Mod.zip ;;\n    https://forge.invalid/owner/repo/raw/branch/main/.forgejo/update.json) src=$RC/update.json ;;\n    *) exit 22 ;;\nesac\ncp "$src" "$o"\n' > "$RC/stub/curl"
+    chmod +x "$RC/stub/curl"
+    feed=https://forge.invalid/owner/repo/raw/branch/main/.forgejo/update.json
+    printf 'id=mod\nversion=v1-ci7\nversionCode=105\nupdateJson=%s\n' "$feed" > "$RC/zip/module.prop"
+    (cd "$RC/zip" && zip -q "$RC/Mod.zip" module.prop)
+    zsha=$(sha256sum "$RC/Mod.zip" | cut -d' ' -f1)
+    # rc_case <name> <draft> <sha in the text> <feed versionCode> <feed zip name>: runs the check, sets rc_rc
+    rc_case() {
+        python3 -I -c 'import json,sys
+d, sha, feed = sys.argv[1:4]
+body = "Built by module-release #7 from 0123456789ab (x).\nversionCode 105\nsha256 %s  Mod-v1-ci7.zip\nupdateJson %s\n\n### Fork fixes\nversionCode 900" % (sha, feed)
+print(json.dumps({"draft": d == "1", "body": body, "assets": [{"name": "Mod-v1-ci7.zip", "browser_download_url": "https://forge.invalid/dl/Mod-v1-ci7.zip"}]}))' \
+            "$2" "$3" "$feed" > "$RC/release.json"
+        printf '{"version": "v", "versionCode": %s, "zipUrl": "https://forge.invalid/owner/repo/releases/download/%s"}\n' "$4" "$5" > "$RC/update.json"
+        env PATH="$RC/stub:$PATH" RC="$RC" TMPDIR="$RC" SERVER_URL=https://forge.invalid REPOSITORY=owner/repo \
+            bash "$R/.forgejo/release-check.sh" v1-ci7 > "$RC/$1.out" 2>&1
+        rc_rc=$?
+    }
+    rc_case good 0 "$zsha" 105 v1-ci7/Mod-v1-ci7.zip
+    [ "$rc_rc" -eq 0 ] && [ "$(grep -c '^ok ' "$RC/good.out")" = 4 ] && grep -q '^ok   update feed offers this release, versionCode 105$' "$RC/good.out" &&
+        ok "release-check.sh: a release whose text, zip and update feed agree passes" || { bad "release-check.sh good release (rc=$rc_rc)"; cat "$RC/good.out"; }
+    rc_case newer 0 "$zsha" 106 v1-ci8/Mod-v1-ci8.zip
+    [ "$rc_rc" -eq 0 ] && grep -q '^ok   update feed offers a newer release, versionCode 106 ' "$RC/newer.out" &&
+        ok "release-check.sh: an update feed already at a newer release passes" || { bad "release-check.sh newer feed (rc=$rc_rc)"; cat "$RC/newer.out"; }
+    for c in "badsha 0 $(printf '%064d' 0) 105 v1-ci7/Mod-v1-ci7.zip|downloads with sha256" "draft 1 $zsha 105 v1-ci7/Mod-v1-ci7.zip|is a draft" \
+             "feedvc 0 $zsha 104 v1-ci7/Mod-v1-ci7.zip|offers this release with versionCode 104" "feedold 0 $zsha 104 v1-ci6/Mod-v1-ci6.zip|not above this release"; do
+        # shellcheck disable=SC2086
+        rc_case ${c%%|*}
+        n=${c%% *}
+        [ "$rc_rc" -eq 1 ] && grep -q "^FAIL .*${c#*|}" "$RC/$n.out" && ok "release-check.sh: $n fails with its reason" ||
+            { bad "release-check.sh $n (rc=$rc_rc)"; cat "$RC/$n.out"; }
+    done
+else
+    skp "release-check.sh (bash/python3/zip/unzip/sha256sum missing)"
+fi
+
 # --- module-release.yml: the job builds the dispatched commit even when main has moved since. The
 # steps whose run text clones or calls `module-ci.sh build` (the merged tree for the kernel modules
 # and the build) run against local bare repos: the fork's main has a commit after BASE_SHA, the
