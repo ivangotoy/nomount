@@ -1244,10 +1244,11 @@ EOF
         (cd "$_b" && env PATH="$BW/bin:$PATH" SETPRIV_LOG="$_b/setpriv.log" SERVER_URL=https://forge.invalid \
             REPOSITORY=owner/repo BASE_SHA="$(git rev-parse HEAD)" bash .forgejo/module-ci.sh build "$_b") > "$_b/out.log" 2>&1 || _rc=$?
         if [ "$1" = ok ]; then _want=0; [ -f "$_b/.ci-out/module.zip" ] && _res=zip || _res=missing
-        else _want=1; grep -q "stub build failed" "$_b/out.log" && _res=stub-failure || _res=missing; fi
+        else _want=1; grep -q "stub build failed" "$_b/out.log" && grep -q "^ERROR: module-ci.sh line [0-9]*: .* exited 1\$" "$_b/out.log" &&
+            _res=stub-failure || _res=missing; fi
         if [ "$([ "$_rc" = 0 ] && echo 0 || echo 1)" = "$_want" ] && [ "$_res" != missing ] \
             && ! grep -q "unbound variable" "$_b/out.log" && grep -q 'kill-requested .*--reuid=1000 .*kill -9 -1' "$_b/setpriv.log"; then
-            ok "module-ci.sh build step $1: exit as expected, build user's processes killed"
+            ok "module-ci.sh build step $1: exit as expected (a failed build() is named in the log), build user's processes killed"
         else
             bad "module-ci.sh build step $1 (rc=$_rc, $_res, kills: $(grep -c kill-requested "$_b/setpriv.log")): $(tail -n 2 "$_b/out.log" | tr '\n' ' ')"
         fi
@@ -1345,6 +1346,7 @@ case "$m $u" in
 esac
 EOF
         chmod +x "$_c/stub/curl"; : > "$_c/calls"; : > "$_c/argv"
+        [ -z "${RV_HEAD_FAIL:-}" ] || { printf '#!/bin/sh\nexit 141\n' > "$_c/stub/head"; chmod +x "$_c/stub/head"; }
         _tok=$(printf 'tok-%s-%s' fixture 4711)
         (cd "$_c/job" && env PATH="$_c/stub:$PATH" C="$_c" BASE="$_base" TMPDIR="$_c" SERVER_URL="file://$_c/forge" REPOSITORY=owner/repo \
             BASE_SHA="$_base" RELEASE_TOKEN="$_tok" RUN_NUMBER=7 "$@" bash "$R/.forgejo/module-ci.sh" release "$_c/work") > "$_c/out" 2>&1
@@ -1393,6 +1395,15 @@ EOF
     rel_vc nolist "" LIST_FAIL=1
     [ "$rv_rc" -ne 0 ] && [ "$rv_published" = 0 ] && [ "$rv_moved" = no ] && ok "module-ci.sh release: unreadable release list -> nothing published" ||
         { bad "release unreadable list (rc=$rv_rc published=$rv_published pushed=$rv_moved)"; tail -n 3 "$RV/nolist/out"; }
+    # a command that stops the release under set -e (here head, killed as by SIGPIPE) is named in the log with its
+    # line and status, after the line that says which run started
+    RV_HEAD_FAIL=1; rel_vc errline ""; RV_HEAD_FAIL=
+    _el=$(sed -n 's/^ERROR: module-ci.sh line \([0-9][0-9]*\): .*head -c 200 .* exited 141$/\1/p' "$RV/errline/out" | sed -n 1p)
+    _ell=$(grep -n 'head -c 200' "$R/.forgejo/module-ci.sh" | sed -n 's/:.*//p' | sed -n 1p)
+    [ "$rv_rc" -ne 0 ] && [ "$rv_published" = 0 ] && [ -n "$_el" ] && [ "$_el" = "$_ell" ] &&
+        [ "$(sed -n 1p "$RV/errline/out")" = "==> release run 7 of owner/repo at $_base" ] &&
+        ok "module-ci.sh release: a failing command is logged with its line and exit status after the start line" ||
+        { bad "release failing command not named (rc=$rv_rc published=$rv_published line=[$_el] want [$_ell])"; tail -n 3 "$RV/errline/out"; }
     # the helper's early return (its fixture repo cannot be made) still sets every result the checks read under set -u
     mkdir -p "$W/gitfail"; printf '#!/bin/sh\nexit 1\n' > "$W/gitfail/git"; chmod +x "$W/gitfail/git"
     ( unset rv_shipped rv_published rv_moved rv_token rv_parent rv_target; PATH="$W/gitfail:$PATH"; rel_vc early ""

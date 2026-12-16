@@ -30,6 +30,11 @@
 #                                   RELEASE_FILES; sees VERSION VC TAG ZIP_NAME ZIP_URL ZIP_SHA ZIP_SIZE
 #                                   BUILT_VERSION SRC_SHA BODY CHANGELOG_URL UPDATE_URL
 set -euo pipefail
+# a command that stops the script under set -e names itself in the log: file, line, command text
+# (unexpanded, so no secret value) and exit status; set -E carries the trap into functions, subshells
+# and command substitutions
+set -E
+trap 'mci_rc=$?; printf "ERROR: %s line %s: %s exited %s\n" "${BASH_SOURCE[0]##*/}" "$LINENO" "$BASH_COMMAND" "$mci_rc" >&2' ERR
 # git has no timeout of its own: a fetch/clone/push whose server stops sending fails after
 # 60 s below 1 KiB/s instead of holding the runner until the job timeout (values set by the
 # caller are kept)
@@ -125,6 +130,7 @@ if [ "$MODE" = build ]; then
 fi
 
 [ "$MODE" = release ] || die "unknown mode $MODE"
+log "release run ${RUN_NUMBER:-} of $REPOSITORY at $BASE_SHA"
 : "${RELEASE_TOKEN:?}" "${RUN_NUMBER:?}"
 # the token stays a shell variable: no child process (curl, git, python3, unzip) gets it in its
 # environment
