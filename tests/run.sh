@@ -1311,7 +1311,7 @@ if have bash && have python3 && have git && have zip && have unzip; then
     RV="$W/relvc"
     # rel_vc <case> <update.json content or ""> [env...]: runs `module-ci.sh release`, sets rv_rc
     rel_vc() {
-        _c=$RV/$1; _uj=$2; shift 2
+        _c=$RV/$1; _uj=$2; shift 2; _rg=$(command -v git)
         # set before the early return below: the checks read them all under set -u
         rv_shipped=; rv_published=; rv_moved=; rv_token=; rv_parent=; rv_target=
         rm -rf "$_c"; mkdir -p "$_c/stub" "$_c/seed/.forgejo" "$_c/work/.ci-out" "$_c/job" "$_c/forge/owner" "$_c/zip"
@@ -1347,6 +1347,13 @@ esac
 EOF
         chmod +x "$_c/stub/curl"; : > "$_c/calls"; : > "$_c/argv"
         [ -z "${RV_HEAD_FAIL:-}" ] || { printf '#!/bin/sh\nexit 141\n' > "$_c/stub/head"; chmod +x "$_c/stub/head"; }
+        # RV_RACE: just before the release's first push to main, another push lands a commit there (the release's
+        # fetch is then behind main and its push is refused)
+        if [ -n "${RV_RACE:-}" ]; then
+            printf '#!/bin/sh\ncase " $* " in *" push "*) [ -e "$C/raced" ] || { : > "$C/raced"; (unset GIT_CONFIG_COUNT; "%s" clone -q -b main "$C/forge/owner/repo.git" "$C/racer" && cd "$C/racer" && echo x > foreign && "%s" add foreign && "%s" -c user.name=t -c user.email=t@example.invalid commit -qm foreign && "%s" push -q origin HEAD:refs/heads/main) > "$C/race.log" 2>&1; } ;; esac\nexec "%s" "$@"\n' \
+                "$_rg" "$_rg" "$_rg" "$_rg" "$_rg" > "$_c/stub/git"
+            chmod +x "$_c/stub/git"
+        fi
         _tok=$(printf 'tok-%s-%s' fixture 4711)
         (cd "$_c/job" && env PATH="$_c/stub:$PATH" C="$_c" BASE="$_base" TMPDIR="$_c" SERVER_URL="file://$_c/forge" REPOSITORY=owner/repo \
             BASE_SHA="$_base" RELEASE_TOKEN="$_tok" RUN_NUMBER=7 "$@" bash "$R/.forgejo/module-ci.sh" release "$_c/work") > "$_c/out" 2>&1
@@ -1404,6 +1411,14 @@ EOF
         [ "$(sed -n 1p "$RV/errline/out")" = "==> release run 7 of owner/repo at $_base" ] &&
         ok "module-ci.sh release: a failing command is logged with its line and exit status after the start line" ||
         { bad "release failing command not named (rc=$rv_rc published=$rv_published line=[$_el] want [$_ell])"; tail -n 3 "$RV/errline/out"; }
+    # main moved between the release's fetch and its push (a push to main while the release ran): the refused push
+    # is made again on the new tip, which keeps the other commit
+    RV_RACE=1; rel_vc race ""; RV_RACE=
+    [ "$rv_rc" -eq 0 ] && [ "$rv_shipped" = 105 ] && [ -e "$RV/race/raced" ] &&
+        git --git-dir="$RV/race/forge/owner/repo.git" cat-file -e main:foreign 2>/dev/null &&
+        [ "$(git --git-dir="$RV/race/forge/owner/repo.git" log -1 --format=%s main^)" = foreign ] &&
+        ok "module-ci.sh release: an update.json push refused because main moved is made again on the new tip" ||
+        { bad "release push race (rc=$rv_rc shipped=$rv_shipped raced=$([ -e "$RV/race/raced" ] && echo yes || echo no))"; tail -n 3 "$RV/race/out"; cat "$RV/race/race.log" 2>/dev/null; }
     # the helper's early return (its fixture repo cannot be made) still sets every result the checks read under set -u
     mkdir -p "$W/gitfail"; printf '#!/bin/sh\nexit 1\n' > "$W/gitfail/git"; chmod +x "$W/gitfail/git"
     ( unset rv_shipped rv_published rv_moved rv_token rv_parent rv_target; PATH="$W/gitfail:$PATH"; rel_vc early ""
