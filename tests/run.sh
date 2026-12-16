@@ -1504,21 +1504,27 @@ fi
 # --- release-check.sh against an offline fake forge: a curl stub answers the release, its zip and the update feed
 if have bash && have python3 && have zip && have unzip && have sha256sum; then
     RC="$W/relcheck"; mkdir -p "$RC/stub" "$RC/zip"
-    printf '#!/bin/sh\no=; prev=; u=\nfor a in "$@"; do [ "$prev" = -o ] && o=$a; prev=$a; u=$a; done\ncase $u in\n    *"/api/v1/repos/owner/repo/releases/tags/v1-ci7") src=$RC/release.json ;;\n    https://forge.invalid/dl/Mod-v1-ci7.zip) src=$RC/Mod.zip ;;\n    https://forge.invalid/owner/repo/raw/branch/main/.forgejo/update.json) src=$RC/update.json ;;\n    *) exit 22 ;;\nesac\ncp "$src" "$o"\n' > "$RC/stub/curl"
+    printf '#!/bin/sh\no=; prev=; u=\nfor a in "$@"; do [ "$prev" = -o ] && o=$a; prev=$a; u=$a; done\ncase $u in\n    *"/api/v1/repos/owner/repo/releases/tags/v1-ci7") src=$RC/release.json ;;\n    https://forge.invalid/dl/Mod-v1-ci7.zip) src=${RC_ZIP:-$RC/Mod.zip} ;;\n    https://forge.invalid/owner/repo/raw/branch/main/.forgejo/update.json) src=$RC/update.json ;;\n    *) exit 22 ;;\nesac\ncp "$src" "$o"\n' > "$RC/stub/curl"
     chmod +x "$RC/stub/curl"
     feed=https://forge.invalid/owner/repo/raw/branch/main/.forgejo/update.json
     printf 'id=mod\nversion=v1-ci7\nversionCode=105\nupdateJson=%s\n' "$feed" > "$RC/zip/module.prop"
     (cd "$RC/zip" && zip -q "$RC/Mod.zip" module.prop)
     zsha=$(sha256sum "$RC/Mod.zip" | cut -d' ' -f1)
-    # rc_case <name> <draft> <sha in the text> <feed versionCode> <feed zip name>: runs the check, sets rc_rc
+    # zips whose module.prop disagrees with the release text: another versionCode, another updateJson
+    printf 'id=mod\nversion=v1-ci7\nversionCode=104\nupdateJson=%s\n' "$feed" > "$RC/zip/module.prop"
+    (cd "$RC/zip" && zip -q "$RC/Propvc.zip" module.prop); pvsha=$(sha256sum "$RC/Propvc.zip" | cut -d' ' -f1)
+    printf 'id=mod\nversion=v1-ci7\nversionCode=105\nupdateJson=https://forge.invalid/other.json\n' > "$RC/zip/module.prop"
+    (cd "$RC/zip" && zip -q "$RC/Propfeed.zip" module.prop); pfsha=$(sha256sum "$RC/Propfeed.zip" | cut -d' ' -f1)
+    # rc_case <name> <draft> <sha in the text> <feed versionCode> <feed zip name> [<assets of the zip's name> [<versionCode
+    # line of the text head, - for none> [<zip served>]]]: runs the check, sets rc_rc
     rc_case() {
         python3 -I -c 'import json,sys
-d, sha, feed = sys.argv[1:4]
-body = "Built by module-release #7 from 0123456789ab (x).\nversionCode 105\nsha256 %s  Mod-v1-ci7.zip\nupdateJson %s\n\n### Fork fixes\nversionCode 900" % (sha, feed)
-print(json.dumps({"draft": d == "1", "body": body, "assets": [{"name": "Mod-v1-ci7.zip", "browser_download_url": "https://forge.invalid/dl/Mod-v1-ci7.zip"}]}))' \
-            "$2" "$3" "$feed" > "$RC/release.json"
+d, sha, feed, n, hvc = sys.argv[1:6]
+body = "Built by module-release #7 from 0123456789ab (x).\n%ssha256 %s  Mod-v1-ci7.zip\nupdateJson %s\n\n### Fork fixes\nversionCode 900" % ("" if hvc == "-" else "versionCode %s\n" % hvc, sha, feed)
+print(json.dumps({"draft": d == "1", "body": body, "assets": [{"name": "Mod-v1-ci7.zip", "browser_download_url": "https://forge.invalid/dl/Mod-v1-ci7.zip"}] * int(n)}))' \
+            "$2" "$3" "$feed" "${6:-1}" "${7:-105}" > "$RC/release.json"
         printf '{"version": "v", "versionCode": %s, "zipUrl": "https://forge.invalid/owner/repo/releases/download/%s"}\n' "$4" "$5" > "$RC/update.json"
-        env PATH="$RC/stub:$PATH" RC="$RC" TMPDIR="$RC" SERVER_URL=https://forge.invalid REPOSITORY=owner/repo \
+        env PATH="$RC/stub:$PATH" RC="$RC" RC_ZIP="$RC/${8:-Mod.zip}" TMPDIR="$RC" SERVER_URL=https://forge.invalid REPOSITORY=owner/repo \
             bash "$R/.forgejo/release-check.sh" v1-ci7 > "$RC/$1.out" 2>&1
         rc_rc=$?
     }
@@ -1529,7 +1535,10 @@ print(json.dumps({"draft": d == "1", "body": body, "assets": [{"name": "Mod-v1-c
     [ "$rc_rc" -eq 0 ] && grep -q '^ok   update feed offers a newer release, versionCode 106 ' "$RC/newer.out" &&
         ok "release-check.sh: an update feed already at a newer release passes" || { bad "release-check.sh newer feed (rc=$rc_rc)"; cat "$RC/newer.out"; }
     for c in "badsha 0 $(printf '%064d' 0) 105 v1-ci7/Mod-v1-ci7.zip|downloads with sha256" "draft 1 $zsha 105 v1-ci7/Mod-v1-ci7.zip|is a draft" \
-             "feedvc 0 $zsha 104 v1-ci7/Mod-v1-ci7.zip|offers this release with versionCode 104" "feedold 0 $zsha 104 v1-ci6/Mod-v1-ci6.zip|not above this release"; do
+             "feedvc 0 $zsha 104 v1-ci7/Mod-v1-ci7.zip|offers this release with versionCode 104" "feedold 0 $zsha 104 v1-ci6/Mod-v1-ci6.zip|not above this release" \
+             "feedsame 0 $zsha 105 v1-ci6/Mod-v1-ci6.zip|not above this release" "propvc 0 $pvsha 105 v1-ci7/Mod-v1-ci7.zip 1 105 Propvc.zip|module.prop versionCode '104'" \
+             "propfeed 0 $pfsha 105 v1-ci7/Mod-v1-ci7.zip 1 105 Propfeed.zip|module.prop updateJson" "twoassets 0 $zsha 105 v1-ci7/Mod-v1-ci7.zip 2|has 2 assets" \
+             "headnovc 0 $zsha 105 v1-ci7/Mod-v1-ci7.zip 1 -|text lacks a versionCode"; do
         # shellcheck disable=SC2086
         rc_case ${c%%|*}
         n=${c%% *}
