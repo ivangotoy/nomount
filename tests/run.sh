@@ -1123,6 +1123,32 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
         nm_mods module list --only=gamma,alpha --targets=etc; rc=$?
         [ "$rc" -eq 0 ] && [ "$(grep -o '"modId": "[a-z]*"' "$W/nm.stdout" | LC_ALL=C sort | tr '\n' ' ')" = '"modId": "alpha" "modId": "gamma" ' ] &&
             ok "nm module list --only: only the named modules" || bad "nm module list --only (rc=$rc): $(cat "$W/nm.stdout")"
+        # nm module load/unload --all over the same dir (a module with a remove marker added): every module dir in name
+        # order except NoMount itself, dot dirs, plain files and the disabled, removed and skip_mount ones; --only narrows
+        # it; a module that fails is named on stderr and fails the run, the others still load
+        mkdir -p "$md/eps/etc"; : > "$md/eps/remove"; : > "$md/eps/etc/e.conf"
+        mods_paths() { grep '^path=' "$W/drv.log" | tr '\n' ' '; }
+        # alpha's three rules (in the walk's order), then delta's one
+        mods_all() { [ "$(grep -c '^path=' "$W/drv.log")" = 4 ] && [ "$(grep '^path=' "$W/drv.log" | sed -n 4p)" = path=/etc/d.conf ] &&
+            [ "$(grep '^path=' "$W/drv.log" | sed -n 1,3p | LC_ALL=C sort | tr '\n' ' ')" = 'path=/etc/a.conf path=/etc/bin/tool path=/etc/rmdir ' ]; }
+        nm_mods module load --all --targets=etc; rc=$?
+        [ "$rc" -eq 0 ] && mods_all &&
+            ! grep -q '^cmd=3 ' "$W/drv.log" && [ ! -s "$W/nm.stderr" ] &&
+            ok "nm module load --all: the enabled modules in name order, the skipped ones not" ||
+            bad "nm module load --all (rc=$rc): $(mods_paths) $(cat "$W/nm.stderr")"
+        nm_mods module unload --all --targets=etc; rc=$?
+        [ "$rc" -eq 0 ] && mods_all &&
+            ! grep -q '^cmd=2 ' "$W/drv.log" && [ ! -s "$W/nm.stderr" ] &&
+            ok "nm module unload --all: deletes the rules of the same modules" ||
+            bad "nm module unload --all (rc=$rc): $(mods_paths) $(cat "$W/nm.stderr")"
+        nm_mods module load --all --only=delta,beta,eps --targets=etc; rc=$?
+        [ "$rc" -eq 0 ] && [ "$(mods_paths)" = 'path=/etc/d.conf ' ] && ok "nm module load --all --only: only the named modules that are enabled" ||
+            bad "nm module load --all --only (rc=$rc): $(mods_paths) $(cat "$W/nm.stderr")"
+        export NM_FAKE_ADD_FAIL=/etc/a.conf:22; nm_mods module load --all --targets=etc; rc=$?; unset NM_FAKE_ADD_FAIL
+        [ "$rc" -eq 1 ] && grep -q "^path=/etc/d.conf\$" "$W/drv.log" && grep -qF "$md/alpha" "$W/nm.stderr" && ! grep -qF "$md/delta" "$W/nm.stderr" &&
+            ok "nm module load --all: a refused rule names its module and fails the run, the next module still loads" ||
+            bad "nm module load --all with a refused rule (rc=$rc): $(mods_paths) $(cat "$W/nm.stderr")"
+        rm -rf "$md/eps"
     else bad "nm.c build with NM_MODULES_DIR"; cat "$W/cc.out"
     fi
     # a boot end to end: metamount.sh of the module with the real nm (against the fake driver) as its bin/nm, over a
