@@ -1184,6 +1184,23 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
     }
     if (rc) goto skip_list;
 
+    if (!args->is_json) {
+        /* one line per module: <id>: <name>, files: <count>, then its state */
+        for (int i = 0; i < cat.nmods; i++) {
+            struct nm_modinfo *m = &cat.mods[i];
+            list_print_str(&out, m->mod_id);
+            list_print_literal(&out, ": ");
+            list_print_str(&out, m->name);
+            list_print_literal(&out, ", files: ");
+            list_print_uint(&out, m->count);
+            if (m->disable) list_print_literal(&out, " (disabled)");
+            if (m->skip) list_print_literal(&out, " (skip_mount)");
+            if (!m->has_injectable) list_print_literal(&out, " (nothing to inject)");
+            list_print_literal(&out, "\n");
+        }
+        list_flush(&out);
+        goto skip_list;
+    }
     list_print_literal(&out, "{\n  \"mods\": [");
     for (int i = 0; i < cat.nmods; i++) {
         struct nm_modinfo *m = &cat.mods[i];

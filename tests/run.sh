@@ -1120,7 +1120,13 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
                 bad "nm module list --json is not valid JSON: $(cat "$W/nm.stdout")"
         else skp "nm module list --json parse (python3 missing)"
         fi
-        nm_mods module list --only=gamma,alpha --targets=etc; rc=$?
+        # without --json: one line per module, its name, file count and state
+        nm_mods module list --targets=etc; rc=$?
+        LC_ALL=C sort "$W/nm.stdout" > "$W/mods.txt"
+        printf '%s\n' 'alpha: Alpha "One", files: 3' 'beta: Beta, files: 1 (disabled)' 'gamma: Gamma, files: 0 (skip_mount) (nothing to inject)' > "$W/mods.txt.want"
+        [ "$rc" -eq 0 ] && cmp -s "$W/mods.txt" "$W/mods.txt.want" && [ ! -s "$W/nm.stderr" ] && ok "nm module list: plain text without --json" ||
+            bad "nm module list as text (rc=$rc): $(diff "$W/mods.txt.want" "$W/mods.txt") $(cat "$W/nm.stderr")"
+        nm_mods module list --json --only=gamma,alpha --targets=etc; rc=$?
         [ "$rc" -eq 0 ] && [ "$(grep -o '"modId": "[a-z]*"' "$W/nm.stdout" | LC_ALL=C sort | tr '\n' ' ')" = '"modId": "alpha" "modId": "gamma" ' ] &&
             ok "nm module list --only: only the named modules" || bad "nm module list --only (rc=$rc): $(cat "$W/nm.stdout")"
         # nm module load/unload --all over the same dir (a module with a remove marker added): every module dir in name

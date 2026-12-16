@@ -141,7 +141,7 @@ Instead of scoping rules, you can globally isolate a UID so it sees the stock fi
 | `nm module load --all [--only=<a,b,...>] [--targets="..."]` | Load every module in `/data/adb/modules`, in name order. NoMount itself and modules with a `disable`, `remove` or `skip_mount` file are skipped; `--only` keeps the named modules. |
 | `nm module unload <mod_path> [--targets="..."]` | Remove all rules belonging to a module. Prints `nm_unload_status=0` or `nm_unload_status=1` on stderr. |
 | `nm module unload --all [--only=<a,b,...>] [--targets="..."]` | Unload the same set of modules that `--all` loads. |
-| `nm module list [--json] [--only=<a,b,...>] [--targets="..."]` | List the modules in `/data/adb/modules` with their injected file count. The output is always JSON; `--json` is accepted. |
+| `nm module list [--json] [--only=<a,b,...>] [--targets="..."]` | List the modules in `/data/adb/modules` with their injected file count, one line each: `<id>: <name>, files: <count>`, then `(disabled)`, `(skip_mount)` or `(nothing to inject)` where they apply. `--json` prints the JSON the WebUI reads. |
 
 ### General Commands
 | Command | Description |

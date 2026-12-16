@@ -186,3 +186,4 @@ Notes:
 
 ### Fork fixes after v2.3.1-1098
 - A boot whose injection has errors names each module that failed in the kernel log (`nomount: failed loading module <id>`) and says so in the module description: `[⚠️ Injection completed with errors (see dmesg)]`. The description kept the previous boot's text before. The other modules are still injected, and the next boot without errors puts the normal description back.
+- `nm module list` without `--json` prints one line per module (`<id>: <name>, files: <count>` and its state); it printed JSON with or without `--json`. `nm module list --json`, which the WebUI runs, prints the same JSON as before.
