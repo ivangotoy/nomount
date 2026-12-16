@@ -977,6 +977,24 @@ assert r[8].get("default") is True and "uid" not in r[8] and (r[7]["deny_start"]
         bad "nm uid block_isolated bad (rc=$rc) stderr: $(cat "$W/nm.stderr")"
     nm_split uid block_isolated on; rc=$?
     [ "$rc" -eq 0 ] && grep -q '^cmd=11 uid=0 arg1=1 ' "$W/drv.log" && ok "nm uid block_isolated on: sent" || bad "nm uid block_isolated on (rc=$rc)"
+    # the other commands the WebUI runs: block_isolated off and its state read, uid del, uid clear, rule clear
+    nm_split uid block_isolated off; rc=$?
+    [ "$rc" -eq 0 ] && [ "$(cat "$W/drv.log")" = "cmd=11 uid=0 arg1=0 size=0" ] && ok "nm uid block_isolated off: sent" ||
+        bad "nm uid block_isolated off (rc=$rc): $(cat "$W/drv.log")"
+    for st in 0 1; do
+        if [ "$st" = 1 ]; then export NM_FAKE_ISOLATED=1; fi
+        nm_split uid block_isolated; rc=$?; unset NM_FAKE_ISOLATED
+        [ "$rc" -eq 0 ] && [ "$(cat "$W/nm.stdout")" = "$st" ] && [ ! -s "$W/nm.stderr" ] && [ "$(cat "$W/drv.log")" = "cmd=12 uid=0 arg1=0 size=0" ] &&
+            ok "nm uid block_isolated without an argument: prints the driver's state ($st)" ||
+            bad "nm uid block_isolated state $st (rc=$rc) stdout: $(cat "$W/nm.stdout") log: $(cat "$W/drv.log")"
+    done
+    nm_split uid del 10001 10002; rc=$?
+    [ "$rc" -eq 0 ] && [ "$(tr '\n' ' ' < "$W/drv.log")" = "cmd=5 uid=10001 arg1=0 size=0 cmd=5 uid=10002 arg1=0 size=0 " ] && [ ! -s "$W/nm.stdout" ] &&
+        ok "nm uid del of 2 uids: one request per uid" || bad "nm uid del (rc=$rc): $(cat "$W/drv.log")"
+    nm_split uid clear; rc=$?
+    [ "$rc" -eq 0 ] && [ "$(cat "$W/drv.log")" = "cmd=8 uid=0 arg1=0 size=0" ] && ok "nm uid clear: clears uids" || bad "nm uid clear (rc=$rc): $(cat "$W/drv.log")"
+    nm_split rule clear; rc=$?
+    [ "$rc" -eq 0 ] && [ "$(cat "$W/drv.log")" = "cmd=7 uid=0 arg1=0 size=0" ] && ok "nm rule clear: clears rules" || bad "nm rule clear (rc=$rc): $(cat "$W/drv.log")"
     nm_split version; rc=$?
     [ "$rc" -eq 0 ] && [ "$(cat "$W/nm.stdout")" = 23 ] && [ ! -s "$W/nm.stderr" ] && ok "nm version: driver version on stdout" || bad "nm version (rc=$rc)"
     # no driver (the request fails and no status is written): one line on stderr per run, stdout and exit codes as before

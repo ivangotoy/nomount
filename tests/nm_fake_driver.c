@@ -27,6 +27,7 @@
  *     and no status, as before multipage requests existed, and a request's
  *     status is its first failed rule's (the current driver lets a real error
  *     replace -EEXIST)
+ *   NM_FAKE_ISOLATED=1: the isolated-uid block is on (the state request answers "1\n", else "0\n")
  */
 #include <errno.h>
 #include <stdarg.h>
@@ -181,6 +182,10 @@ long nm_test_syscall(long nr, ...)
         break;
     case 3: /* NM_CMD_DEL_RULE */
         walk_rules(p, avail, f, 0, "NM_FAKE_DEL_ERRNO");
+        break;
+    case 12: /* NM_CMD_GET_ISOLATED_STATE: as the driver, the state and a newline */
+        memcpy(p->buffer, getenv("NM_FAKE_ISOLATED") ? "1\n" : "0\n", 2);
+        p->data_size = 2;
         break;
     case 9: { /* NM_CMD_GET_LIST: rule k is line k of NM_FAKE_RULE_FILE, else /v<k> -> /r<k> */
         const char *rule_file = getenv("NM_FAKE_RULE_FILE");
