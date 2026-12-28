@@ -35,6 +35,7 @@ jobs:
           git checkout -q -B main "$BASE_SHA"
           mkdir -p ../lkm
           git rev-parse HEAD:kernel/src > ../lkm/tree
+          git rev-list --count HEAD > ../lkm/commits
       # third-party images, pinned by digest: a re-pushed tag must not change what builds the shipped .ko
       - name: Kernel modules android12-5.10
         uses: docker://ghcr.io/ylarod/ddk-min:android12-5.10@sha256:272ada1e61c525116032246df2a790d1ccec1804b7a9e0b09203c5e650dcb78e
