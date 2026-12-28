@@ -1106,19 +1106,22 @@ async function unloadExternalModule(modId) {
 async function loadExternalModule(modId) {
     const rules = externalSnapshots.get(modId);
     if (!rules) throw new Error('No saved rules for this module (reload lost the snapshot)');
+    // a refused rule does not keep back the others: it stays saved for the next try
+    let firstError = null;
     for (const [key, r] of rules) {
         const { errno, stderr } = await exec(`if [ -f ${FILES.disable} ]; then echo 'Safe Mode is on' >&2; false; else ${ruleAddCmd(r)}; fi`);
-        if (errno) throw new Error(stderr || `Failed to add rule: ${r.virtual}`);
-        rules.delete(key);
+        if (errno) firstError ||= new Error(stderr || `Failed to add rule: ${r.virtual}`);
+        else rules.delete(key);
     }
+    if (firstError) throw firstError;
     externalSnapshots.delete(modId);
 }
 
 async function loadModule(modId) {
     const modPath = `${MOD_DIR}/${modId}`;
-    const { stderr } = await exec(`${NM_BIN} module load ${shellQuote(modPath)}`);
+    const { stderr } = await exec(`if [ -f ${FILES.disable} ]; then echo 'Safe Mode is on' >&2; false; else ${NM_BIN} module load ${shellQuote(modPath)}; fi`);
     const m = (stderr || '').match(/nm_load_status=(\d+)/);
-    if (!m) throw new Error('load did not report status');
+    if (!m) throw new Error(stderr || 'load did not report status');
     if (parseInt(m[1], 10) !== 0) throw new Error(stderr || `load failed (status ${m[1]})`);
 }
 
@@ -2310,9 +2313,12 @@ function initDelegationAndAttach() {
             let r;
             if (isChecked) {
                 // a failed load puts the marker back, so the next boot does not load what failed here
-                r = await exec(`rm -f ${shellQuote(disableFile)}`);
-                if (r.errno === 0) {
+                // a skipped module is only enabled: the next boot does not load it either
+                r = await exec(`rm -f ${shellQuote(disableFile)} && { [ ! -e ${shellQuote(`${MOD_DIR}/${modId}/skip_mount`)} ] || echo skipped; }`);
+                if (r.errno === 0 && !r.stdout) {
                     try { await loadModule(modId); } catch (err) {
+                        // no failed load: the module is on once Safe Mode has ended
+                        if (/^Safe Mode is on/.test(err.message)) return await updateModuleCardDOM(card, modId);
                         const back = await exec(`touch ${shellQuote(disableFile)}`);
                         rollbackFailed = back.errno !== 0;
                         throw err;
@@ -2335,6 +2341,8 @@ function initDelegationAndAttach() {
             showToast(`Error: ${err.message}`);
             // the switch shows what the next boot does: it stays where it was moved only when the marker could not be taken back
             toggle.checked = rollbackFailed ? isChecked : !isChecked;
+            // it may have worked in part; the first error is the one to show
+            await updateModuleCardDOM(card, modId).catch(() => {});
         } finally {
             labelContainer.classList.remove('switch-busy');
             delete labelContainer.dataset.busy;
@@ -2364,6 +2372,8 @@ function initDelegationAndAttach() {
             catch (err) {
                 showToast(`Error: ${err.message}`);
                 btnSpan.textContent = originalText;
+                // it may have worked in part; the first error is the one to show
+                await updateModuleCardDOM(card, modId).catch(() => {});
             }
             finally {
                 hotBtn.disabled = false;
