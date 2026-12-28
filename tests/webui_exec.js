@@ -21,7 +21,7 @@ function exprs(line) {
 
 const CONST = /^(NM_BIN|MOD_DIR|NM_DATA|NM_STATE_SEP|FILES\.\w+|filter)$/;
 // the whole expression is one shellQuote()/shellNum() call (one level of inner parentheses), not one followed by more
-const SAFE = /^(shellQuote|shellNum)\((?:[^()]|\([^()]*\))*\)$|^\w+\.map\(shellNum\)\.join\(' '\)$|^ruleAddCmd\(r\)$/;
+const SAFE = /^(shellQuote|shellNum)\((?:[^()]|\([^()]*\))*\)$|^(?:\w+|\[\.\.\.(?:\w+|new Set\(\w+\))\])\.map\(shell(?:Num|Quote)\)\.join\(' '\)$|^ruleAddCmd\(r\)$/;
 // ruleAddCmd/ruleDelCmd join arguments they quoted one by one: run below with hostile paths
 const RULE_CMD = /^\s*return `\$\{NM_BIN\} rule (add|del) \$\{a\.join\(' '\)\}`;$/;
 let shellLiterals = 0, inShell = false;
@@ -54,11 +54,24 @@ function extract(name) {
     return src.slice(m.index, i + 1);
 }
 const pick = (re) => { const m = src.match(re); return m ? m[0] : ''; };
+// what the page keeps about the picker, for code that is run without the page: a list that is there, nothing loading, nothing marked
+const STATE = 'let allAppsCache = [{}], appLoadingPromise = null, isMultiSelectMode = false, selectedAppsMap = new Map(), exclusionsLoadId = 0;\n';
+// code with the functions of the page it uses besides those in it and those the caller stands in for (given); a helper
+// may be a function or a const that holds an arrow function, a pattern, a text or a number
+function withHelpers(code, given) {
+    const helpers = new Map([...src.matchAll(/^(?:async )?function (\w+)\(/gm)].map((m) => [m[1], () => extract(m[1])]));
+    for (const m of src.matchAll(/^const (\w+) = (?:(?:async )?(?:\([^)\n]*\)|\w+) =>|[/'"\d])(?:.*;[ \t]*$|[^]*?\n\};?$)/gm)) helpers.set(m[1], () => m[0]);
+    for (let more = true; more;) {
+        more = false;
+        for (const [n, text] of helpers) if (!given.includes(n) && new RegExp(`\\b${n}\\b`).test(code) && !new RegExp(`(?:function|const) ${n}\\b`).test(code)) { code += '\n' + text(); more = true; }
+    }
+    return code;
+}
 const cmds = [];
 const code = [pick(/const shellQuote = .*\n/), pick(/const shellNum = .*\n/), pick(/const uidKey = .*\n/), pick(/const canonicalUid = .*\n/),
     extract('withExclusionList') || '', extract('addExclusion'), extract('removeExclusion')].join('\n');
-const run = new Function('exec', 'readExclusionsJson', 'writeExclusionsJson', 'showToast', 'translate', 'loadExclusions',
-    'renderEmptyState', 'document', 'NM_BIN', code + '\nreturn { addExclusion, removeExclusion,' +
+const given = ['exec', 'readExclusionsJson', 'writeExclusionsJson', 'showToast', 'translate', 'loadExclusions', 'renderEmptyState', 'document', 'NM_BIN'];
+const run = new Function(...given, STATE + withHelpers(code, given) + '\nreturn { addExclusion, removeExclusion,' +
     ' withExclusionList: typeof withExclusionList === "function" ? withExclusionList : (fn) => fn() };');
 const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stderr: '' }; }, async () => [], async () => ({ errno: 0 }),
     () => {}, (k) => k, async () => {}, () => {}, { getElementById: () => ({ children: [] }) }, '/nm');
@@ -298,7 +311,7 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
     // the pull-to-refresh indicator), and the list is rendered once, for the newest search text
     {
         const rendered = [];
-        const far = new Function('renderFilteredApps', 'let filterTimeout;\n' + (src.match(/^let filterResolve.*\n/m) || [''])[0] +
+        const far = new Function('renderFilteredApps', STATE + 'let filterTimeout;\n' + (src.match(/^let filterResolve.*\n/m) || [''])[0] +
             extract('filterAndRender') + '\nreturn filterAndRender;')((t) => rendered.push(t));
         let done = false;
         const refresh = far('a').then(() => { done = true; });
@@ -333,8 +346,8 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         const cards = [];
         const load = new Function('document', 'readUiState', 'requestAnimationFrame', 'buildExclusionCard', 'renderEmptyState',
             'renderTextState', 'showToast', 'translate',
-            'let exclusionsLoadId = 0;\n' + pick(/const uidKey = .*\n/) + extract('parseExclusionsJson') + '\n' + extract('loadExclusions') +
-            '\nreturn loadExclusions;')(
+            STATE + withHelpers(extract('parseExclusionsJson') + '\n' + extract('loadExclusions'),
+                ['readUiState', 'buildExclusionCard', 'renderEmptyState', 'renderTextState', 'showToast', 'translate']) + '\nreturn loadExclusions;')(
             { getElementById: () => ({ replaceChildren() {}, classList: { add() {} } }), createDocumentFragment: () => ({ appendChild() {} }) },
             async () => ({ uids: '[10123]', exclusions: '[{"uid":"010123","label":"Bank","pkg":"p.bank"}]' }),
             (f) => f(), (uid, app) => { cards.push({ uid, app }); return {}; }, () => {}, () => {}, () => {}, (k) => k);
@@ -470,6 +483,821 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         if (pickLocale('ar-dz', 'de-DE') !== 'ar-dz') fail(`saved ar-dz starts as ${pickLocale('ar-dz', 'de-DE')}`);
         if (pickLocale(null, 'de-DE') !== 'de') fail(`browser de-DE starts as ${pickLocale(null, 'de-DE')}`);
         if (pickLocale(null, undefined) !== 'en') fail(`no saved or browser locale starts as ${pickLocale(null, undefined)}`);
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // The app picker and the exclusion list, as the user sees them: the real index.html and index.js in a small stand-in
+    // for the page, every command run by sh in a folder of its own, and each row looks at what is excluded in the driver
+    // (nm uid list), saved in the file, shown as a card and said in a message. The clock is the page's own: a timer runs
+    // when nothing else is left to do, so no row waits and none depends on the speed of the machine.
+    {
+        const vm = require('vm');
+        const webroot = path.dirname(path.resolve(process.argv[2]));
+        const T = fs.mkdtempSync(path.join(os.tmpdir(), 'nm-picker-'));
+        const at = (...p) => path.join(T, ...p);
+        const FILE = at('adb/nomount/.exclusion_list.json');
+        fs.mkdirSync(at('adb/modules/nomount/bin'), { recursive: true });
+        fs.mkdirSync(at('bin'));
+
+        // nm: a uid that is there already is refused with EEXIST, one that is not there with ENOENT; nm goes on with the
+        // next uid, names the first errno and ends with 1; a uid it cannot parse refuses the whole call before the first.
+        // nm.refuse holds uids the driver has no memory for, nm.dead stands for a driver that was unloaded
+        fs.writeFileSync(at('adb/modules/nomount/bin/nm'), `#!/bin/sh
+D=$T/driver; rc=0; err=
+echo "$*" >> "$T/nm.log"
+if [ -e "$T/nm.dead" ]; then
+    [ "$1 $2" = "uid list" ] && printf '[\\n\\n]\\n'
+    echo "nm: no NoMount driver answered: errno 19" >&2; exit 1
+fi
+holds() { while read -r x; do [ "$x" = "$2" ] && return 0; done < "$1"; return 1; }
+refuse() { rc=1; [ -n "$err" ] || err=$1; }
+case "$1 $2" in
+"uid add"|"uid del")
+    op=$2; shift 2
+    [ $# -gt 0 ] || { echo "nm: no uid given" >&2; exit 1; }
+    for u; do case $u in ''|*[!0-9]*) echo "nm: invalid uid value" >&2; exit 1 ;; esac; done
+    for u; do
+        if [ $op = add ]; then
+            if holds "$D" "$u"; then refuse 17; elif holds "$T/nm.refuse" "$u"; then refuse 12; else echo "$u" >> "$D"; fi
+        elif holds "$D" "$u"; then
+            while read -r x; do [ "$x" = "$u" ] || echo "$x"; done < "$D" > "$D.new"; mv "$D.new" "$D"
+        else refuse 2; fi
+    done ;;
+"uid list") sep=; echo "["; while read -r x; do printf '%s  %s' "$sep" "$x"; sep=',
+'; done < "$D"; printf '\\n]\\n' ;;
+"uid clear") : > "$D" ;;
+"uid block_isolated") echo 0 ;;
+"module list") echo '{"mods":[]}' ;;
+"version ") echo test ;;
+esac
+[ $rc = 0 ] || echo "nm: the driver refused the request: errno $err" >&2
+exit $rc
+`, { mode: 0o755 });
+
+        // pm (PackageManagerShellCommand.runListPackages): one filter, matched anywhere in the name, more names are ignored;
+        // without --user the uids of all users in one line; a user that does not exist has no packages and is no error; an
+        // option it does not know and a --user without a number are refused on stdout. Options behind the name are ignored.
+        // "packages" holds lines "user package uid"; pm.mode is how it fails
+        fs.writeFileSync(at('bin/pm'), `#!/bin/sh
+echo "$*" >> "$T/pm.log"
+read -r mode < "$T/pm.mode"
+case $mode in
+gone) echo "pm: inaccessible or not found" >&2; exit 127 ;;
+stopped) echo "cmd: Can't find service: package" >&2; exit 20 ;;
+silent) exit 0 ;;
+esac
+if [ "$1 $2" = "list users" ]; then
+    echo "Users:"; while read -r u name; do printf '\\tUserInfo{%s:%s:c13} running\\n' "$u" "$name"; done < "$T/users"; exit 0
+fi
+[ "$1 $2" = "list packages" ] || exit 1
+shift 2
+show= user=all
+bad() { echo "Error: $1"; exit 255; }
+while [ $# -gt 0 ]; do
+    case $1 in
+    -U) [ $mode = old ] && bad "Unknown option: -U"; show=1 ;;
+    --user)
+        [ $# -gt 1 ] || bad 'java.lang.IllegalArgumentException: Argument expected after "--user"'
+        user=$2; shift
+        case $user in all) ;; current|cur) user=0 ;; ''|*[!0-9]*) bad "java.lang.IllegalArgumentException: Bad user number: $user" ;; esac ;;
+    --) shift; break ;;
+    -a|-l|-u) ;;
+    -*) bad "Unknown option: $1" ;;
+    *) break ;;
+    esac
+    shift
+done
+seen=" "
+while read -r u p id; do
+    case $p in *"\${1-}"*) ;; *) continue ;; esac
+    if [ "$user" = all ]; then
+        case $seen in *" $p "*) continue ;; esac
+        seen="$seen$p "; id=
+        while read -r u2 p2 id2; do [ "$p2" = "$p" ] && id=$id\${id:+,}$id2; done < "$T/packages"
+    elif [ "$u" != "$user" ]; then continue; fi
+    [ $mode = cut ] && id=
+    if [ -z "$show" ]; then echo "package:$p"; elif [ $mode = nouid ]; then echo "package:$p"; else echo "package:$p uid:$id"; fi
+done < "$T/packages"
+exit 0
+`, { mode: 0o755 });
+        fs.writeFileSync(at('bin/cmd'), '#!/bin/sh\n[ "$1" = package ] && { shift; exec pm "$@"; }\nexit 20\n', { mode: 0o755 });
+
+        // --- the page
+        const camel = (s) => s.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+        class Node {
+            constructor(tag) {
+                this.tagName = tag.toUpperCase(); this.children = []; this.parentElement = null; this.attrs = {}; this.text = null;
+                this.dataset = new Proxy({}, { set: (o, k, v) => { o[k] = String(v); return true; } });
+                this.className = ''; this.listeners = {}; this.id = ''; this.checked = false; this.scrollTop = 0;
+                this.style = Object.defineProperties({}, { setProperty: { value(k, v) { this[k] = v; } }, removeProperty: { value(k) { delete this[k]; } } });
+                const all = () => this.className.split(/\s+/).filter(Boolean), put = (a) => { this.className = [...new Set(a)].join(' '); };
+                this.classList = { contains: (c) => all().includes(c), add: (...c) => put([...all(), ...c]), remove: (...c) => put(all().filter((x) => !c.includes(x))),
+                    toggle: (c, on = !all().includes(c)) => { put(on ? [...all(), c] : all().filter((x) => x !== c)); return on; } };
+                if (tag === 'input') { this.value = ''; this.placeholder = ''; }
+            }
+            get childNodes() { return this.children; }
+            get lastChild() { return this.children[this.children.length - 1] || null; }
+            get textContent() { return this.text !== null ? this.text : this.children.map((c) => c.textContent).join(''); }
+            set textContent(v) { this.replaceChildren(); this.text = String(v); }
+            get innerHTML() { return ''; }
+            set innerHTML(v) { this.replaceChildren(); }
+            setAttribute(k, v) {
+                this.attrs[k] = String(v);
+                if (k === 'id' || k === 'placeholder') this[k] = String(v);
+                else if (k === 'class') this.className = String(v);
+                else if (k.startsWith('data-')) this.dataset[camel(k.slice(5))] = v;
+            }
+            getAttribute(k) { return this.attrs[k] ?? null; }
+            hasAttribute(k) { return k in this.attrs; }
+            appendChild(c) {
+                if (c.tagName === '#FRAG') { for (const x of [...c.children]) this.appendChild(x); return c; }
+                c.remove(); c.parentElement = this; this.text = null; this.children.push(c); return c;
+            }
+            append(...n) { n.forEach((c) => this.appendChild(c)); }
+            replaceChildren(...n) { for (const c of this.children) c.parentElement = null; this.children = []; this.text = null; this.append(...n); }
+            remove() { if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter((c) => c !== this); this.parentElement = null; } }
+            get isConnected() { let n = this; while (n.parentElement) n = n.parentElement; return n.tagName === '#DOCUMENT'; }
+            contains(n) { for (; n; n = n.parentElement) if (n === this) return true; return false; }
+            is(sel) {
+                const m = sel.match(/^([\w-]*)((?:[#.][\w-]+|\[[\w-]+(?:="[^"]*")?\])*)$/);
+                if (!m) throw new Error(`the page stand-in does not know the selector ${sel}`);
+                return (!m[1] || m[1].toUpperCase() === this.tagName) && (m[2].match(/[#.][\w-]+|\[[^\]]+\]/g) || []).every((p) => {
+                    if (p[0] === '#') return this.id === p.slice(1);
+                    if (p[0] === '.') return this.classList.contains(p.slice(1));
+                    const [, k, v] = p.match(/^\[([\w-]+)(?:="([^"]*)")?\]$/), d = k.startsWith('data-') && camel(k.slice(5));
+                    const has = d ? d in this.dataset : k in this.attrs;
+                    return has && (v === undefined || (d ? this.dataset[d] : this.attrs[k]) === v);
+                });
+            }
+            matches(sel) {
+                return sel.split(',').some((one) => {
+                    const p = one.trim().split(/\s+/);
+                    if (!this.is(p.pop())) return false;
+                    let a = this.parentElement;
+                    for (; p.length; a = a.parentElement) { while (a && !a.is(p[p.length - 1])) a = a.parentElement; if (!a) return false; p.pop(); }
+                    return true;
+                });
+            }
+            closest(sel) { for (let n = this; n && n.tagName !== '#DOCUMENT'; n = n.parentElement) if (n.matches(sel)) return n; return null; }
+            all() { return this.children.flatMap((c) => [c, ...c.all()]); }
+            querySelectorAll(sel) { return this.all().filter((n) => n.matches(sel)); }
+            querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+            addEventListener(t, f) { (this.listeners[t] ||= []).push(f); }
+            removeEventListener(t, f) { this.listeners[t] = (this.listeners[t] || []).filter((x) => x !== f); }
+            fire(type, more) {
+                const e = { type, target: this, cancelable: true, preventDefault() {}, stopPropagation() { e.stop = true; }, ...more };
+                for (let n = this; n && !e.stop; n = n.parentElement) {
+                    e.currentTarget = n;
+                    if (n['on' + type]) n['on' + type](e);
+                    for (const f of n.listeners[type] || []) f(e);
+                }
+            }
+            focus() {} blur() {} setPointerCapture() {}
+        }
+        function parse(html) {
+            const root = new Node('html');
+            let cur = root;
+            for (const m of html.replace(/<!--[\s\S]*?-->|<!DOCTYPE[^>]*>/gi, '').matchAll(/<(\/?)([\w-]+)([^>]*?)(\/?)>|([^<]+)/g)) {
+                if (m[5]) { if (m[5].trim() && !cur.children.length) cur.text = m[5].trim(); continue; }
+                if (m[2] === 'html') continue;
+                if (m[1]) { const n = cur.closest(m[2]); if (n && n.parentElement) cur = n.parentElement; continue; }
+                const n = new Node(m[2]);
+                for (const a of m[3].matchAll(/([\w-]+)(?:="([^"]*)")?/g)) n.setAttribute(a[1], a[2] ?? '');
+                cur.appendChild(n);
+                if (!m[4] && !/^(meta|link|input|img|br)$/.test(m[2])) cur = n;
+            }
+            return root;
+        }
+        const html = fs.readFileSync(path.join(webroot, 'index.html'), 'utf8');
+        const script = new vm.Script(src, { filename: 'index.js' });
+        // every promise that can go on has gone on
+        const settled = () => new Promise((r) => setImmediate(r));
+
+        // the phone: packages are lines [user, package, uid] as pm knows them now, saved is the exclusion file (a string is
+        // written as it is), driver the uids excluded now
+        const readLines = (f) => (fs.existsSync(at(f)) ? fs.readFileSync(at(f), 'utf8').split('\n').filter(Boolean) : []);
+        const phone = {
+            install: (packages) => fs.writeFileSync(at('packages'), packages.map((p) => `${p.join(' ')}\n`).join('')),
+            pm: (mode) => fs.writeFileSync(at('pm.mode'), `${mode}\n`),
+            refuse: (...uids) => fs.writeFileSync(at('nm.refuse'), uids.map((u) => `${u}\n`).join('')),
+            dead: () => fs.writeFileSync(at('nm.dead'), ''),
+            full: () => fs.writeFileSync(at('bin/base64'), '#!/bin/sh\nprintf half\nexit 1\n', { mode: 0o755 }),
+            driver: () => readLines('driver').sort(),
+            text: () => (fs.existsSync(FILE) ? fs.readFileSync(FILE, 'utf8') : null),
+            saved: () => JSON.parse(phone.text() ?? '[]'),
+            reset({ packages = [], users = [[0, 'Owner'], [10, 'Work']], saved = null, driver = [] } = {}) {
+                for (const f of ['nm.log', 'pm.log', 'nm.dead', 'bin/base64', 'pwned', 'adb/nomount']) fs.rmSync(at(f), { recursive: true, force: true });
+                fs.mkdirSync(at('adb/nomount'));
+                fs.writeFileSync(at('users'), users.map((u) => `${u.join(' ')}\n`).join(''));
+                fs.writeFileSync(at('driver'), driver.map((u) => `${u}\n`).join(''));
+                phone.install(packages); phone.pm('ok'); phone.refuse();
+                if (saved !== null) fs.writeFileSync(FILE, typeof saved === 'string' ? saved : JSON.stringify(saved));
+            },
+        };
+
+        // the answers to commands that are not about apps and exclusions (home page, modules, theme): each runs once
+        const others = new Map();
+
+        // list: what the manager tells the page, [user, package, uid, label, system]; it may be older than what pm says.
+        // legacy: a manager without ksu.pm(), which names an app once for each user that has it, but knows only the uid of the
+        // last of them; late: whose list is empty until lateFor(ms) have passed
+        function openPage({ list, store = {}, legacy = false, late = false }) {
+            const root = parse(html), document = new Node('#document'), timers = [], stack = [{ s: null }], onWindow = {};
+            let now = 1.7e12, seq = 0;
+            const born = now;
+            let ready = late ? Infinity : 0; // an older manager answers with an empty list until it has read the apps
+            const page = { list, store, toasts: [], left: Infinity };
+            const later = (fn, ms = 0, ...a) => { timers.push({ at: now + Math.max(0, Number(ms) || 0), id: ++seq, fn: () => fn(...a) }); return seq; };
+            const cancel = (id) => { const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); };
+            document.appendChild(root); root.clientHeight = 800;
+            Object.assign(document, { documentElement: root, body: root.querySelector('body'), createElement: (t) => new Node(t), createDocumentFragment: () => new Node('#frag'),
+                createTextNode: (t) => { const n = new Node('#text'); n.text = String(t); return n; }, getElementById: (id) => document.all().find((n) => n.id === id) || null });
+            // the manager runs a command while the page stands still and hands the result over later, in the order of the
+            // commands; after `left` of them the page is closed: nothing runs and nothing answers any more
+            const exec = (cmd, _options, key) => {
+                if (page.left-- <= 0) return;
+                let r = others.get(cmd);
+                if (!r) r = spawnSync('sh', ['-c', cmd.split('/data/adb').join(at('adb'))], { encoding: 'utf8', cwd: T, env: { ...process.env, T, PATH: `${at('bin')}:${process.env.PATH}` } });
+                if (!/uid|exclusion|\bpm\b|package/.test(cmd)) others.set(cmd, r);
+                now += 5;
+                later(() => ctx[key]?.(r.status, r.stdout.replace(/\n$/, ''), r.stderr.replace(/\n$/, '')), 1);
+            };
+            const entries = (n) => page.list.filter((a) => a[1] === n).map(([userId, packageName, uid, appLabel, isSystem]) => ({ packageName, appLabel, uid, userId, isSystem: !!isSystem }));
+            const info = (json, one) => JSON.stringify(JSON.parse(json).flatMap((n) => {
+                const e = entries(n);
+                if (!e.length) return [{ packageName: n, error: 'Package not found or inaccessible' }];
+                return one ? [{ ...e[e.length - 1], userId: undefined }] : e.sort((a, b) => a.uid - b.uid);
+            }));
+            const eachUser = () => page.list.map((a) => a[1]).sort(), names = () => JSON.stringify([...new Set(eachUser())]);
+            const history = { replaceState: (s) => { stack[stack.length - 1] = { s }; }, pushState: (s) => stack.push({ s }), back: () => history.go(-1),
+                go: (n) => later(() => { while (n++ < 0 && stack.length > 1) stack.pop(); for (const f of onWindow.popstate || []) f({ state: stack[stack.length - 1].s }); }, 1) };
+            class PageDate extends Date { constructor(...a) { if (a.length) super(...a); else super(now); } static now() { return now; } }
+            const ctx = vm.createContext({
+                document, history, console: { log() {}, warn() {}, error() {} }, setTimeout: later, clearTimeout: cancel, btoa, atob, Intl, Date: PageDate,
+                performance: { now: () => now - born }, navigator: { language: 'en-US' }, Node, HTMLElement: Node, HTMLImageElement: Node, customElements: { define() {} },
+                innerHeight: 800, IntersectionObserver: class { observe() {} disconnect() {} }, requestAnimationFrame: (f) => later(() => f(now - born), 16), cancelAnimationFrame: cancel,
+                matchMedia: () => ({ matches: false, addEventListener() {} }), getComputedStyle: () => ({ getPropertyValue: () => '' }),
+                localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); }, removeItem: (k) => { delete store[k]; } },
+                fetch: async (u) => { const f = path.join(webroot, u); return { ok: fs.existsSync(f), json: async () => JSON.parse(fs.readFileSync(f, 'utf8')) }; },
+                addEventListener: (t, f) => (onWindow[t] ||= []).push(f),
+                ksu: { exec, toast: (t) => page.toasts.push(String(t)),
+                    listPackages: () => (now < ready ? '[]' : js(eachUser())), getPackagesInfo: (j) => info(j, true),
+                    ...(legacy ? {} : { pm: () => ({ listPackages: names, getPackagesInfo: (j) => info(j, false) }) }) },
+            });
+            ctx.window = ctx.globalThis = ctx;
+            // the next timer that is due before `end`; false when there is none
+            page.step = async (end = Infinity) => {
+                await settled();
+                timers.sort((a, b) => a.at - b.at || a.id - b.id);
+                if (!timers.length || timers[0].at > end) return false;
+                const t = timers.shift();
+                now = Math.max(now, t.at);
+                t.fn();
+                await settled();
+                return true;
+            };
+            page.wait = async (ms) => { const end = now + ms; while (await page.step(end)); now = Math.max(now, end); };
+            page.idle = async () => { const end = now + 60000; while (await page.step()) if (now > end) throw new Error('the page never comes to rest'); };
+            page.until = async (done, what) => { while (!done()) if (!await page.step()) throw new Error(`${what} never happened`); };
+            page.$ = (s) => document.querySelector(s);
+            page.$$ = (s) => document.querySelectorAll(s);
+            page.start = async () => {
+                script.runInContext(ctx);
+                for (const f of document.listeners.DOMContentLoaded || []) f();
+                await page.idle();
+                page.$$('.nav-item').find((n) => n.dataset.target === 'view-exclusions').fire('click');
+                await page.idle();
+                return page;
+            };
+            // what the user does
+            page.lateFor = (ms) => { ready = now + ms; };
+            page.back = () => history.back();
+            page.press = (sel) => page.$(sel).fire('click');
+            page.picker = async () => { page.press('#fab-add-exclusion'); await page.idle(); };
+            page.type = (text) => { const i = page.$('#app-search-input'); i.value = text; i.fire('input'); };
+            page.rows = () => page.$$('#app-list-container .app-item');
+            page.names = () => page.rows().map((n) => n.dataset.pkg);
+            page.row = (pkg, user = 0) => {
+                const n = page.rows().find((r) => r.dataset.pkg === pkg && Math.floor(Number(r.dataset.uid) / 100000) === user);
+                if (!n) throw new Error(`${pkg} of user ${user} is not in the picker: ${page.names()}`);
+                return n;
+            };
+            page.tap = (...a) => { const n = page.row(...a); n.fire('touchstart', { touches: [{ pageY: 0 }] }); n.fire('touchend'); n.fire('click'); };
+            page.hold = async (...a) => { const n = page.row(...a); n.fire('touchstart', { touches: [{ pageY: 0 }] }); await page.wait(520); n.fire('touchend'); };
+            page.pull = async (list = '#app-list-container') => {
+                const c = page.$(list);
+                c.fire('touchstart', { touches: [{ pageY: 10 }] }); c.fire('touchmove', { touches: [{ pageY: 400 }] }); c.fire('touchend');
+                await page.idle();
+            };
+            page.marked = () => page.$$('#app-list-container .app-item.selected').map((n) => `${n.dataset.pkg}@${Math.floor(Number(n.dataset.uid) / 100000)}`).sort();
+            page.marking = () => page.$('#modal-fab-action').classList.contains('mode-check');
+            page.cards = () => page.$$('#exclusions-list .setting-item').map((n) => n.dataset.uid).sort();
+            page.card = (uid) => page.$$('#exclusions-list .setting-item').find((n) => n.dataset.uid === uid);
+            page.del = (uid) => page.card(uid).querySelector('.btn-delete').fire('click');
+            // one app, and several by a long press on the first
+            page.add = async (...a) => { await page.picker(); page.toasts.length = 0; page.tap(...a); await page.idle(); };
+            page.mark = async (first, ...more) => { await page.picker(); page.toasts.length = 0; await page.hold(...first); for (const a of more) page.tap(...a); };
+            page.addAll = async (...apps) => { await page.mark(...apps); page.press('#modal-fab-action'); await page.idle(); };
+            page.manual = async (text) => {
+                await page.picker(); page.toasts.length = 0;
+                page.press('#modal-fab-action'); await page.idle();
+                page.$('#manual-uid-input').value = text; page.press('#btn-confirm-uid'); await page.idle();
+            };
+            return page.start();
+        }
+
+        const js = JSON.stringify;
+        const row = async (name, body) => { try { await body((got, want, what) => { if (js(got) !== js(want)) throw new Error(`${what}: ${js(got)}, want ${js(want)}`); }); } catch (e) { fail(`${name}: ${e.message}`); } };
+        const need = (ok, what) => { if (!ok) throw new Error(what); };
+        const uidOf = (pkg) => phone.saved().filter((a) => a.pkg === pkg).map((a) => String(a.uid)).sort();
+        const says = (page, key) => page.toasts.some((t) => t.includes(en[key]));
+        // the app is excluded and the page says so: neither "failed" nor "error", but something
+        const saysDone = (page) => need(page.toasts.length && !says(page, 'blocked_saved') && !page.toasts.some((t) => /fail|error/i.test(t)), `the page says ${js(page.toasts)}`);
+        const count = (log, uid) => readLines(log).filter((l) => l.startsWith('uid add ')).join(' ').split(' ').filter((w) => w === uid).length;
+
+        // names that a search for p.bank finds as well stand before and after it
+        const LIST = [[0, 'a.p.bank', 10231, 'Abank'], [0, 'pxbank', 10232, 'Xbank'], [0, 'p.bank', 10234, 'Bank'], [0, 'p.bank.beta', 10235, 'Beta'], [0, 'p.two', 10222, 'Two'], [0, 'p.three', 10333, 'Three'],
+            [10, 'p.bank', 1010234, 'Bank'], [10, 'p.bank.beta', 1010235, 'Beta'], [10, 'p.two', 1010222, 'Two']];
+        const now = (list) => list.map(([user, pkg, uid]) => [user, pkg, uid]);
+        // Bank was removed and installed again in both users, the uids it had belong to an app that is new
+        const LATER = now(LIST).map(([u, p, id]) => [u, p, p === 'p.bank' ? id + 67 : id]).concat([[0, 'p.new', 10234], [10, 'p.new', 1010234]]);
+        const OLD = [{ uid: '010100', label: 'Older', pkg: 'p.older', note: 'x' }, { uid: '10101', label: 'Größer "1"', pkg: 'p.old' }];
+
+        try {
+            // --- an app that was installed again has another uid than the list of the page and that of the manager say
+            const stale = {
+                'page still open': async () => { const p = await openPage({ list: LIST }); await p.picker(); p.press('#btn-close-modal'); await p.idle(); phone.install(LATER); return p; },
+                'app list stored by an earlier visit': async () => { const q = await openPage({ list: LIST }); await q.picker(); phone.install(LATER); return openPage({ list: LIST, store: q.store }); },
+                'app list pulled to refresh': async () => { const p = await openPage({ list: LIST }); await p.picker(); phone.install(LATER); await p.pull(); p.press('#btn-close-modal'); await p.idle(); return p; },
+                'manager without ksu.pm': async () => { const p = await openPage({ list: LIST, legacy: true }); await p.picker(); p.press('#btn-close-modal'); await p.idle(); phone.install(LATER); return p; },
+            };
+            for (const [name, open] of Object.entries(stale)) await row(`app installed again, ${name}: the uid it has now is excluded, saved and shown`, async (want) => {
+                phone.reset({ packages: now(LIST) });
+                const p = await open();
+                await p.add('p.bank');
+                want(phone.driver(), ['10301'], 'excluded in the driver');
+                want(uidOf('p.bank'), ['10301'], 'saved for the app');
+                want(p.cards(), ['10301'], 'cards');
+                saysDone(p);
+            });
+            await row('app installed again: the message names the uid it has now', async () => {
+                phone.reset({ packages: now(LIST) });
+                const p = await stale['page still open']();
+                await p.add('p.bank');
+                need(p.toasts.some((t) => t.includes('10301')) && !p.toasts.some((t) => t.includes('10234')), `the page says ${js(p.toasts)}`);
+            });
+            await row('app installed again, several marked: each is excluded by the uid it has now', async (want) => {
+                phone.reset({ packages: now(LIST) });
+                const p = await stale['page still open']();
+                await p.addAll(['p.two'], ['p.bank'], ['p.three']);
+                want(phone.driver(), ['10222', '10301', '10333'], 'excluded in the driver');
+                want(phone.saved().map((a) => [a.pkg, String(a.uid)]).sort(), [['p.bank', '10301'], ['p.three', '10333'], ['p.two', '10222']], 'saved');
+                want(p.cards(), ['10222', '10301', '10333'], 'cards');
+                saysDone(p);
+            });
+            await row('app installed again in a work profile: the uid of that user is excluded', async (want) => {
+                phone.reset({ packages: now(LIST) });
+                const p = await stale['page still open']();
+                await p.add('p.bank', 10);
+                want(phone.driver(), ['1010301'], 'excluded in the driver');
+                want(uidOf('p.bank'), ['1010301'], 'saved for the app');
+            });
+            await row('app installed again, marked for both users: each user gets its own uid', async (want) => {
+                phone.reset({ packages: now(LIST) });
+                const p = await stale['page still open']();
+                await p.addAll(['p.bank', 0], ['p.bank', 10]);
+                want(phone.driver(), ['10301', '1010301'].sort(), 'excluded in the driver');
+                want(uidOf('p.bank'), ['10301', '1010301'].sort(), 'saved for the app');
+            });
+            for (const several of [false, true]) await row(`app installed again that is saved with its old uid, ${several ? 'several marked' : 'one tapped'}: the new uid is added, the old entry stays as it is`, async (want) => {
+                const old = { uid: '10234', label: 'Bank', pkg: 'p.bank' };
+                phone.reset({ packages: now(LIST), saved: [old], driver: ['10234'] });
+                const p = await stale['page still open']();
+                await (several ? p.addAll(['p.bank'], ['p.two']) : p.add('p.bank'));
+                need(phone.driver().includes('10301'), `excluded in the driver: ${phone.driver()}`);
+                want(phone.saved()[0], old, 'entry that was there');
+                want(uidOf('p.bank'), ['10234', '10301'], 'saved for the app');
+            });
+
+            // --- no answer about the uid: the one of the list, as it always was
+            const lost = { gone: 'no pm', stopped: 'package service not running', silent: 'empty answer', old: 'pm without -U', nouid: 'answer without a uid', cut: 'answer cut off before the uid' };
+            for (const [mode, name] of Object.entries(lost)) await row(`uid not told (${name}): the uid of the list is excluded`, async (want) => {
+                phone.reset({ packages: now(LIST) });
+                const p = await openPage({ list: LIST });
+                phone.pm(mode);
+                await p.add('p.bank');
+                saysDone(p);
+                await p.addAll(['p.two'], ['p.bank', 10]);
+                saysDone(p);
+                want(phone.driver(), ['10222', '10234', '1010234'].sort(), 'excluded in the driver');
+                want(p.cards(), phone.driver(), 'cards');
+                want(phone.saved().map((a) => String(a.uid)).sort(), phone.driver(), 'saved');
+            });
+            await row('app that is gone for this user: the uid of the list is excluded, not that of a longer name or another user', async (want) => {
+                phone.reset({ packages: now(LIST).filter(([u, p]) => !(u === 0 && p === 'p.bank')) });
+                const p = await openPage({ list: LIST });
+                await p.add('p.bank');
+                await p.addAll(['p.three'], ['p.two']);
+                want(phone.driver(), ['10222', '10234', '10333'], 'excluded in the driver');
+            });
+            await row('package name with shell characters: nothing of it is run', async (want) => {
+                const evil = "p.x';touch pwned;'$(touch pwned)`touch pwned`";
+                phone.reset({ packages: now(LIST) });
+                const p = await openPage({ list: LIST.concat([[0, evil, 10666, 'Evil'], [0, '--user', 10667, 'Option']]) });
+                await p.add(evil);
+                await p.addAll([evil], ['--user']);
+                want(fs.existsSync(at('pwned')), false, 'command in the name was run');
+                want(phone.driver(), ['10666', '10667'], 'excluded in the driver');
+            });
+            await row('thirty marked apps of two users: all excluded with their own uid, without a pm call for each', async (want) => {
+                const many = [0, 10].flatMap((u) => Array.from({ length: 300 }, (_, i) => [u, `m.app${String(i).padStart(3, '0')}`, u * 100000 + 11000 + i, `App ${String(i).padStart(3, '0')} ${u}`]));
+                phone.reset({ packages: now(many) });
+                const p = await openPage({ list: many });
+                await p.picker();
+                want(p.rows().length, 25, 'rows drawn at first out of 600');
+                const marked = many.filter(([, n]) => /^m\.app0(0\d|1[0-4])$/.test(n));
+                p.type('app 00'); await p.idle();
+                await p.hold(marked[0][1], marked[0][0]);
+                for (const [u, n] of marked.slice(1).filter(([, n]) => n < 'm.app010')) p.tap(n, u);
+                p.type('app 01'); await p.idle();
+                for (const [u, n] of marked.filter(([, n]) => n >= 'm.app010')) p.tap(n, u);
+                const before = readLines('pm.log').length;
+                p.press('#modal-fab-action'); await p.idle();
+                want(phone.driver(), marked.map((a) => String(a[2])).sort(), 'excluded in the driver');
+                need(readLines('pm.log').length - before < 15, `${readLines('pm.log').length - before} calls of pm for 30 apps`);
+                need(p.toasts.some((t) => /\b30\b/.test(t)), `the page says ${js(p.toasts)}`);
+            });
+
+            // --- a uid typed by hand has no package
+            for (const [typed, uid] of [['10999', '10999'], ['010234', '10234'], ['1010999', '1010999'], ['4294967294', '4294967294'], ['4294967295', '4294967295'], ['4294967296', null], ['10999; touch pwned', null], ['', null]])
+                await row(`uid typed by hand (${typed || 'nothing'}): ${uid ? `${uid} is excluded and saved` : 'refused, nothing is excluded or saved'}`, async (want) => {
+                    phone.reset({ packages: LATER });
+                    const p = await openPage({ list: LIST });
+                    await p.manual(typed);
+                    want(phone.driver(), uid ? [uid] : [], 'excluded in the driver');
+                    want(phone.saved().map((a) => [a.uid, a.pkg]), uid ? [[uid, 'System/Manual']] : [], 'saved');
+                    want(fs.existsSync(at('pwned')), false, 'command in the uid was run');
+                    if (uid) saysDone(p); else want(says(p, 'invalid_uid'), typed !== '', 'message about the uid');
+                });
+
+            // --- marks: two apps with the same uid are two apps
+            const SHARED = LIST.concat([[0, 'p.share.one', 10500, 'Share One'], [0, 'p.share.two', 10500, 'Share Two']]);
+            const shared = async () => { phone.reset({ packages: now(SHARED) }); return openPage({ list: SHARED }); };
+            await row('two apps with the same uid: both stay marked', async (want) => {
+                const p = await shared();
+                await p.mark(['p.share.one'], ['p.share.two']);
+                want(p.marked(), ['p.share.one@0', 'p.share.two@0'], 'marked');
+                want(p.marking(), true, 'multi-select mode');
+            });
+            await row('two apps with the same uid: taking one mark away leaves the other', async (want) => {
+                const p = await shared();
+                await p.mark(['p.share.one'], ['p.share.two']);
+                p.tap('p.share.one');
+                want(p.marked(), ['p.share.two@0'], 'marked');
+                want(p.marking(), true, 'multi-select mode');
+                p.tap('p.share.two');
+                want([p.marked(), p.marking()], [[], false], 'marks and mode after the last mark went');
+            });
+            await row('two apps with the same uid: the list drawn again shows only the mark that was set', async (want) => {
+                const p = await shared();
+                await p.mark(['p.share.one']);
+                p.type('share'); await p.idle();
+                want(p.names(), ['p.share.one', 'p.share.two'], 'found');
+                want(p.marked(), ['p.share.one@0'], 'marked');
+            });
+            const twice = async (want, p, uids, n) => {
+                p.press('#modal-fab-action'); await p.idle();
+                want(phone.driver(), uids, 'excluded in the driver');
+                want(p.cards(), uids, 'cards');
+                want([...new Set(phone.saved().map((a) => String(a.uid)))].sort(), uids, 'uids saved');
+                want(count('nm.log', '10500'), 1, 'times the uid was sent to the driver');
+                saysDone(p);
+                need(p.toasts.some((t) => new RegExp(`\\b${n}\\b`).test(t)), `${n} apps added, the page says ${js(p.toasts)}`);
+            };
+            await row('two apps with the same uid, both added: the uid is sent once, two apps are reported', async (want) => {
+                const p = await shared();
+                await p.mark(['p.share.one'], ['p.share.two']);
+                await twice(want, p, ['10500'], 2);
+                p.del('10500'); await p.idle();
+                want([phone.driver(), phone.saved(), p.cards()], [[], [], []], 'driver, file and cards after its card was deleted');
+            });
+            await row('two apps with the same uid and a third one, all added: both uids are excluded, three apps are reported', async (want) => {
+                const p = await shared();
+                await p.mark(['p.two'], ['p.share.one'], ['p.share.two']);
+                await twice(want, p, ['10222', '10500'], 3);
+            });
+            await row('two marked apps that had the same uid until they were installed again: each is excluded by its own', async (want) => {
+                phone.reset({ packages: now(SHARED).map(([u, p, id]) => [u, p, p === 'p.share.two' ? 10501 : id]) });
+                const p = await openPage({ list: SHARED });
+                await p.addAll(['p.share.one'], ['p.share.two']);
+                want(phone.driver(), ['10500', '10501'], 'excluded in the driver');
+                want([uidOf('p.share.one'), uidOf('p.share.two')], [['10500'], ['10501']], 'saved for the apps');
+                saysDone(p);
+            });
+            await row('two marked apps that have the same uid only since they were installed again: the uid is sent once', async (want) => {
+                phone.reset({ packages: now(SHARED) });
+                const p = await openPage({ list: SHARED.map((a) => (a[1] === 'p.share.two' ? [0, a[1], 10501, a[3]] : a)) });
+                await p.mark(['p.share.one'], ['p.share.two']);
+                await twice(want, p, ['10500'], 2);
+            });
+            await row('the same app of two users: marked, unmarked and excluded on their own', async (want) => {
+                phone.reset({ packages: now(LIST) });
+                const p = await openPage({ list: LIST });
+                await p.mark(['p.bank', 0], ['p.bank', 10], ['p.two', 10]);
+                want(p.marked(), ['p.bank@0', 'p.bank@10', 'p.two@10'], 'marked');
+                p.tap('p.bank', 0);
+                want(p.marked(), ['p.bank@10', 'p.two@10'], 'marked after one mark went');
+                p.press('#modal-fab-action'); await p.idle();
+                want(phone.driver(), ['1010222', '1010234'], 'excluded in the driver');
+            });
+            await row('marks: a search keeps them, also those it hides, and all are added', async (want) => {
+                phone.reset({ packages: now(LIST) });
+                const p = await openPage({ list: LIST });
+                await p.mark(['p.three'], ['p.two']);
+                p.type('two'); await p.idle();
+                want(p.marked(), ['p.two@0'], 'marked in the search');
+                p.type(''); await p.idle();
+                want(p.marked(), ['p.three@0', 'p.two@0'], 'marked after the search');
+                p.type('beta'); await p.idle();
+                p.press('#modal-fab-action'); await p.idle();
+                want(phone.driver(), ['10222', '10333'], 'excluded in the driver');
+                need(p.toasts.some((t) => /\b2\b/.test(t)), `the page says ${js(p.toasts)}`);
+            });
+            await row('marks: the last one that goes, the close button, a tap beside the list and the back key end the mode', async (want) => {
+                phone.reset({ packages: now(LIST) });
+                const p = await openPage({ list: LIST });
+                for (const end of [async () => p.tap('p.two'), async () => p.press('#btn-close-modal'), async () => p.press('#app-selector-modal'), async () => p.back()]) {
+                    await p.mark(['p.two']);
+                    want([p.marked(), p.marking()], [['p.two@0'], true], 'marks and mode');
+                    await end(); await p.idle();
+                    want([p.marked(), p.marking()], [[], false], 'marks and mode afterwards');
+                    if (p.$('#app-selector-modal').classList.contains('active')) { p.press('#btn-close-modal'); await p.idle(); }
+                }
+                await p.add('p.bank');
+                want(phone.driver(), ['10234'], 'excluded by the next single tap');
+            });
+
+            // --- an app the driver has already
+            await row('several marked, one of them excluded already: nothing failed', async (want) => {
+                phone.reset({ packages: now(LIST), saved: [{ uid: '10234', label: 'Bank', pkg: 'p.bank' }], driver: ['10234'] });
+                const p = await openPage({ list: LIST });
+                await p.addAll(['p.bank'], ['p.two']);
+                want(phone.driver(), ['10222', '10234'], 'excluded in the driver');
+                want(phone.saved().map((a) => a.uid), ['10234', '10222'], 'saved');
+                saysDone(p);
+            });
+            await row('several marked, all of them excluded already: nothing failed', async (want) => {
+                phone.reset({ packages: now(LIST), saved: [{ uid: '10234', label: 'Bank', pkg: 'p.bank' }, { uid: '10222', label: 'Two', pkg: 'p.two' }], driver: ['10222', '10234'] });
+                const p = await openPage({ list: LIST });
+                await p.addAll(['p.bank'], ['p.two']);
+                want([phone.driver(), p.cards()], [['10222', '10234'], ['10222', '10234']], 'driver and cards');
+                saysDone(p);
+            });
+            await row('one app that is excluded in the driver but not saved: nothing failed, it is saved', async (want) => {
+                phone.reset({ packages: now(LIST), driver: ['10234'] });
+                const p = await openPage({ list: LIST });
+                await p.add('p.bank');
+                want([phone.driver(), uidOf('p.bank')], [['10234'], ['10234']], 'driver and file');
+                saysDone(p);
+            });
+            await row('apps that are saved but not in the driver are sent to it again', async (want) => {
+                phone.reset({ packages: now(LIST), saved: [{ uid: '10234', label: 'Bank', pkg: 'p.bank' }, { uid: '10222', label: 'Two', pkg: 'p.two' }] });
+                const p = await openPage({ list: LIST });
+                await p.add('p.bank');
+                want(phone.driver(), ['10234'], 'excluded after a single tap');
+                saysDone(p);
+                await p.addAll(['p.two'], ['p.three']);
+                want(phone.driver(), ['10222', '10234', '10333'], 'excluded after several marks');
+                want(phone.saved().map((a) => a.uid), ['10234', '10222', '10333'], 'saved');
+                saysDone(p);
+            });
+            // the uids next to it that hold the same digits are there: only the uid itself counts
+            for (const several of [false, true]) await row(`uid the driver refuses, ${several ? 'several marked and another one there already' : 'one tapped'}: saved, and said to be not active`, async (want) => {
+                phone.reset({ packages: now(LIST), driver: ['1010222', '102220', '10234'] });
+                phone.refuse('10222');
+                const p = await openPage({ list: LIST });
+                await (several ? p.addAll(['p.bank'], ['p.two'], ['p.three']) : p.add('p.two'));
+                need(!phone.driver().includes('10222'), 'the driver took it');
+                want(uidOf('p.two'), ['10222'], 'saved for the app');
+                want(says(p, 'blocked_saved'), true, `"saved, not active" among ${js(p.toasts)}`);
+                if (several) need(phone.driver().includes('10333'), 'the uid after the refused one is not excluded');
+            });
+            await row('uid the driver refuses, several marked and all of them saved before: said to be not active', async (want) => {
+                const had = [{ uid: '10234', label: 'Bank', pkg: 'p.bank' }, { uid: '10222', label: 'Two', pkg: 'p.two' }];
+                phone.reset({ packages: now(LIST), saved: had, driver: ['10234'] });
+                phone.refuse('10222');
+                const p = await openPage({ list: LIST });
+                await p.addAll(['p.bank'], ['p.two']);
+                want([phone.driver(), phone.saved()], [['10234'], had], 'driver and file');
+                want(says(p, 'blocked_saved'), true, `"saved, not active" among ${js(p.toasts)}`);
+            });
+            for (const several of [false, true]) await row(`driver gone while the page is open, ${several ? 'several marked' : 'one tapped'}: saved, and said to be not active`, async (want) => {
+                phone.reset({ packages: now(LIST), saved: OLD });
+                const p = await openPage({ list: LIST });
+                phone.dead();
+                await (several ? p.addAll(['p.bank'], ['p.two']) : p.add('p.bank'));
+                want(phone.saved().map((a) => a.pkg), ['p.older', 'p.old', 'p.bank'].concat(several ? ['p.two'] : []), 'saved');
+                want(says(p, 'blocked_saved'), true, `"saved, not active" among ${js(p.toasts)}`);
+            });
+
+            // --- the file
+            await row('exclusion file: old entries stay as they are, a new one has uid, label and pkg, and service.sh finds every uid', async (want) => {
+                phone.reset({ packages: now(LIST), saved: OLD });
+                const p = await openPage({ list: LIST });
+                await p.add('p.bank');
+                await p.addAll(['p.two'], ['p.two', 10]);
+                want(phone.saved().slice(0, 2), OLD, 'old entries');
+                want(phone.saved().slice(2).map(({ uid, label, pkg }) => ({ uid, label, pkg })), [{ uid: '10234', label: 'Bank', pkg: 'p.bank' }, { uid: '10222', label: 'Two', pkg: 'p.two' }, { uid: '1010222', label: 'Two', pkg: 'p.two' }], 'new entries');
+                want(phone.text().match(/"uid":"[0-9]*"/g), ['010100', '10101', '10234', '10222', '1010222'].map((u) => `"uid":"${u}"`), 'uids as service.sh reads them');
+            });
+            for (const several of [false, true]) await row(`exclusion saved with leading zeros, its app added again ${several ? 'with another one' : 'alone'}: no second entry for the uid`, async (want) => {
+                const old = { uid: '010234', label: 'Bank', pkg: 'p.bank' };
+                phone.reset({ packages: now(LIST), saved: [old] });
+                const p = await openPage({ list: LIST });
+                await (several ? p.addAll(['p.bank'], ['p.two']) : p.add('p.bank'));
+                want(phone.driver(), several ? ['10222', '10234'] : ['10234'], 'excluded in the driver');
+                want(phone.saved().filter((a) => Number(a.uid) === 10234), [old], 'entries for the uid');
+            });
+            for (const [name, text] of [['cut off', '[{"uid":"10101","label":"Old"'], ['empty', ''], ['no list', '{"uid":"10101"}']]) await row(`exclusion file that cannot be read (${name}): adding is an error, the file stays as it is`, async (want) => {
+                phone.reset({ packages: now(LIST), saved: text });
+                const p = await openPage({ list: LIST });
+                await p.add('p.bank');
+                want([says(p, 'error_blocking'), phone.text()], [true, text], 'error for a single tap, file');
+                await p.addAll(['p.two'], ['p.three']);
+                want([says(p, 'error_blocking'), phone.text()], [true, text], 'error for several marks, file');
+            });
+            await row('exclusion file that cannot be written: adding is an error, the file stays as it is', async (want) => {
+                phone.reset({ packages: now(LIST), saved: OLD });
+                const p = await openPage({ list: LIST });
+                phone.full();
+                await p.add('p.bank');
+                want([says(p, 'error_blocking'), phone.saved()], [true, OLD], 'error for a single tap, file');
+                await p.addAll(['p.two'], ['p.three']);
+                want([says(p, 'error_blocking'), phone.saved()], [true, OLD], 'error for several marks, file');
+            });
+            for (const several of [false, true]) await row(`page closed in the middle of adding ${several ? 'several apps' : 'an app'}: no entry is lost, the next page shows the driver and adds it again`, async (want) => {
+                for (let left = 0; left < 12; left++) {
+                    phone.reset({ packages: now(LIST), saved: OLD, driver: ['10100', '10101'] });
+                    const p = await openPage({ list: LIST });
+                    await p.picker();
+                    if (several) { await p.hold('p.bank'); p.tap('p.two'); }
+                    p.left = left;
+                    if (several) p.press('#modal-fab-action'); else p.tap('p.bank');
+                    await p.idle();
+                    want(phone.saved().slice(0, 2), OLD, `old entries, closed after ${left} commands`);
+                    const q = await openPage({ list: LIST });
+                    want(q.cards(), phone.driver(), `cards of the next page, closed after ${left} commands`);
+                    await (several ? q.addAll(['p.bank'], ['p.two']) : q.add('p.bank'));
+                    want(phone.driver(), ['10100', '10101'].concat(several ? ['10222', '10234'] : ['10234']), 'excluded after adding again');
+                    want(phone.saved().map((a) => a.pkg), ['p.older', 'p.old', 'p.bank'].concat(several ? ['p.two'] : []), 'saved after adding again');
+                    if (p.left > 0) return;
+                }
+            });
+
+            // --- two changes in the same moment
+            const HAD = [{ uid: '10101', label: 'Old', pkg: 'p.old' }, { uid: '10102', label: 'Other', pkg: 'p.other' }];
+            const reset = () => phone.reset({ packages: now(LIST), saved: HAD, driver: ['10101', '10102'] });
+            const twoSaved = async () => { reset(); return openPage({ list: LIST }); };
+            const again = async (p) => { reset(); await p.pull('.page-container'); need(p.cards().join() === '10101,10102', `cards at the start: ${p.cards()}`); };
+            const same = (want, p, uids, when) => want([phone.driver(), phone.saved().map((a) => String(a.uid)).sort(), p.cards()], [uids, uids, uids], `driver, file and cards ${when}`);
+            for (const several of [false, true]) await row(`exclusion deleted while ${several ? 'several apps are' : 'an app is'} added: it does not come back`, async (want) => {
+                // in every moment between the tap and the end
+                const p = await twoSaved();
+                for (let moment = 0, over = false; !over; moment++) {
+                    await again(p);
+                    await p.picker();
+                    if (several) { await p.hold('p.bank'); p.tap('p.two'); p.press('#modal-fab-action'); } else p.tap('p.bank');
+                    for (let i = 0; i < moment && !over; i++) over = !await p.step();
+                    p.del('10101'); await p.idle();
+                    same(want, p, ['10102'].concat(several ? ['10222'] : [], '10234'), `after a delete ${moment} steps into the add`);
+                }
+            });
+            await row('uids cleared while several apps are added: none of them comes back', async (want) => {
+                // the add was asked for first: it is done first, whatever it has to look up
+                const p = await twoSaved();
+                for (let moment = 0, over = false; !over; moment++) {
+                    await again(p);
+                    await p.picker(); await p.hold('p.bank'); p.tap('p.two'); p.press('#modal-fab-action');
+                    for (let i = 0; i < moment && !over; i++) over = !await p.step();
+                    p.press('#btn-clear-uids-only'); await p.idle();
+                    same(want, p, [], `after a clear ${moment} steps into the add`);
+                }
+            });
+            await row('app added while an exclusion is deleted: both are done', async (want) => {
+                const p = await twoSaved();
+                for (let moment = 0, over = false; !over; moment++) {
+                    await again(p);
+                    p.del('10101');
+                    for (let i = 0; i < moment && !over; i++) over = !await p.step();
+                    p.press('#fab-add-exclusion');
+                    await p.until(() => p.rows().length, 'the list of apps');
+                    p.tap('p.bank'); await p.idle();
+                    same(want, p, ['10102', '10234'], `after an add ${moment} steps into the delete`);
+                }
+            });
+            await row('two apps added one right after the other: both are excluded, saved and shown', async (want) => {
+                const p = await twoSaved();
+                await p.picker(); p.tap('p.bank');
+                p.press('#fab-add-exclusion'); await p.until(() => p.rows().length, 'the list of apps'); p.tap('p.two');
+                await p.idle();
+                same(want, p, ['10101', '10102', '10222', '10234'], 'after both');
+            });
+            await row('two exclusions deleted at once: both are gone and the empty list says so', async (want) => {
+                const p = await twoSaved();
+                p.del('10101'); p.del('10102'); await p.idle();
+                same(want, p, [], 'after both');
+                need(p.$('#exclusions-list').textContent.includes(en.no_exclusions_yet), `the list shows ${js(p.$('#exclusions-list').textContent)}`);
+            });
+            await row('exclusion whose delete cannot be saved: an error, its card stays and can be used', async (want) => {
+                const p = await twoSaved();
+                phone.full(); p.toasts.length = 0;
+                p.del('10101'); await p.idle();
+                want(says(p, 'error_unblocking'), true, `an error among ${js(p.toasts)}`);
+                same(want, p, ['10101', '10102'], 'after the failed delete');
+                const { opacity, pointerEvents } = p.card('10101').style;
+                need(opacity !== '0.5' && pointerEvents !== 'none', 'the card stays switched off');
+                fs.rmSync(at('bin/base64'));
+                p.del('10101'); await p.idle();
+                same(want, p, ['10102'], 'after the second delete');
+            });
+
+            // --- the search field
+            const LONG = LIST.concat(Array.from({ length: 450 }, (_, i) => [0, `z.filler${i}`, 12000 + i, `Filler ${i}`]));
+            const loading = { 'older manager whose list comes late': { list: LIST, legacy: true, late: true }, 'list of several hundred apps': { list: LONG } };
+            for (const [name, options] of Object.entries(loading)) {
+                const open = async () => {
+                    phone.reset({ packages: now(options.list) });
+                    const p = await openPage(options);
+                    if (options.late) p.lateFor(1200);
+                    p.press('#fab-add-exclusion'); await settled();
+                    need(!p.rows().length, 'the list is there at once');
+                    return p;
+                };
+                await row(`text typed while the apps load (${name}): the list is drawn with it`, async (want) => {
+                    const p = await open();
+                    p.type('Two'); await p.idle();
+                    want(p.$('#app-search-input').value, 'Two', 'text in the field');
+                    want([...new Set(p.names())], ['p.two'], 'apps shown');
+                });
+                await row(`text typed and taken back while the apps load (${name}): the whole list is drawn`, async (want) => {
+                    const p = await open();
+                    p.type('Two'); p.type(''); await p.idle();
+                    want(p.rows().length, Math.min(25, options.list.length), 'rows');
+                });
+                await row(`picker closed while the apps load and opened again (${name}): the whole list and an empty field`, async (want) => {
+                    const p = await open();
+                    p.type('Two'); p.press('#btn-close-modal'); await p.wait(300);
+                    p.press('#fab-add-exclusion'); await p.idle();
+                    want([p.$('#app-search-input').value, p.rows().length], ['', Math.min(25, options.list.length)], 'text in the field and rows');
+                });
+            }
+            const early = { 'text typed': (p) => p.type('Two'), 'system apps switched on': (p) => { const sw = p.$('#switch-system-apps input'); sw.checked = true; sw.fire('change'); } };
+            for (const [name, act] of Object.entries(early)) await row(`${name} while the apps load: the picker does not say that there are none`, async () => {
+                phone.reset({ packages: now(LIST) });
+                const p = await openPage({ list: LIST, legacy: true, late: true });
+                p.lateFor(1200);
+                p.press('#fab-add-exclusion'); await settled();
+                act(p);
+                while (!p.rows().length) {
+                    need(!p.$('#app-list-container').textContent.includes(en.no_apps_found), `"${en.no_apps_found}" is shown before the list is there`);
+                    if (!await p.step()) throw new Error('the list never comes');
+                }
+            });
+            await row('search after the list is there: name or package, in any case, and the next visit starts empty', async (want) => {
+                phone.reset({ packages: now(LIST) });
+                const p = await openPage({ list: LIST });
+                await p.picker();
+                p.type('tHr'); await p.idle();
+                want(p.names(), ['p.three'], 'found by name');
+                p.type('BANK.B'); await p.idle();
+                want(p.names(), ['p.bank.beta', 'p.bank.beta'], 'found by package');
+                p.type('nothing like it'); await p.idle();
+                want([p.names(), p.$('#app-list-container').textContent.includes(en.no_apps_found)], [[], true], 'found nothing and says so');
+                p.press('#btn-close-modal'); await p.idle(); await p.picker();
+                want([p.$('#app-search-input').value, p.rows().length], ['', LIST.length], 'text in the field and rows on the next visit');
+            });
+            await row('system apps switch and pull to refresh keep the search text; a new app is in the list after the pull', async (want) => {
+                const list = LIST.concat([[0, 'p.two.system', 1001, 'Two System', true]]);
+                phone.reset({ packages: now(list) });
+                const p = await openPage({ list });
+                await p.picker();
+                p.type('two'); await p.idle();
+                want([...new Set(p.names())], ['p.two'], 'without system apps');
+                const sw = p.$('#switch-system-apps input');
+                sw.checked = true; sw.fire('change'); await p.idle();
+                want([...new Set(p.names())], ['p.two', 'p.two.system'], 'with system apps');
+                p.list = list.concat([[0, 'p.two.new', 10777, 'Two New']]); phone.install(now(p.list));
+                await p.pull();
+                want([...new Set(p.names())].sort(), ['p.two', 'p.two.new', 'p.two.system'], 'after the pull');
+            });
+
+            // --- a text of the page is in every language file ("loading" and "save_failed" are known to be missing)
+            for (const f of fs.readdirSync(path.join(webroot, 'locales'))) {
+                const loc = JSON.parse(fs.readFileSync(path.join(webroot, 'locales', f), 'utf8'));
+                const missing = Object.keys(en).filter((k) => !loc[k] && !['loading', 'save_failed'].includes(k));
+                if (missing.length) fail(`texts missing from locales/${f}: ${missing.join(' ')}`);
+            }
+        } finally { fs.rmSync(T, { recursive: true, force: true }); }
     }
     process.exit(failures ? 1 : 0);
 })().catch((e) => { console.log('FAIL ' + e.stack); process.exit(1); });
