@@ -2,8 +2,13 @@
 MODDIR=${0%/*}
 . "$MODDIR/common.sh"
 
+# left by a boot that ended inside set_desc
+rm -f "$PROP_FILE".tmp*
+
 if [ -f "$BOOT_SEMAPHORE" ]; then
     rm -f "$BOOT_SEMAPHORE"
+    # a power cut from here on is no bootloop
+    sync
     klog "boot completed safely."
 fi
 

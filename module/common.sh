@@ -22,17 +22,28 @@ try() {
     return 1
 }
 
+# puts $1 into the description. Not sed -i: BusyBox 1.36 does not notice a full disk there and leaves an empty file,
+# so the new text is read back before the rename (cp -p keeps owner and mode, boot-completed.sh clears a leftover)
+set_desc() {
+    local new tmp="$PROP_FILE.tmp$$"
+    new=$(sed "s|^description=.*|description=$1|" "$PROP_FILE") && cp -p "$PROP_FILE" "$tmp" &&
+        printf '%s\n' "$new" > "$tmp" && [ "$(cat "$tmp")" = "$new" ] && mv -f "$tmp" "$PROP_FILE" || rm -f "$tmp"
+}
+
 # ends NoMount's start for this boot: the reason goes into the description, the boot semaphore is cleared.
 # The next boot tries again (a kernel without the driver is a per-boot state).
 stop_boot() {
-    sed -i "s|^description=.*|description=[$1] \\\\n$BASE_DESC|" "$PROP_FILE"
+    set_desc "[$1] \\\\n$BASE_DESC"
     rm -f "$BOOT_SEMAPHORE"
+    # bootloop_check synced the semaphore: a power cut must not bring it back
+    sync
 }
 
 # Safe mode: as stop_boot, and every later boot skips NoMount until the WebUI switch, a reinstall or removing
 # $NOMOUNT_DATA/disable clears it
 disable_module() {
-    touch "$NOMOUNT_DATA/disable"
+    # no room for a new file (full /data): the semaphore becomes the flag
+    touch "$NOMOUNT_DATA/disable" || mv -f "$BOOT_SEMAPHORE" "$NOMOUNT_DATA/disable"
     stop_boot "$1"
 }
 
@@ -111,6 +122,8 @@ bootloop_check() {
     else
         klog "NoMount module boot log started"
         echo "$current" > "$BOOT_SEMAPHORE"
+        # on the disk before the driver is loaded: a panic loses what is only in memory
+        sync
     fi
 
     _lock_release

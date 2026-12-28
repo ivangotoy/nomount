@@ -519,6 +519,173 @@ run_script post-fs-data.sh; rc=$?
 if [ "$rc" -eq 0 ] && [ ! -e "$D/disable" ]; then ok "post-fs-data.sh: leftover mkdir-lock dirs of the previous version do not block boot"
 else bad "post-fs-data.sh with leftover lock dirs (rc=$rc)"; cat "$W/script.out"; fi
 
+# --- KernelSU's soft restart (ksud soft-reboot) with the real scripts, the real nm and a fake driver that stays loaded: Android
+# starts again on the same kernel. The order is ksud's: emulated-soft-reboot.d and emulated-soft-reboot.sh (NoMount's first, then
+# those of the enabled modules, together up to 5 seconds), Android stops, post-fs-data.d, updated modules moved into place,
+# modules marked for removal deleted, post-fs-data.sh, metamount.sh, Android starts, service.sh, boot-completed.sh. A stage
+# whose script is not there is passed over. The modules inject into etc, a folder every host has.
+SCC=$(command -v cc || command -v gcc || command -v clang || true)
+KS="$W/ksu"; KM="$KS/modules"; KD="$W/ksu-driver"; KNM="$W/ksu-nm"
+if [ -n "$SCC" ] && [ -d /etc ] && "$SCC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main -DNM_DEFAULT_TARGETS='"etc"' -c "$R/userspace/src/nm.c" -o "$W/ksu-nm.o" 2> "$W/ksu-cc.out" &&
+   "$SCC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$W/ksu-nm.o" -o "$KNM" 2>> "$W/ksu-cc.out"; then
+    kto=; have timeout && kto="timeout 30"
+    ks_nm() { NM_FAKE_STATE="$KD" "$KNM" "$@"; }
+    # a script as ksud runs it: from its own folder, with NoMount's nm on PATH (first here: a PC may have another nm)
+    ks_run() { (cd "${1%/*}" && KSU=true KSU_MODULE=nomount NM_FAKE_STATE="$KD" NOMOUNT_MODULES_DIR="$KM" MODULE_DIR="$KM" PATH="$KS/bin:$PATH" $kto sh "$1") >> "$W/script.out" 2>&1; }
+    ks_common() { for s in "$KS/$1.d"/*; do [ ! -f "$s" ] || ks_run "$s"; done; }
+    # KRC is the exit status of NoMount's own script, 0 when there is none
+    ks_scripts() {
+        KRC=0; [ ! -f "$KM/nomount/$1" ] || { ks_run "$KM/nomount/$1"; KRC=$?; }
+        for s in "$KM"/*; do
+            case $s in */nomount) continue ;; esac
+            [ ! -f "$s/$1" ] || [ -e "$s/disable" ] || [ -e "$s/remove" ] || ks_run "$s/$1"
+        done
+    }
+    ks_soft_stage() { ks_common emulated-soft-reboot; ks_scripts emulated-soft-reboot.sh; }
+    ks_modules() {
+        for m in "$KS/modules_update"/*; do
+            [ -d "$m" ] || continue
+            t="$KM/${m##*/}"; off=; [ ! -e "$t/disable" ] || off=1
+            rm -rf "$t"; mv "$m" "$t"; [ -z "$off" ] || : > "$t/disable"
+        done
+        for m in "$KM"/*; do [ ! -e "$m/remove" ] || rm -rf "$m"; done
+    }
+    ks_mount() { ks_common post-fs-data; ks_modules; ks_scripts post-fs-data.sh; ks_run "$KM/nomount/metamount.sh"; }
+    ks_android() { ks_common service; ks_scripts service.sh; ks_scripts boot-completed.sh; }
+    ks_boot() { ks_mount; ks_android; }
+    ks_soft() { ks_soft_stage; ks_mount; ks_android; }
+    ks_module() { mkdir -p "$1/etc"; echo "id=${1##*/}" > "$1/module.prop"; }
+    # what a uid finds at a path: stock (no rule, or the uid is excluded), the text of the injected file, hidden
+    # (whiteout), or missing (a rule whose file is gone hides the stock file)
+    ks_sees() {
+        r=$(ks_nm uid list | tr -d ' ,'); [ "$1" -lt 90000 ] || [ "$(ks_nm uid block_isolated)" != 1 ] || { echo stock; return; }
+        printf '%s\n' "$r" | grep -qx "$1" && { echo stock; return; }
+        ks_nm rule list | grep -qxF "$2 (whiteout)" && { echo hidden; return; }
+        r=$(ks_nm rule list | sed -n "s|^$2 -> ||p"); [ -n "$r" ] || { echo stock; return; }
+        cat "$r" 2>/dev/null || echo missing
+    }
+    ks_show() { cat "$W/script.out"; echo "rules:"; ks_nm rule list; echo "uids: $(ks_nm uid list | tr -d ' \n') isolated: $(ks_nm uid block_isolated) data: $(ls -A "$D" | tr '\n' ' ')"; }
+    # a new phone: no rules, the modules keep, gone, off and upd, uid 10123 excluded, isolated apps blocked
+    ks_new() {
+        reset_state; rm -rf "$KS" "$KD"; mkdir -p "$KM" "$KS/modules_update" "$KS/post-fs-data.d" "$KS/bin" "$KD"; : > "$W/script.out"
+        cp -R "$M" "$KM/nomount"; cp "$KNM" "$KM/nomount/bin/nm"; cp "$KNM" "$KS/bin/nm"
+        for m in keep gone off upd; do ks_module "$KM/$m"; echo "$m" > "$KM/$m/etc/nm-soft-$m"; done
+        echo upd > "$KM/upd/etc/nm-soft-dropped"
+        printf '%s' '[{"uid":"10123","label":"A","pkg":"p.a"}]' > "$D/.exclusion_list.json"; : > "$D/.block_isolated_uids"
+    }
+    # row name, what came, what is wanted
+    ks_is() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: wanted '$3', came '$2'"; ks_show; fi; }
+    E=/etc/nm-soft
+
+    # one start, then a soft restart with every pending change
+    ks_new; echo 'nm rule add /etc/nm-soft-early "$0"' > "$KS/post-fs-data.d/early.sh"; echo 'nm rule add /etc/nm-soft-late "$0"' > "$KM/keep/post-fs-data.sh"
+    echo 'nm rule add /etc/nm-soft-own "${0%/*}/own"' > "$KM/keep/service.sh"; echo own > "$KM/keep/own"
+    { echo 'nm rule add /etc/nm-soft-gone-own "${0%/*}/module.prop"'; echo 'nm rule add --whiteout /etc/nm-soft-gone-hides'; } > "$KM/gone/service.sh"
+    echo 'nm rule add /etc/nm-soft-once "$0"' > "$KS/post-fs-data.d/once.sh"
+    ks_boot
+    own() { [ "$(ks_sees 0 $E-early)" = 'nm rule add /etc/nm-soft-early "$0"' ] && [ "$(ks_sees 0 $E-late)" = 'nm rule add /etc/nm-soft-late "$0"' ] && [ "$(ks_sees 0 $E-own)" = own ]; }
+    got="$(ks_sees 0 $E-keep) $(ks_sees 0 $E-gone) $(ks_sees 0 $E-off) $(ks_sees 0 $E-upd) $(ks_sees 0 $E-dropped) $(ks_sees 0 $E-gone-own)"
+    ks_is "ordinary boot: the files of every enabled module are injected" "$got" "keep gone off upd upd id=gone"
+    if own; then ok "ordinary boot: rules set by post-fs-data.d and by a module's own scripts stay"; else bad "ordinary boot: rules set by post-fs-data.d and by a module's own scripts stay"; ks_show; fi
+    if [ "$(ks_sees 10123 $E-keep) $(ks_sees 99001 $E-keep) $(ks_sees 10124 $E-keep)" = "stock stock keep" ] && [ ! -e "$D/.booting" ] && [ ! -e "$D/disable" ]; then
+        ok "ordinary boot: exclusions and the isolated block are set, the boot marker is gone"
+    else bad "ordinary boot: exclusions and the isolated block are set, the boot marker is gone"; ks_show; fi
+    ks_is "ordinary boot: a file hidden by a module's own script is hidden, a rule of a second post-fs-data.d script is set" "$(ks_sees 0 $E-gone-hides) $(ks_sees 0 $E-once)" "hidden $(cat "$KS/post-fs-data.d/once.sh")"
+    : > "$KM/gone/remove"; : > "$KM/off/disable"; rm -f "$KS/post-fs-data.d/once.sh"
+    ks_module "$KS/modules_update/upd"; echo upd2 > "$KS/modules_update/upd/etc/nm-soft-upd"; echo added > "$KS/modules_update/upd/etc/nm-soft-added"
+    ks_module "$KS/modules_update/fresh"; echo fresh > "$KS/modules_update/fresh/etc/nm-soft-fresh"
+    ks_soft_stage; ks_mount
+    hidden="$(ks_sees 10123 $E-keep) $(ks_sees 99001 $E-keep)"; marker=$(cat "$D/.booting" 2>/dev/null)
+    ks_android
+    ks_is "soft restart: the file of a removed module is stock again" "$(ks_sees 0 $E-gone)" "stock"
+    ks_is "soft restart: a rule the service.sh of a removed module had added is gone" "$(ks_sees 0 $E-gone-own)" "stock"
+    ks_is "soft restart: a file the service.sh of a removed module had hidden is stock again" "$(ks_sees 0 $E-gone-hides)" "stock"
+    ks_is "soft restart: the rule of a post-fs-data.d script that was deleted is gone" "$(ks_sees 0 $E-once)" "stock"
+    ks_is "soft restart: a module that was switched off is not active" "$(ks_sees 0 $E-off)" "stock"
+    ks_is "soft restart: an updated module shows its new files, a file it no longer has is stock" "$(ks_sees 0 $E-upd) $(ks_sees 0 $E-added) $(ks_sees 0 $E-dropped)" "upd2 added stock"
+    ks_is "soft restart: a module that stays and a newly installed one are injected" "$(ks_sees 0 $E-keep) $(ks_sees 0 $E-fresh)" "keep fresh"
+    if own; then ok "soft restart: rules set by post-fs-data.d and by a module's own scripts are there again"; else bad "soft restart: rules set by post-fs-data.d and by a module's own scripts are there again"; ks_show; fi
+    ks_is "soft restart: an excluded and an isolated app see no injected file before service.sh runs" "$hidden" "stock stock"
+    ks_is "soft restart: exclusions and the isolated block are there afterwards" "$(ks_sees 10123 $E-keep) $(ks_sees 99001 $E-keep) $(ks_sees 10124 $E-keep)" "stock stock keep"
+    if [ "$marker" = "$(cat /proc/sys/kernel/random/boot_id)" ] && [ ! -e "$D/.booting" ] && [ ! -e "$D/disable" ]; then ok "soft restart: the boot marker holds this boot until Android has started, no Safe Mode"
+    else bad "soft restart: the boot marker holds this boot until Android has started, no Safe Mode: '$marker'"; ks_show; fi
+
+    # a second one, with nothing left to change but what happened since the first
+    : > "$KM/fresh/skip_mount"; rm -f "$KM/off/disable"; ks_soft
+    ks_is "soft restart: a module set to skip mount after an earlier soft restart is not active" "$(ks_sees 0 $E-fresh)" "stock"
+    ks_is "soft restart: a module switched on again is injected" "$(ks_sees 0 $E-off)" "off"
+
+    # Safe Mode, switched on while the driver is loaded with rules, and off again
+    ks_new; ks_boot; : > "$D/disable"; : > "$L"; ks_soft
+    ks_is "soft restart with Safe Mode on: no module is injected" "$(ks_nm rule list)" ""
+    if [ -e "$D/disable" ] && [ ! -e "$D/.booting" ]; then ok "soft restart with Safe Mode on: Safe Mode stays on, no boot marker"; else bad "soft restart with Safe Mode on: Safe Mode stays on, no boot marker"; ks_show; fi
+    rm -f "$D/disable"; ks_soft
+    ks_is "soft restart after Safe Mode is switched off: modules and exclusions are back" "$(ks_sees 0 $E-keep) $(ks_sees 0 $E-gone) $(ks_sees 10123 $E-keep)" "keep gone stock"
+
+    # an ordinary boot in Safe Mode with a driver built into the kernel: NoMount injects nothing and leaves alone what others set
+    ks_new; : > "$D/disable"; echo 'nm rule add /etc/nm-soft-early "$0"' > "$KS/post-fs-data.d/early.sh"; ks_boot
+    ks_is "ordinary boot with Safe Mode on: a rule set by post-fs-data.d stays, no module is injected" "$(ks_nm rule list)" "$E-early -> $KS/post-fs-data.d/early.sh"
+
+    # a driver that takes its time to clear: nothing may still be clearing when the modules are injected
+    ks_new; ks_boot; export NM_FAKE_CLEAR_SLOW=1; ks_soft_stage; ks_mount; : > "$KD/go"
+    n=0; while [ -e "$KD/clearing" ] && [ "$n" -lt 5 ]; do sleep 1; n=$((n + 1)); done
+    unset NM_FAKE_CLEAR_SLOW; ks_android
+    ks_is "soft restart with a driver that is slow to clear: the modules stay injected" "$(ks_sees 0 $E-keep) $(ks_sees 0 $E-off) $(ks_sees 0 $E-upd)" "keep off upd"
+
+    # the first start has not ended yet: the marker is there and names this boot
+    ks_new; ks_mount; m1=$(cat "$D/.booting"); ks_soft
+    if [ -n "$m1" ] && [ ! -e "$D/disable" ] && [ ! -e "$D/.booting" ] && [ "$(ks_sees 0 $E-keep)" = keep ]; then ok "soft restart before Android had started: no bootloop, modules are injected"
+    else bad "soft restart before Android had started: no bootloop, modules are injected"; ks_show; fi
+    # the phone dies in the soft restart: the next boot finds a marker of another boot id and turns Safe Mode on
+    ks_soft_stage; ks_mount; rm -rf "$KD"; mkdir "$KD"; [ ! -s "$D/.booting" ] || echo other-boot > "$D/.booting"
+    ks_mount
+    if [ -e "$D/disable" ] && [ -z "$(ks_nm rule list)" ]; then ok "a boot after a soft restart that never ended turns Safe Mode on"; else bad "a boot after a soft restart that never ended turns Safe Mode on"; ks_show; fi
+
+    # two at once: whichever comes last starts from the pending changes and injects all
+    ks_new; ks_boot; : > "$KM/gone/disable"
+    (ks_soft_stage; ks_mount) & ks_soft_stage; ks_mount; wait; ks_android
+    got="$(ks_sees 0 $E-keep) $(ks_sees 0 $E-off) $(ks_sees 0 $E-upd)"
+    if [ "$got" = "keep off upd" ] && [ ! -e "$D/disable" ]; then ok "two soft restarts at once: every enabled module is injected"; else bad "two soft restarts at once: every enabled module is injected: $got"; ks_show; fi
+    ks_is "two soft restarts at once: a module that was switched off is not active" "$(ks_sees 0 $E-gone)" "stock"
+
+    # the stage before Android stops: it ends well and in its 5 seconds, also without a driver and while NoMount's locks are held
+    ks_stage_time() { t0=$(date +%s); ks_soft_stage; t=$(($(date +%s) - t0)); }
+    ks_new; : > "$L"; export NM_FAKE_ABSENT=1; ks_stage_time
+    if [ "$KRC" -eq 0 ] && [ "$t" -le 5 ] && [ ! -e "$D/disable" ] && [ ! -e "$D/.booting" ]; then ok "soft restart without a driver: the stage before Android stops ends well within its 5 seconds"
+    else bad "soft restart without a driver: the stage before Android stops ends well within its 5 seconds: status $KRC after $t s"; ks_show; fi
+    ks_mount; ks_android
+    if [ ! -e "$D/disable" ] && [ ! -e "$D/.booting" ] && grep -q '^lkmloader ' "$L"; then ok "soft restart without a driver: the driver is tried again, no Safe Mode"
+    else bad "soft restart without a driver: the driver is tried again, no Safe Mode"; cat "$L"; ks_show; fi
+    : > "$D/disable"; : > "$L"; ks_soft; unset NM_FAKE_ABSENT
+    if [ "$KRC" -eq 0 ] && ! grep -qE '^(lkmloader|rmmod)' "$L" && [ -e "$D/disable" ]; then ok "soft restart with Safe Mode on and no driver: none is loaded"
+    else bad "soft restart with Safe Mode on and no driver: none is loaded (status $KRC)"; cat "$L" "$W/script.out"; fi
+    ks_new; ks_boot
+    exec 6>> "$D/.boot.flock" 7>> "$D/.lkm.flock" 8>> "$D/.inject.flock"
+    "$KNM" --try-lock <&6 && "$KNM" --try-lock <&7 && "$KNM" --try-lock <&8; rc=$?
+    if [ "$rc" -eq 0 ]; then
+        ks_stage_time 6>&- 7>&- 8>&-
+        [ "$t" -le 5 ] && ok "soft restart while NoMount's locks are held: the stage before Android stops ends within its 5 seconds" || { bad "soft restart while NoMount's locks are held: the stage before Android stops ends within its 5 seconds: it took $t s"; cat "$W/script.out"; }
+    else skp "soft restart while NoMount's locks are held (no file locks here)"; fi
+    exec 6>&- 7>&- 8>&-
+else
+    if [ -n "$SCC" ] && [ -d /etc ]; then bad "nm.c with the soft restart's fake driver does not build"; cat "$W/ksu-cc.out"; else skp "soft restart (no C compiler or no /etc)"; fi
+fi
+# what the release build puts into the zip: its two lines that copy and pack module/, on a copy of the tree's module/
+if have bash && have zip && have python3 && grep -q 'cp -a module "\$M"' "$C" && grep -q 'zip .*"\$OUT/module.zip" \.)' "$C"; then
+    Z="$W/pack"; mkdir -p "$Z/tree" "$Z/out"; cp -Rp "$R/module" "$Z/tree/module"
+    { printf 'set -euo pipefail\nM=$1/module-build W=$1/webui-build OUT=$1/out; cd "$1/tree"\n'; grep 'cp -a module "\$M"' "$C"; grep 'zip .*"\$OUT/module.zip" \.)' "$C"; } > "$Z/pack.sh"
+    bash "$Z/pack.sh" "$Z" > "$Z/log" 2>&1
+    python3 -I -c 'import sys, zipfile
+for i in zipfile.ZipFile(sys.argv[1]).infolist(): print("%o" % (i.external_attr >> 16), i.filename)' "$Z/out/module.zip" 2>> "$Z/log" | grep '\.sh$' > "$Z/list"
+    mode=$(sed -n 's/ metamount\.sh$//p' "$Z/list")
+    if [ -n "$mode" ] && grep -qx "$mode post-fs-data.sh" "$Z/list" && grep -qx "$mode service.sh" "$Z/list" && [ -z "$(grep -v "^$mode " "$Z/list")" ] &&
+       [ "$(wc -l < "$Z/list")" -eq "$(ls "$R"/module/*.sh | wc -l)" ]; then ok "release zip: every script of module/ is in it, all with one mode"
+    else bad "release zip: every script of module/ is in it, all with one mode"; cat "$Z/list" "$Z/log"; fi
+    [ -n "$mode" ] && grep -qx "$mode emulated-soft-reboot.sh" "$Z/list" && ok "release zip: KernelSU's soft restart script is in it with the mode of the other boot scripts" ||
+        { bad "release zip: KernelSU's soft restart script is in it with the mode of the other boot scripts"; cat "$Z/list" "$Z/log"; }
+else skp "release zip of the boot scripts (bash, zip, python3 or the pack lines missing)"
+fi
+
 # --- driver install (customize.sh) and the boot fallback; ksud stub: KSUD_OK=<path part that loads>, KSUD_EXISTS=1
 K="$W/ksud-bin"; mkdir -p "$K"
 cat > "$K/ksud" <<'EOF2'
@@ -809,6 +976,150 @@ for race in KSUD_RACE LKM_RACE; do
 done
 rm -f "$M/lkm/nomount.ko"
 
+# --- the installer's root manager and its last words (customize.sh)
+unset KSUD_OK KSUD_EXISTS KSUD_RACE KSUD_KMI UNAME_R INST_ARCH INST_KO
+# which manager runs the installer: APatch exports APATCH=true and no KSU, KernelSU and its forks export KSU=true, and each
+# appends its own bin folder to PATH. nm belongs into the bin folder of the manager that runs. /data/adb of the installer
+# points into the test folder. inst_as <places of ksud and apd> [VAR=value ...]; a place is ksu or ap (the manager's bin
+# folder), ksud or apd (a folder on PATH); NoMount is built in, so no driver is loaded
+A="$W/adb"
+inst_as() {
+    rm -rf "$A" "$W/as-path" "$W/as"; mkdir -p "$A/ksu" "$A/ap" "$W/as-path" "$W/as/bin" "$W/as/lkm"
+    for place in $1; do
+        case $place in ksu) f="$A/ksu/bin/ksud" ;; ap) f="$A/ap/bin/apd" ;; *) f="$W/as-path/$place" ;; esac
+        mkdir -p "${f%/*}"; printf '#!/bin/sh\n[ "$1" = -h ] && { echo "  module    Manage modules"; exit 0; }\nexit 1\n' > "$f"; chmod +x "$f"
+    done
+    shift
+    [ -z "${AS_OLD_LINK:-}" ] || { mkdir -p "$AS_OLD_LINK"; ln -s /nonexistent/nm "$AS_OLD_LINK/nm"; }
+    cp "$K/uname" "$W/as-path/"; cp "$M/bin/nm" "$W/as/bin/nm-arm64"; cp "$M/lkm/lkmloader" "$W/as/bin/lkmloader-arm64"
+    sed "s|/data/adb|$A|g" "$R/module/common.sh" > "$W/as/common.sh"
+    sed "s|/data/adb|$A|g" "$R/module/customize.sh" > "$W/as-customize.sh"
+    : > "$W/proc-modules"
+    (unset KSU APATCH NOMOUNT_ROOT_BIN_DIR NOMOUNT_OLD_MODPATH
+     env "$@" PATH="${AS_STUB:+$AS_STUB:}$W/as-path:$PATH" MODPATH="$W/as" ARCH=arm64 NOMOUNT_PROC_MODULES="$W/proc-modules" \
+        sh -c 'ui_print() { echo "$*"; }; set_perm() { :; }; abort() { echo "ABORT: $*"; exit 1; }; . "$1"' sh "$W/as-customize.sh") > "$W/inst.out" 2>&1
+}
+nm_linked() { [ "$(readlink "$A/$1/bin/nm" 2>/dev/null)" = "$A/modules/nomount/bin/nm" ]; }
+while IFS='|' read -r name places vars; do
+    reset_state
+    # shellcheck disable=SC2086
+    inst_as "$places" $vars; rc=$?
+    # the manager it names is the one it links for, and the leftover's folder gets no link
+    if [ "$rc" -eq 0 ] && nm_linked ap && [ ! -L "$A/ksu/bin/nm" ] && grep -qxF -- '- Root implementation: APatch' "$W/inst.out" &&
+       ! grep -q 'Root implementation: KernelSU' "$W/inst.out"; then ok "customize.sh: APatch with $name -> nm linked into APatch's bin folder"
+    else bad "customize.sh: APatch with $name -> nm linked into APatch's bin folder (rc=$rc)"; cat "$W/inst.out"; fi
+done <<'EOF2'
+a leftover ksud in KernelSU's folder|ap apd ksu|APATCH=true
+a leftover ksud on PATH|ap apd ksud|APATCH=true
+a leftover ksud in both places and no apd to be found|ksu ksud|APATCH=true APATCH_VER_CODE=11142
+EOF2
+# the manager named by its variable, or by its tool when neither variable is set (ksud first)
+while IFS='|' read -r name places vars want; do
+    reset_state
+    # shellcheck disable=SC2086
+    inst_as "$places" $vars; rc=$?
+    case $want in ksu) other=ap; says=KernelSU ;; ap) other=ksu; says=APatch ;; esac
+    if [ "$rc" -eq 0 ] && nm_linked "$want" && [ ! -L "$A/$other/bin/nm" ] && grep -qxF -- "- Root implementation: $says" "$W/inst.out" &&
+       grep -qxF -- '- Symlink created.' "$W/inst.out"; then ok "customize.sh: $name -> $says, nm linked there only"
+    else bad "customize.sh: $name -> $says, nm linked there only (rc=$rc)"; cat "$W/inst.out"; fi
+done <<'EOF2'
+APatch alone|ap apd|APATCH=true|ap
+APatch, no apd to be found||APATCH=true|ap
+KernelSU alone|ksu ksud|KSU=true|ksu
+KernelSU with a leftover apd in both places|ksu ksud ap apd|KSU=true|ksu
+KernelSU with a leftover apd, no ksud to be found|ap apd|KSU=true|ksu
+a KernelSU fork with a variable of its own and a leftover apd|ksu ksud ap apd|KSU=true KSU_SUKISU=true|ksu
+no variable, ksud and apd on PATH|ksud apd|NONE=|ksu
+no variable, ksud in its folder and apd on PATH|ksu apd|NONE=|ksu
+no variable, only apd on PATH|apd|NONE=|ap
+no variable, only apd in its folder|ap|NONE=|ap
+EOF2
+reset_state; inst_as "" NONE=; rc=$?
+if [ "$rc" -ne 0 ] && grep -qxF 'ABORT: ! Unsupported root env' "$W/inst.out" && [ -f "$W/as/bin/nm-arm64" ] && ! nm_linked ksu && ! nm_linked ap; then
+    ok "customize.sh: no variable and no tool of a manager -> refused, nothing changed"
+else bad "customize.sh: no variable and no tool of a manager (rc=$rc)"; cat "$W/inst.out"; fi
+# a link that an earlier install left is replaced; a link that cannot be made does not stop the install
+for c in "ap APATCH" "ksu KSU"; do
+    d=${c% *}; reset_state; AS_OLD_LINK="$A/$d/bin"; inst_as "$d" "${c#* }=true"; rc=$?; AS_OLD_LINK=
+    if [ "$rc" -eq 0 ] && nm_linked "$d"; then ok "customize.sh: an older nm link in $d/bin is replaced"
+    else bad "customize.sh: an older nm link in $d/bin (rc=$rc)"; cat "$W/inst.out"; fi
+done
+mkdir -p "$W/lnfail"; printf '#!/bin/sh\necho "ln: cannot create link: Read-only file system" >&2\nexit 1\n' > "$W/lnfail/ln"; chmod +x "$W/lnfail/ln"
+reset_state; AS_STUB="$W/lnfail"; inst_as ap APATCH=true; rc=$?; AS_STUB=
+if [ "$rc" -eq 0 ] && grep -qF "! Failed to create 'nm' symlink" "$W/inst.out" && grep -qxF -- '- Installation complete.' "$W/inst.out"; then
+    ok "customize.sh: nm link not made -> said, install goes on"
+else bad "customize.sh: nm link not made (rc=$rc)"; cat "$W/inst.out"; fi
+# an install that took APatch for KernelSU left its link in the other folder: uninstall clears both
+rm -rf "$A"; mkdir -p "$A/ksu/bin" "$A/ap/bin" "$A/nomount"; touch "$A/ksu/bin/ksud" "$A/ap/bin/apd"
+ln -s "$A/modules/nomount/bin/nm" "$A/ksu/bin/nm"; ln -s "$A/modules/nomount/bin/nm" "$A/ap/bin/nm"
+sed "s|/data/adb|$A|g" "$R/module/uninstall.sh" > "$W/as-uninstall.sh"; sh "$W/as-uninstall.sh" > "$W/script.out" 2>&1; rc=$?
+if [ "$rc" -eq 0 ] && [ ! -L "$A/ksu/bin/nm" ] && [ ! -L "$A/ap/bin/nm" ] && [ -e "$A/ksu/bin/ksud" ] && [ -e "$A/ap/bin/apd" ]; then
+    ok "uninstall.sh: nm links of both managers removed, their own tools kept"
+else bad "uninstall.sh: nm links of both managers (rc=$rc)"; cat "$W/script.out"; fi
+
+# what the installer says at its end. A driver runs that this module has no file of (self-built and flashed without a
+# reboot since, or loaded by hand): the next boot has nothing to load, so "ready" is wrong; the install still completes.
+# old_none: the installed module as the manager leaves it until the reboot; old_noko: an installed module without a driver;
+# old_gone: no installed module; old_fallback: as old_none, with a boot fallback of an earlier install, which this one drops
+old_none() { rm -rf "$W/old"; mkdir -p "$W/old"; cp "$R/module/module.prop" "$W/old/"; : > "$W/old/update"; }
+old_noko() { old_module x; rm "$W/old/lkm/nomount.ko"; }
+old_gone() { rm -rf "$W/old"; }
+old_fallback() { old_none; echo OLD > "$D/nomount-fallback.ko"; }
+driver_runs() { echo 'nomount 65536 0 - Live 0x0' > "$W/proc-modules"; }
+# the output as one line, without the frame of a warning box
+said() { tr '\n*' '  ' < "$W/inst.out" | tr -s ' '; }
+# the warning, however it is worded: one sentence says the driver is not this module's, one what is missing after a reboot
+warned() {
+    no="(^|[^a-z])(not|no|without|cannot|unless|until|[a-z]+n't)[^a-z.!]" mod='(this|the) (module|zip)' boot='(reboot|next boot|restart)'
+    said | grep -qiE "$no([^.!]*[^a-z.!])?$mod|$mod[^.!]*$no" && said | grep -qiE "$no([^.!]*[^a-z.!])?$boot|$boot[^.!]*$no"
+}
+I="$W/inst" other=nomount-android14-6.1.ko fits=nomount-android15-6.6.ko
+for c in "old_none $other 23" "old_noko $other 23" "old_none $fits 22" "old_noko $fits 23" "old_gone $other 23" "old_fallback $other 23"; do
+    set -- $c; reset_state; $1; driver_runs
+    (export INST_KO=$2 NM_STUB_VER=$3; inst); rc=$?
+    case $1 in
+        old_none) n="installed module not yet in place" ;; old_gone) n="no installed module" ;;
+        old_fallback) n="old boot fallback left" ;; *) n="installed module without a driver file" ;;
+    esac
+    case $2 in "$other") n="$n, no driver for this kernel in the zip" ;; *) n="$n, the zip's driver is refused" ;; esac
+    if [ "$rc" -eq 0 ] && [ ! -e "$I/lkm/nomount.ko" ] && ! grep -q 'ready for injection' "$W/inst.out" && warned &&
+       ! grep -q '^ABORT' "$W/inst.out"; then ok "customize.sh: foreign driver runs, $n -> warns of the next reboot, not ready"
+    else bad "customize.sh: foreign driver runs, $n -> warns of the next reboot, not ready (rc=$rc)"; cat "$W/inst.out"; fi
+    # everything after the message is still done
+    if [ "$rc" -eq 0 ] && [ -L "$W/root-bin/nm" ] && [ -x "$I/bin/nm" ] && grep -qxF -- '- Installation complete.' "$W/inst.out"; then
+        ok "customize.sh: foreign driver runs, $n -> install completes"
+    else bad "customize.sh: foreign driver runs, $n -> install completes (rc=$rc)"; cat "$W/inst.out"; fi
+done
+set --
+# such an install still leaves safe mode and clears the mark of an unfinished boot
+reset_state; old_none; driver_runs; touch "$D/disable"; echo other-boot > "$D/.booting"
+(export INST_KO=$other; inst); rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$D/disable" ] && [ ! -e "$D/.booting" ]; then ok "customize.sh: foreign driver runs, no driver file -> safe mode and boot mark cleared"
+else bad "customize.sh: foreign driver runs, no driver file, safe mode (rc=$rc)"; cat "$W/inst.out"; fi
+# the ends with a driver for the next boot keep their words and do not warn:
+# <name>|<installed module>|<runs: lkm, builtin or none>|<driver in the zip>|<loader's answer>|<driver version>|<message>
+while IFS='|' read -r name old runs ko loader ver want; do
+    reset_state; case $old in with) old_module OLD ;; *) $old ;; esac
+    if [ "$runs" = lkm ]; then driver_runs; else : > "$W/proc-modules"; fi
+    (export INST_KO="$ko" NM_STUB_VER="$ver"; [ "$runs" != none ] || export NM_STUB_NO_DRIVER=1
+     case $loader in exists) export KSUD_EXISTS=1 ;; ok:*) export KSUD_OK="${loader#ok:}" ;; esac; inst); rc=$?
+    case $want in ABORT*) good=1 ;; *) good=0 ;; esac
+    if [ "$rc" -eq "$good" ] && grep -qF "$want" "$W/inst.out" && ! warned && ! said | grep -qiE 'not (a )?part of this module|not start after' &&
+       { case $want in *ready*) true ;; *) ! grep -q 'ready for injection' "$W/inst.out" ;; esac; }; then ok "customize.sh: $name -> its own message"
+    else bad "customize.sh: $name -> its own message (rc=$rc, want: $want)"; cat "$W/inst.out"; fi
+done <<EOF2
+running driver, none in the zip, file in the installed module|with|lkm|$other|no|23|[OK] System is ready for injection.
+running driver, the zip's refused, file in the installed module|with|lkm|$fits|no|22|[OK] System is ready for injection.
+foreign driver runs, the zip's cannot be tried beside it|old_none|lkm|$fits|exists|23|[OK] Update staged. Reboot to activate the new driver.
+foreign driver too old, the zip's staged|old_none|lkm|$fits|exists|21|[!] A newer driver is staged for the next boot.
+foreign driver too old, none in the zip|old_none|lkm|$other|no|21|ABORT: ! Kernel driver v21 incompatible (v22 required)
+NoMount built in, no installed module|old_none|builtin|$other|no|22|[OK] System is ready for injection.
+NoMount built in and too old|old_none|builtin|$other|no|21|ABORT: ! Built-in driver v21 incompatible (v22 required)
+no driver, the zip's loads|old_none|none|$fits|ok:$fits|23|[OK] System is ready for injection.
+no driver, the zip's refused, the installed one restored|with|none|$fits|ok:lkm/nomount.ko|23|[OK] System is ready for injection.
+no driver, none in the zip, no installed file|old_noko|none|$other|no|23|ABORT: ! Kernel module not detected
+EOF2
+
 # bootloop_check runs twice per boot (metamount.sh and post-fs-data.sh); here boot_id is unreadable
 # and the wall clock ticks between the calls: the fallback is the boot time from /proc/stat
 printf '#!/bin/sh\nn=$(cat "$NM_DATE_FILE" 2>/dev/null || echo 1000); echo $((n + 1)) > "$NM_DATE_FILE"; echo "$n"\n' > "$S/date"
@@ -841,6 +1152,376 @@ reset_state; echo some-boot > "$D/.booting"; touch "$D/dump_rules"
 NM_STUB_NO_DRIVER=1 run_script boot-completed.sh; rc=$?
 if [ "$rc" -eq 0 ] && [ ! -e "$D/.booting" ] && ! grep -q '^rule' "$L" && grep -q '^log .*rules dump aborted' "$L"; then ok "boot-completed.sh: rules dump without a driver is skipped"
 else bad "boot-completed.sh dump without driver (rc=$rc)"; cat "$W/script.out" "$L"; fi
+
+# --- the bootloop guard over several boots: what a panic or a power cut leaves on the disk, and a full disk. $G/ram is
+# /data/adb as the scripts see it, $G/disk what a crash leaves of it: only a sync brings one to the other (f2fs and ext4 do
+# it on their own only up to minutes later). The stand-in ksud, lkmloader and nm keep a copy of the disk of the moment the
+# driver is loaded (crash-driver) and the first module is injected (crash-module); g_crash starts the next boot from it.
+B="$W/guard"; G="$B/phone"; GB="$B/stubs"; G136="$B/oldbox"; mkdir -p "$GB" "$G136"
+g_base='A kernel-level VFS path redirection metamodule for KernelSU and APatch.'
+cat > "$GB/g_disk" <<'EOF'
+#!/bin/sh
+# g_disk: the whole ram; g_disk <file>: its content and name; g_disk <folder>: its names (a file that was synced
+# earlier, also under another name, with its content, else empty); g_disk -crash <copy>: keeps the disk of this moment
+PATH=$G_PATH
+if [ "$1" = -crash ]; then
+    [ -e "$G/$2" ] || { cat "$G/ram/nomount/.booting" > "$G/$2.marker" 2>/dev/null; cp -a "$G/disk" "$G/$2"; }
+    exit 0
+fi
+[ $# -gt 0 ] || { rm -rf "$G/disk"; cp -a "$G/ram" "$G/disk"; exit 0; }
+f=$1; case $f in /*) ;; *) f=$PWD/$f ;; esac; f=${f%/.}; f=${f%/}
+case $f in "$G/ram"|"$G/ram"/*) d=$G/disk${f#"$G/ram"} ;; *) exit 0 ;; esac
+if [ -d "$f" ]; then
+    mkdir -p "$d"
+    for x in "$d"/* "$d"/.[!.]*; do [ ! -e "$x" ] || [ -e "$f/${x##*/}" ] || rm -rf "$x"; done
+    for x in "$f"/* "$f"/.[!.]*; do
+        [ -e "$x" ] || continue
+        set -- $(ls -di "$x"); s=$G/synced/$1; y=$d/${x##*/}
+        if [ -d "$x" ]; then mkdir -p "$y"
+        elif [ -e "$s" ] && cmp -s "$s" "$x"; then cp "$s" "$y"
+        elif [ ! -e "$y" ]; then : > "$y"; fi
+    done
+else
+    mkdir -p "$G/synced" "${d%/*}"; set -- $(ls -di "$f"); cp "$f" "$G/synced/$1"; cp "$f" "$d"
+fi
+EOF
+cat > "$GB/sync" <<'EOF'
+#!/bin/sh
+# sync and fsync as coreutils and busybox have them: no file: everything, -f: the filesystem of the files, else each
+# file or folder; a file that is not there is an error. G_SYNC: fail, missing, slow (until the driver is loaded, at most a second)
+me=${0##*/}; echo "$me $*" >> "$G/syncs"
+case $G_SYNC in
+    missing) echo "sh: $me: not found" >&2; exit 127 ;;
+    fail) echo "$me: I/O error" >&2; exit 1 ;;
+    slow) : > "$G/syncing"; i=0; while [ ! -e "$G/crash-driver" ] && [ "$i" -lt 10 ]; do sleep 0.1; i=$((i + 1)); done ;;
+esac
+fs='' n=0 rc=0
+for a; do case $a in --file-system|-*f*) [ "$me" = fsync ] || fs=1 ;; -*) ;; *) n=$((n + 1)) ;; esac; done
+if [ "$n" -eq 0 ]; then
+    [ "$me" = sync ] || { echo "Usage: fsync [-d] FILE..." >&2; exit 1; }
+    g_disk; exit 0
+fi
+for a; do
+    case $a in -*) continue ;; esac
+    # the scripts' /data is $G/ram here
+    [ -n "$fs" ] && case $a in /data|/data/*) g_disk; continue ;; esac
+    [ -e "$a" ] || { echo "$me: can't open '$a': No such file or directory" >&2; rc=1; continue; }
+    if [ -n "$fs" ]; then g_disk; else g_disk "$a"; fi
+done
+exit "$rc"
+EOF
+cp "$GB/sync" "$GB/fsync"
+cat > "$GB/dd" <<'EOF'
+#!/bin/sh
+(PATH=$G_PATH; exec dd "$@"); rc=$?
+s='' of=''; for a; do case $a in conv=*fsync*|conv=*fdatasync*|oflag=*sync*) s=1 ;; of=*) of=${a#of=} ;; esac; done
+[ -n "$s" ] && [ -n "$of" ] && [ "$rc" -eq 0 ] || exit "$rc"
+exec fsync "$of"
+EOF
+printf '#!/bin/sh\nexec "$@"\n' > "$GB/busybox"
+# G_FULL=1: no new file in the data folder, as f2fs without a free block
+printf '#!/bin/sh\nfor a; do case $a in */ram/nomount/*) [ -z "$G_FULL" ] || [ -e "$a" ] || { echo "touch: $a: No space left on device" >&2; exit 1; } ;; esac; done\nPATH=$G_PATH; exec touch "$@"\n' > "$GB/touch"
+# G_GREEDY=1: other programs take at once what a removal gives back on a disk where no file can be created
+printf '#!/bin/sh\nPATH=$G_PATH; rm "$@"; rc=$?; i=0\n[ -z "$G_GREEDY" ] || while [ "$i" -lt 200 ] && (: > "$G/ram/fill-$$-$i") 2>/dev/null; do i=$((i + 1)); done\nexit "$rc"\n' > "$GB/rm"
+printf '#!/bin/sh\necho "log $*" >> "$G/log"\n' > "$GB/log"
+# G_LOADER=lkmloader: this ksud has no insmod; G_LOADER=none: no loader takes a driver; fallback: only the kept one loads
+cat > "$GB/ksud" <<'EOF'
+#!/bin/sh
+case $1 in
+    -h) [ "$G_LOADER" = lkmloader ] || echo "  insmod    Load a kernel module" ;;
+    insmod) [ "$G_LOADER" = fallback ] && case $2 in */nomount/nomount-fallback.ko) G_LOADER=ksud ;; esac
+        [ "$G_LOADER" = ksud ] || { echo "insmod: Invalid module format"; exit 1; }
+        g_disk -crash crash-driver; echo "driver $2" >> "$G/log"; : > "$G/loaded" ;;
+    *) exit 1 ;;
+esac
+EOF
+cat > "$B/lkmloader" <<'EOF'
+#!/bin/sh
+[ "$G_LOADER" = lkmloader ] || { echo "lkmloader: Invalid module format"; exit 1; }
+g_disk -crash crash-driver; echo "driver $1" >> "$G/log"; : > "$G/loaded"
+EOF
+cat > "$B/nm" <<'EOF'
+#!/bin/sh
+case "$1 ${2:-}" in
+    "--try-lock "*) [ -z "$G_LOCK" ] || exec flock -n 0; exit 0 ;;
+    "version "*) [ -e "$G/loaded" ] || exit 1; echo 23 ;;
+    "module load") g_disk -crash crash-module; echo "inject ${3##*/}" >> "$G/log"; case ${3##*/} in "$G_BADMOD") exit 1 ;; esac ;;
+    "rule list") echo '/system/a -> /data/adb/modules/alpha/system/a' ;;
+esac
+exit 0
+EOF
+# the tools of the busybox the root managers ship, on a full disk: sed, awk and grep do not notice a failed write and
+# end with their usual status, so sed -i renames an empty file over the original. G_DIE=1: the script is killed when the
+# new module.prop is there and not yet renamed. G_MEET: "first" renames its new module.prop when "second" has opened the
+# output of its own, "second" reads the text only after that (each waits a second or two at most)
+cat > "$G136/g_meet" <<'EOF'
+#!/bin/sh
+wait_for() { i=0; while [ ! -e "$G/meet-$1" ] && [ ! -e "$G/meet-done" ] && [ "$i" -lt "$2" ]; do sleep 0.1; i=$((i + 1)); done; }
+case $G_MEET:$1 in
+    first:rename) : > "$G/meet-ready"; wait_for reads 10 ;;
+    first:renamed) : > "$G/meet-renamed" ;;
+    second:read) : > "$G/meet-reads"; wait_for renamed 20 ;;
+esac
+EOF
+cat > "$G136/sed" <<'EOF'
+#!/bin/sh
+me=${0##*/}; meet=${0%/*}/g_meet; PATH=$G_PATH
+case "$*" in *description=*) case "$*" in *module.prop*) "$meet" read ;; esac ;; esac
+if [ "$me" = sed ] && [ "$1" = -i ]; then
+    shift; for f; do :; done
+    t=$(mktemp "${f}XXXXXX" 2>/dev/null) || { echo "sed: can't create temp file '${f}XXXXXX': No space left on device" >&2; exit 1; }
+    chmod "$(stat -c %a "$f")" "$t"; out=$(sed "$@") || exit
+    printf '%s\n' "$out" 2>/dev/null > "$t"
+    [ -z "$G_DIE" ] || { kill -9 "$(cat "$G/pid")"; exit 1; }
+    "$meet" rename; mv -f "$t" "$f"; "$meet" renamed; exit 0
+fi
+out=$("$me" "$@"); rc=$?
+[ -z "$out" ] || printf '%s\n' "$out" 2>/dev/null
+exit "$rc"
+EOF
+cp "$G136/sed" "$G136/awk"; cp "$G136/sed" "$G136/grep"
+cat > "$G136/mv" <<'EOF'
+#!/bin/sh
+meet=${0%/*}/g_meet; PATH=$G_PATH; for f; do :; done
+case $f in */module.prop) ;; *) exec mv "$@" ;; esac
+[ -z "$G_DIE" ] || { kill -9 "$(cat "$G/pid")"; exit 1; }
+"$meet" rename; mv "$@"; rc=$?; "$meet" renamed; exit "$rc"
+EOF
+chmod +x "$GB"/* "$G136"/* "$B/nm" "$B/lkmloader"
+# the steps of the rows, also for the shell with a full disk of its own below
+cat > "$B/lib.sh" <<'EOF'
+export G GB G136 G_PATH="$PATH" NOMOUNT_DATA="$G/ram/nomount" NOMOUNT_MODULES_DIR="$G/ram/modules"
+export G_SYNC='' G_LOADER=ksud G_LOCK='' G_BADMOD=none G_DIE='' G_FULL='' G_MEET='' G_GREEDY=''
+gm="$G/ram/modules/nomount"
+# into $G/ram, which may be a mount of its own; everything is on the disk
+g_new() {
+    rm -rf "$G"/crash* "$G/synced" "$G/disk" "$G/ram/modules" "$G/ram/nomount" "$G"/sync* "$G"/meet* "$G/log" "$G/out" "$G/loaded" "$G/slept"
+    mkdir -p "$gm/bin" "$gm/lkm" "$G/ram/modules/alpha" "$G/ram/nomount"; : > "$G/syncs"; : > "$G/log"
+    for f in common post-fs-data metamount service boot-completed; do
+        # $G/boot_id is this boot's id (not through a stand-in for cat: some shells have their own)
+        sed "s|/proc/sys/kernel/random/boot_id|$G/boot_id|g" "$R/module/$f.sh" > "$gm/$f.sh"
+    done
+    # a function, not a stand-in: some shells have their own sleep
+    { echo 'sleep() { echo "$1" >> "$G/slept"; command sleep "$@"; }'; cat "$gm/common.sh"; } > "$G/common"; mv "$G/common" "$gm/common.sh"
+    cp "$R/module/module.prop" "$gm/"; cp "$B/nm" "$gm/bin/"; cp "$B/lkmloader" "$gm/lkm/"; echo NEW > "$gm/lkm/nomount.ko"
+    chmod 755 "$gm/bin/nm" "$gm/lkm/lkmloader"; chmod 644 "$gm/module.prop"; g_checkpoint
+}
+g_checkpoint() { "$GB/g_disk"; }
+# a script as the root manager starts it: umask 0
+g_run() { (umask 0; PATH="${G_OLDBOX:+$G136:}$GB:$PATH"; export PATH; exec sh -c 'echo $$ > "$G/pid"; exec sh "$1"' sh "$gm/$1") >> "$G/out" 2>&1; }
+g_start() { rm -rf "$G"/crash* "$G/loaded"; echo "boot-$1" > "$G/boot_id"; : > "$G/log"; [ -z "${G_BUILTIN:-}" ] || : > "$G/loaded"; }
+g_boot() { g_start "$1"; g_run post-fs-data.sh; g_run metamount.sh; }
+g_complete() { g_run service.sh; g_run boot-completed.sh; }
+g_crash() { [ -d "$G/$1" ] && rm -rf "$G/ram" && cp -a "$G/$1" "$G/ram"; }
+g_injected() { [ "$(grep '^inject' "$G/log")" = 'inject alpha' ]; }
+g_held() { ! grep -q '^inject\|^driver' "$G/log"; }
+g_safe() { [ -e "$G/ram/nomount/disable" ]; }
+# module.prop is the shipped one with this description
+g_text() {
+    while IFS= read -r l; do case $l in description=*) l="description=$1" ;; esac; printf '%s\n' "$l"; done < "$R/module/module.prop" > "$G/want"
+    cmp -s "$G/want" "$gm/module.prop"
+}
+g_files() { (cd "$G/ram" && find . | sort); }
+g_show() { echo "     data: $(ls -A "$G/ram/nomount" | tr '\n' ' ')module: $(ls -A "$gm" | tr '\n' ' ')log: $(tr '\n' ',' < "$G/log")"; grep '^desc' "$gm/module.prop" | sed 's/^/     /'; }
+EOF
+# a file system that is really full: a small tmpfs over $G/ram, in a user namespace of its own; its rows run beside the
+# others, in a folder of their own
+cat > "$B/full.sh" <<'EOF'
+G_OLDBOX=1; . "$B/lib.sh"
+g_row() { if [ "$2" -eq 0 ]; then echo "ok boot guard: $1"; else echo "bad boot guard: $1"; g_show; fi; }
+# $1: "blocks <n>": n blocks stay free, files can be created (ext4); "files": no new file can be created (f2fs)
+fill() {
+    if [ "$1" = blocks ]; then
+        for i in 1 2 3; do echo x > "$G/ram/room$i"; done
+        dd if=/dev/zero of="$G/ram/fill" bs=1024 2>/dev/null
+        i=0; while [ "$i" -lt "$2" ]; do i=$((i + 1)); rm "$G/ram/room$i"; done
+    else i=0; while [ "$i" -lt 200 ] && (: > "$G/ram/fill$i") 2>/dev/null; do i=$((i + 1)); done; fi
+}
+unfill() { rm -f "$G"/ram/fill* "$G"/ram/room*; }
+# a new small disk after one completed boot
+fresh() {
+    umount "$G/ram" 2>/dev/null; mount -t tmpfs -o size=512k,nr_inodes=80 none "$G/ram" || exit 2
+    if [ -d "$G/first" ]; then cp -a "$G/first/." "$G/ram/"
+    else g_new; g_boot first; g_complete; cp -a "$G/ram" "$G/first"; fi
+}
+is_full() { ! (echo x > "$G/ram/probe") 2>/dev/null; r=$?; rm -f "$G/ram/probe"; return $r; }
+fresh; fill blocks 0; is_full || exit 2; fresh; fill files; is_full || exit 2
+for room in "blocks 0" "blocks 1" "blocks 2" files; do
+    case $room in "blocks 0") n="on a full disk" ;; "blocks 1") n="with one free block" ;; "blocks 2") n="with two free blocks" ;; *) n="where no file can be created" ;; esac
+    for state in good bad none loop; do
+        [ "$room:$state" != "blocks 2:bad" ] && [ "$room:$state" != "blocks 2:none" ] || continue
+        fresh; old=$g_base; [ "$state" != good ] || old='[⚠️ Injection completed with errors (see dmesg)] \n'"$g_base"
+        case $state in
+            good) G_BADMOD=alpha; g_boot a; G_BADMOD=none; g_complete; new=$g_base; w="a boot without errors" ;;
+            bad) new='[⚠️ Injection completed with errors (see dmesg)] \n'"$g_base"; w="a module that failed" ;;
+            none) new='[❌ Kernel not patched or module failed to load] \n'"$g_base"; w="a boot without a driver" ;;
+            loop) g_boot a; new='[🚨 Bootloop Prevented] \n'"$g_base"; w="Safe Mode after an unfinished boot" ;;
+        esac
+        g_text "$old" || exit 2
+        fill $room
+        case $state in bad) G_BADMOD=alpha ;; none) G_LOADER=none ;; esac
+        g_boot b; G_BADMOD=none G_LOADER=ksud
+        g_text "$old" || g_text "$new"; g_row "module.prop is whole after $w $n" $?
+    done
+done
+# usual boots again: no temporary file of the full disk is left
+fresh; g_boot a; g_complete; g_files > "$G/files"; rc=0
+for room in "blocks 0" files; do
+    fresh; fill $room; g_boot a; g_complete; unfill; g_boot b; g_complete; g_files > "$G/files-full"; cmp -s "$G/files" "$G/files-full" || rc=1
+done
+g_row "a full disk leaves no temporary file for good" $rc
+for room in "blocks 0" files; do
+    n="$([ "$room" = files ] && echo 'no marker can be created' || echo 'the marker stays empty')"
+    fresh; fill $room; rc=0
+    for b in a b; do g_boot $b; g_injected && ! g_safe || rc=1; done
+    g_complete; g_boot c; g_injected && ! g_safe || rc=1
+    g_row "a full disk alone does not stop NoMount ($n)" $rc
+    n="$([ "$room" = files ] && echo 'where no file can be created' || echo 'without a free block')"
+    fresh; g_boot a; fill $room; rc=0
+    for b in b c; do g_boot $b; g_held || rc=1; g_complete; done
+    unfill; g_boot d; g_held || rc=1
+    g_row "Safe Mode holds on every boot on a disk $n" $rc
+    rm -f "$G/ram/nomount/disable"; g_complete; g_boot e; g_injected && ! g_safe; g_row "removing the flag ends Safe Mode that began on a disk $n" $?
+done
+fresh; g_boot a; fill files; G_GREEDY=1; rc=0
+for b in b c; do g_boot $b; g_held || rc=1; g_complete; done
+G_GREEDY=''; unfill; g_boot d; g_held || rc=1
+g_row "Safe Mode holds on every boot when others take the room of each removed file" $rc
+echo done
+EOF
+g_full=''
+if have unshare && unshare -Urm true 2>/dev/null; then
+    export R B G GB G136 g_base; mkdir -p "$B/small/ram"
+    G="$B/small" unshare -Urm sh "$B/full.sh" > "$B/full" 2> "$B/full.err" & g_full=$!
+fi
+
+(
+. "$B/lib.sh"
+g_row() { if [ "$2" -eq 0 ]; then echo "ok boot guard: $1"; else echo "bad boot guard: $1"; g_show; fi; }
+
+# a panic at once: only what was synced by then is there on the next boot
+for G_LOADER in ksud lkmloader fallback; do
+    case $G_LOADER in ksud) n="the root manager's loader" ;; lkmloader) n="the bundled loader" ;; *) n="the kept fallback driver" ;; esac
+    g_new; [ "$G_LOADER" != fallback ] || { echo OLD > "$G/ram/nomount/nomount-fallback.ko"; g_checkpoint; }
+    g_boot a; g_crash crash-driver; rc=$?; g_boot b; [ "$rc" -eq 0 ] && g_held && g_safe
+    g_row "a panic while the driver loads ($n) turns on Safe Mode on the next boot" $?
+done
+G_LOADER=ksud
+g_new; g_start a; g_run metamount.sh; g_crash crash-driver; rc=$?; g_boot b; [ "$rc" -eq 0 ] && g_held && g_safe
+g_row "a panic while metamount.sh loads the driver turns on Safe Mode on the next boot" $?
+g_new; G_BUILTIN=1; g_boot a; g_crash crash-module; rc=$?; g_boot b; G_BUILTIN=; [ "$rc" -eq 0 ] && g_held && g_safe
+g_row "a panic while a built-in driver gets the first module turns on Safe Mode on the next boot" $?
+# the second script starts while the first one still waits for its sync
+if command -v flock >/dev/null 2>&1; then
+    g_new; g_start a; G_LOCK=1 G_SYNC=slow
+    { g_run post-fs-data.sh; : > "$G/first-done"; } & i=0
+    while [ ! -e "$G/syncing" ] && [ ! -e "$G/first-done" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+    g_run metamount.sh; wait; rm -f "$G/first-done"; G_LOCK='' G_SYNC=''; g_injected; started=$?
+    g_crash crash-driver; rc=$?; g_boot b; [ "$started:$rc" = 0:0 ] && g_held && g_safe
+    g_row "both boot scripts at the same moment: a panic while the driver loads turns on Safe Mode on the next boot" $?
+else echo "skp boot guard: both boot scripts at the same moment (flock missing)"
+fi
+# Android's start brought the marker to the disk, the boot completes, then the power is cut
+g_new; g_boot a; g_checkpoint; g_complete; g_crash disk; g_boot b; g_injected && ! g_safe
+g_row "a power cut after a completed boot is no bootloop" $?
+
+# a boot without a driver that completed, then a power cut; the marker of that boot may be on the disk by now
+g_new; G_LOADER=none; g_boot a; g_held; rc=$?; g_complete; g_crash disk; G_LOADER=ksud; g_boot b; [ "$rc" -eq 0 ] && g_injected && ! g_safe
+g_row "a power cut after a completed boot without a driver is no bootloop" $?
+g_new; g_boot a; cat "$G/crash-driver.marker" "$G/crash-module.marker" "$G/crash-driver/nomount/.booting" "$G/crash-module/nomount/.booting" > "$G/markers"
+[ "$(cat "$G/markers")" = "$(printf 'boot-a\nboot-a\nboot-a\nboot-a')" ] && g_injected && [ "$(cat "$G/ram/nomount/.booting")" = boot-a ]
+g_row "the marker holds this boot's id, on the disk too, before the driver is loaded and before the first module" $?
+g_new; rc=0
+for b in a b c; do g_boot $b; g_injected && ! g_safe || rc=1; g_complete; [ ! -e "$G/ram/nomount/.booting" ] || rc=1; done
+g_start d; g_run metamount.sh; g_injected && g_run post-fs-data.sh && g_injected && ! g_safe || rc=1
+g_row "completed boots follow each other, the second script of a boot goes on in either order" $rc
+g_new; g_boot a; g_checkpoint; g_crash disk; g_boot b; g_held && g_safe; rc=$?; g_complete
+g_boot c; [ "$rc" -eq 0 ] && g_held && g_safe && [ ! -e "$G/ram/nomount/.booting" ]
+g_row "one unfinished boot is enough for Safe Mode, a completed boot in Safe Mode does not end it" $?
+g_new; g_boot a; g_checkpoint; g_start b; g_run post-fs-data.sh; g_crash disk; g_boot c; g_held && g_safe
+g_row "a power cut right after Safe Mode came on: the next boot is in Safe Mode" $?
+# ext4 can leave the marker of an older version empty after a crash, a full disk as well
+g_new; : > "$G/ram/nomount/.booting"; g_boot a; g_injected && ! g_safe && [ "$(cat "$G/ram/nomount/.booting")" = boot-a ]
+g_row "an empty marker counts as none and gets this boot's id" $?
+
+# a sync that fails or is not there stops nothing
+for G_SYNC in fail missing; do
+    g_new; : > "$G/ram/nomount/dump_rules"
+    g_start a; g_run post-fs-data.sh; rc=$?; g_run metamount.sh; rc=$rc:$?; g_injected; rc=$rc:$?; g_run boot-completed.sh; rc=$rc:$?
+    [ "$rc" = 0:0:0:0 ] && [ ! -e "$G/ram/nomount/.booting" ] && ! g_safe && grep -q 'rules dump end' "$G/log" && g_text "$g_base"
+    g_row "the boot goes on and completes with a sync that $([ $G_SYNC = fail ] && echo fails || echo 'is missing')" $?
+done
+# the stage before the injection is blocking and has about 10 seconds: two seconds of waiting are allowed
+for G_SYNC in fail missing; do
+    g_new; g_boot a; : >> "$G/slept"; g_injected && awk '{ s += $1 } END { exit s > 2 }' "$G/slept"
+    g_row "the boot does not wait for a sync that $([ $G_SYNC = fail ] && echo fails || echo 'is missing')" $?
+done; G_SYNC=
+g_new; g_boot a; g_complete; one=$(wc -l < "$G/syncs")
+g_new; for m in b c d e f; do mkdir "$G/ram/modules/$m"; done; g_boot a; g_complete; many=$(wc -l < "$G/syncs")
+[ "$(grep -c '^inject' "$G/log")" -eq 6 ] && [ "$one" -eq "$many" ]
+g_row "more modules do not mean more syncs in a boot" $?
+g_new; : > "$G/ram/nomount/dump_rules"; g_start a; : > "$G/loaded"; g_run boot-completed.sh && grep -q 'rules dump end' "$G/log" && [ ! -e "$G/ram/nomount/.booting" ]
+g_row "boot-completed.sh without a marker ends without an error and still dumps the rules" $?
+
+# the Safe Mode flag cannot be created
+g_new; g_boot a; G_FULL=1; g_boot b; g_held; rc=$?; g_complete; g_boot c; g_held || rc=1; g_complete; G_FULL=; g_boot d; g_held || rc=1
+g_row "Safe Mode holds on every boot when its flag cannot be created" $rc
+for how in "the flag is removed" "the module is installed again"; do
+    g_new; g_boot a; G_FULL=1; g_boot b; g_complete; G_FULL=
+    case $how in *flag*) rm -f "$G/ram/nomount/disable" ;; *) (export NM_STUB_NO_DRIVER= ; inst) ;; esac
+    g_boot c; g_injected && ! g_safe; rc=$?; g_complete; g_boot d; [ "$rc" -eq 0 ] && g_injected && ! g_safe
+    g_row "Safe Mode of a full disk ends when $how" $?
+done
+
+# module.prop, byte for byte
+g_new; g_boot a; g_text "$g_base"; g_row "description after a boot without errors: the shipped module.prop" $?
+g_complete; G_BADMOD=alpha; g_boot b; g_text '[⚠️ Injection completed with errors (see dmesg)] \n'"$g_base"; g_row "description after a module that failed" $?
+g_complete; G_BADMOD=none G_LOADER=none; g_boot c; g_text '[❌ Kernel not patched or module failed to load] \n'"$g_base"; g_row "description of a boot without a driver" $?
+g_complete; G_LOADER=ksud; g_boot d; g_boot e; g_text '[🚨 Bootloop Prevented] \n'"$g_base"; g_row "description of Safe Mode after an unfinished boot" $?
+rm -f "$G/ram/nomount/disable"; g_boot f; g_text "$g_base"; g_row "the shipped description is back after Safe Mode" $?
+# a full disk where others take what an emptied file gives back: files can be created and emptied, not one byte written
+for state in good bad none loop; do
+    g_new; old=$g_base new=$g_base
+    case $state in
+        good) G_BADMOD=alpha; g_boot a; old='[⚠️ Injection completed with errors (see dmesg)] \n'"$g_base"; w="a boot without errors" ;;
+        bad) g_boot a; new='[⚠️ Injection completed with errors (see dmesg)] \n'"$g_base"; w="a module that failed" ;;
+        none) g_boot a; new='[❌ Kernel not patched or module failed to load] \n'"$g_base"; w="a boot without a driver" ;;
+        loop) g_boot a; new='[🚨 Bootloop Prevented] \n'"$g_base"; w="Safe Mode after an unfinished boot" ;;
+    esac
+    G_BADMOD=none; [ "$state" = loop ] || g_complete; g_text "$old"; rc=$?
+    case $state in bad) G_BADMOD=alpha ;; none) G_LOADER=none ;; esac
+    g_start b; G_OLDBOX=1; (trap '' XFSZ; ulimit -f 0; g_run post-fs-data.sh; g_run metamount.sh) 2>/dev/null
+    G_OLDBOX='' G_BADMOD=none G_LOADER=ksud; g_text "$old" || g_text "$new" || rc=1
+    g_row "module.prop is whole after $w when nothing can be written" $rc
+done
+# the same with the umask of the root manager, by every place that writes it
+g_new; rc=0; g_boot a; m=$(ls -l "$gm/module.prop" | cut -c1-10); g_boot b; m="$m $(ls -l "$gm/module.prop" | cut -c1-10)"
+g_new; G_BADMOD=alpha; g_boot a; m="$m $(ls -l "$gm/module.prop" | cut -c1-10)"; G_BADMOD=none
+[ "$m" = '-rw-r--r-- -rw-r--r-- -rw-r--r--' ]; rc=$?; g_row "a rewritten module.prop keeps its mode" $rc
+g_new; g_start a; G_LOADER=none G_OLDBOX=1 G_MEET=first
+{ g_run post-fs-data.sh; : > "$G/meet-done"; } & i=0
+while [ ! -e "$G/meet-ready" ] && [ ! -e "$G/meet-done" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+G_MEET=second; g_run metamount.sh; : > "$G/meet-done"; wait; G_LOADER=ksud G_OLDBOX='' G_MEET=''
+g_text "$g_base" || g_text '[❌ Kernel not patched or module failed to load] \n'"$g_base"
+g_row "both boot scripts rewrite module.prop at the same moment: it stays whole" $?
+# killed while the new module.prop waits for its rename: whole, and no file more than after usual boots
+g_new; g_boot a; g_complete; g_boot b; g_complete; g_files > "$B/files"
+g_new; g_boot a; g_complete; G_OLDBOX=1 G_DIE=1; g_boot b; G_OLDBOX='' G_DIE=''; g_text "$g_base"; rc=$?; g_complete; g_boot c; g_complete
+g_files > "$B/files-killed"; cmp -s "$B/files" "$B/files-killed" || rc=1; g_text "$g_base" || rc=1
+g_row "a boot that ends while module.prop is rewritten leaves it whole and no temporary file for good" $rc
+# customize.sh and the page source common.sh
+g_new; g_files > "$B/files"; out=$(PATH="$GB:$PATH" MODDIR="$gm" sh -c '. "$MODDIR/common.sh"' 2>&1); rc=$?; g_files > "$B/files-sourced"
+[ "$rc:$out" = 0: ] && cmp -s "$B/files" "$B/files-sourced" && [ ! -s "$G/syncs" ]
+g_row "common.sh alone prints nothing, writes no file and does not sync" $?
+) > "$B/rows" 2> "$B/err"
+if [ -z "$g_full" ]; then echo "skp boot guard on a full disk (no user namespaces)" >> "$B/rows"
+else
+    wait "$g_full"
+    if [ "$(tail -n 1 "$B/full")" = done ]; then grep -v '^done$' "$B/full" >> "$B/rows"
+    elif grep -q '^mount: \|mounting' "$B/full.err"; then echo "skp boot guard on a full disk (no tmpfs in a user namespace)" >> "$B/rows"
+    else echo "bad boot guard on a full disk: the rows did not run to their end" >> "$B/rows"; tail -n 5 "$B/full.err" >> "$B/rows"; fi
+fi
+while IFS= read -r l; do case $l in "ok "*|"bad "*|"skp "*) "${l%% *}" "${l#* }" ;; *) printf '%s\n' "$l" ;; esac; done < "$B/rows"
 
 # --- metainstall.sh hot install of another module: when the update cannot be moved into place it must stay
 # for the next boot (the old module is already deleted). The script's /data/adb paths are hardcoded, so
