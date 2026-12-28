@@ -122,7 +122,7 @@ The subsystem is controlled via the `nm` binary. The CLI uses a simple command s
 | `nm rule add --whiteout <vpath>` | Hide the file/directory at `vpath` (whiteout). |
 | `nm rule add --opaque <vdir> <rdir>` | Hide the original contents of `vdir` and use `rdir` as the new base. |
 | `nm rule del <vpath>` | Remove a specific injection rule. |
-| `nm rule list [--json] [--mod=<id\|path>]` | Show currently active injection rules (optionally filtered by module, whose whiteouts are then not listed: a whiteout names no module; `json` without the dashes works too). |
+| `nm rule list [--json] [--mod=<id\|path>]` | Show currently active injection rules (optionally filtered by module, whose whiteouts are then not listed: a whiteout names no module, and neither are files reached through a link that leads out of the module's folder; `json` without the dashes works too). |
 | `nm rule clear` | Flush all rules immediately. |
 
 > **Rules whose target is on a writable mount are root-only configuration.** Module rules target the read-only system partitions. A rule for a path on a writable mount (for example under `/data`) is supported, but only root should set one up, and only for files nothing else renames or links: on a writable mount, a `RENAME_EXCHANGE` started from a directory NoMount does not manage, or a hardlink into such a directory, hands the redirected file to the filesystem underneath, which then works on a file that is not its own. Such a rule also ties two filesystems together: a write through the redirected file waits while its backing filesystem is frozen, so on kernels that freeze filesystems for suspend, a write in flight can hang the suspend.
