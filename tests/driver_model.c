@@ -26,6 +26,10 @@ typedef int64_t loff_t;
 #define EROFS_SUPER_MAGIC_V1 0xE0F5E1E2
 #define STATX_ATTR_COMPRESSED 0x4
 #define STATX_ATTR_IMMUTABLE 0x10
+#define STATX_ATTR_ENCRYPTED 0x800
+#define STATX_ATTR_DAX 0x200000
+#define STATX_BASIC_STATS 0x7ff
+#define STATX_BTIME 0x800
 #define IDMAP_ARG struct mnt_idmap *idmap,
 #define IDMAP_CALL idmap,
 #define NM_FLAG_IS_DIR (1 << 0)
@@ -71,7 +75,7 @@ struct kstat {
     u64 blocks, attributes, attributes_mask;
     int64_t atime, mtime, ctime;
     u32 atime_ns, mtime_ns, ctime_ns;
-    bool btime;   /* the backing filesystem's own getattr answered */
+    u32 result_mask;
 };
 struct nm_inode_info { struct path r_path; struct inode *r_inode; };
 struct nm_node {
@@ -99,8 +103,13 @@ static void generic_fillattr(struct mnt_idmap *idmap, u32 mask, struct inode *i,
 static int vfs_getattr_nosec(const struct path *p, struct kstat *st, u32 mask, unsigned int flags)
 {
     (void)flags;
+    memset(st, 0, sizeof(*st));
     generic_fillattr(NULL, mask, p->dentry->d_inode, st);
-    st->btime = true;
+    /* what f2fs and ext4 add: a birth time, an attribute, the block of a small file kept in its inode */
+    st->result_mask = STATX_BASIC_STATS | STATX_BTIME;
+    st->attributes = STATX_ATTR_ENCRYPTED;
+    st->attributes_mask = STATX_ATTR_ENCRYPTED | STATX_ATTR_DAX;
+    if (!st->blocks) st->blocks = 1;
     return 0;
 }
 
@@ -154,17 +163,17 @@ static void expect(const char *what, long long got, long long want)
     if (got != want) { failed = 1; printf("%s: %lld, want %lld\n", what, got, want); }
 }
 
-static struct kstat stat_after_edit(unsigned long magic)
+static struct kstat stat_after_edit(unsigned long magic, u64 blocks)
 {
     struct super_block v_sb = { magic, 7 }, r_sb = { 0xEF53, 8 };
     struct inode r = { .i_sb = &r_sb, .i_ino = 100, .i_size = 10, .i_blocks = 8, .i_atime_sec = 1, .i_mtime_sec = 1, .i_ctime_sec = 1 }, v = r;
     struct dentry rd = { &r }, vd = { &v };
     struct nm_inode_info info = { { &rd }, &r };
     struct path p = { &vd };
-    struct kstat st = { 0 };
+    struct kstat st = { .result_mask = STATX_BASIC_STATS, .attributes_mask = STATX_ATTR_DAX };   /* as the VFS hands it over */
 
     v.i_sb = &v_sb; v.i_ino = 200; v.i_private = &info;
-    r.i_size = 9000; r.i_blocks = 24;
+    r.i_size = 9000; r.i_blocks = blocks;
     r.i_atime_sec = 50; r.i_mtime_sec = 60; r.i_ctime_sec = 70;
     r.i_atime_nsec = 5; r.i_mtime_nsec = 6; r.i_ctime_nsec = 7;
     expect("nm_getattr", nm_getattr(NULL, &p, &st, 0, 0), 0);
@@ -173,7 +182,7 @@ static struct kstat stat_after_edit(unsigned long magic)
 
 static void times(unsigned long magic)
 {
-    struct kstat st = stat_after_edit(magic);
+    struct kstat st = stat_after_edit(magic, 24);
     expect("size", st.size, 9000);
     expect("blocks", (long long)st.blocks, 24);
     expect("atime", st.atime, 50); expect("atime ns", st.atime_ns, 5);
@@ -181,7 +190,8 @@ static void times(unsigned long magic)
     expect("ctime", st.ctime, 70); expect("ctime ns", st.ctime_ns, 7);
     expect("inode number", (long long)st.ino, 200);
     expect("device", st.dev, 7);
-    expect("birth time of the backing filesystem", st.btime, 0);
+    expect("birth time of the backing filesystem", st.result_mask & STATX_BTIME, 0);
+    expect("blocks of a small file kept in its inode", (long long)stat_after_edit(magic, 0).blocks, 1);
 }
 
 #define V "/system/etc/x"
@@ -214,11 +224,11 @@ int main(int argc, char **argv)
         times(EROFS_SUPER_MAGIC_V1);
         times(SQUASHFS_MAGIC);
     } else if (!strcmp(t, "immutable")) {
-        struct kstat e = stat_after_edit(EROFS_SUPER_MAGIC_V1), s = stat_after_edit(SQUASHFS_MAGIC);
+        struct kstat e = stat_after_edit(EROFS_SUPER_MAGIC_V1, 8), s = stat_after_edit(SQUASHFS_MAGIC, 8);
         expect("erofs attributes", (long long)e.attributes, STATX_ATTR_IMMUTABLE);
-        expect("erofs attributes_mask", (long long)e.attributes_mask, STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED);
+        expect("erofs attributes_mask", (long long)e.attributes_mask, STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED | STATX_ATTR_DAX);
         expect("squashfs attributes", (long long)s.attributes, 0);
-        expect("squashfs attributes_mask", (long long)s.attributes_mask, 0);
+        expect("squashfs attributes_mask", (long long)s.attributes_mask, STATX_ATTR_DAX);
     } else if (!strcmp(t, "uidall")) {
         uidall(true);
         uidall(false);

@@ -1399,17 +1399,13 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
 #endif
     struct inode *v_inode = d_backing_inode(dentry);
     struct nm_inode_info *info = v_inode->i_private;
-    bool immutable;
+#ifdef STATX_ATTR_IMMUTABLE
+    u64 attributes = stat->attributes, attributes_mask = stat->attributes_mask;
+#endif
     int res = 0;
 
     if (unlikely(!info)) return -EIO;
-    immutable = nm_is_immutable_fs(v_inode->i_sb);
-    if (immutable && info->r_inode) {
-        nm_sync_inode_size(v_inode, info->r_inode);
-        nm_sync_inode_times(v_inode, info->r_inode);
-        v_inode->i_blocks = info->r_inode->i_blocks;
-    }
-    if (immutable || unlikely(!info->r_path.dentry))
+    if (unlikely(!info->r_path.dentry))
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
         generic_fillattr(IDMAP_CALL request_mask, v_inode, stat);
 #else
@@ -1427,10 +1423,12 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
         stat->dev = v_inode->i_sb->s_dev;
         stat->mode = nm_visible_mode(stat->mode);
 #ifdef STATX_ATTR_IMMUTABLE
-        /* what a stock erofs file reports; squashfs has no getattr of its own */
-        if (immutable && v_inode->i_sb->s_magic != SQUASHFS_MAGIC) {
-            stat->attributes |= STATX_ATTR_IMMUTABLE;
-            stat->attributes_mask |= STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED;
+        /* nothing the backing filesystem adds, but what a stock erofs file reports; squashfs has no getattr of its own */
+        if (nm_is_immutable_fs(v_inode->i_sb)) {
+            bool erofs = v_inode->i_sb->s_magic != SQUASHFS_MAGIC;
+            stat->result_mask &= STATX_BASIC_STATS;
+            stat->attributes = attributes | (erofs ? STATX_ATTR_IMMUTABLE : 0);
+            stat->attributes_mask = attributes_mask | (erofs ? STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED : 0);
         }
 #endif
     }
