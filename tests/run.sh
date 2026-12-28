@@ -809,6 +809,150 @@ for race in KSUD_RACE LKM_RACE; do
 done
 rm -f "$M/lkm/nomount.ko"
 
+# --- the installer's root manager and its last words (customize.sh)
+unset KSUD_OK KSUD_EXISTS KSUD_RACE KSUD_KMI UNAME_R INST_ARCH INST_KO
+# which manager runs the installer: APatch exports APATCH=true and no KSU, KernelSU and its forks export KSU=true, and each
+# appends its own bin folder to PATH. nm belongs into the bin folder of the manager that runs. /data/adb of the installer
+# points into the test folder. inst_as <places of ksud and apd> [VAR=value ...]; a place is ksu or ap (the manager's bin
+# folder), ksud or apd (a folder on PATH); NoMount is built in, so no driver is loaded
+A="$W/adb"
+inst_as() {
+    rm -rf "$A" "$W/as-path" "$W/as"; mkdir -p "$A/ksu" "$A/ap" "$W/as-path" "$W/as/bin" "$W/as/lkm"
+    for place in $1; do
+        case $place in ksu) f="$A/ksu/bin/ksud" ;; ap) f="$A/ap/bin/apd" ;; *) f="$W/as-path/$place" ;; esac
+        mkdir -p "${f%/*}"; printf '#!/bin/sh\n[ "$1" = -h ] && { echo "  module    Manage modules"; exit 0; }\nexit 1\n' > "$f"; chmod +x "$f"
+    done
+    shift
+    [ -z "${AS_OLD_LINK:-}" ] || { mkdir -p "$AS_OLD_LINK"; ln -s /nonexistent/nm "$AS_OLD_LINK/nm"; }
+    cp "$K/uname" "$W/as-path/"; cp "$M/bin/nm" "$W/as/bin/nm-arm64"; cp "$M/lkm/lkmloader" "$W/as/bin/lkmloader-arm64"
+    sed "s|/data/adb|$A|g" "$R/module/common.sh" > "$W/as/common.sh"
+    sed "s|/data/adb|$A|g" "$R/module/customize.sh" > "$W/as-customize.sh"
+    : > "$W/proc-modules"
+    (unset KSU APATCH NOMOUNT_ROOT_BIN_DIR NOMOUNT_OLD_MODPATH
+     env "$@" PATH="${AS_STUB:+$AS_STUB:}$W/as-path:$PATH" MODPATH="$W/as" ARCH=arm64 NOMOUNT_PROC_MODULES="$W/proc-modules" \
+        sh -c 'ui_print() { echo "$*"; }; set_perm() { :; }; abort() { echo "ABORT: $*"; exit 1; }; . "$1"' sh "$W/as-customize.sh") > "$W/inst.out" 2>&1
+}
+nm_linked() { [ "$(readlink "$A/$1/bin/nm" 2>/dev/null)" = "$A/modules/nomount/bin/nm" ]; }
+while IFS='|' read -r name places vars; do
+    reset_state
+    # shellcheck disable=SC2086
+    inst_as "$places" $vars; rc=$?
+    # the manager it names is the one it links for, and the leftover's folder gets no link
+    if [ "$rc" -eq 0 ] && nm_linked ap && [ ! -L "$A/ksu/bin/nm" ] && grep -qxF -- '- Root implementation: APatch' "$W/inst.out" &&
+       ! grep -q 'Root implementation: KernelSU' "$W/inst.out"; then ok "customize.sh: APatch with $name -> nm linked into APatch's bin folder"
+    else bad "customize.sh: APatch with $name -> nm linked into APatch's bin folder (rc=$rc)"; cat "$W/inst.out"; fi
+done <<'EOF2'
+a leftover ksud in KernelSU's folder|ap apd ksu|APATCH=true
+a leftover ksud on PATH|ap apd ksud|APATCH=true
+a leftover ksud in both places and no apd to be found|ksu ksud|APATCH=true APATCH_VER_CODE=11142
+EOF2
+# the manager named by its variable, or by its tool when neither variable is set (ksud first)
+while IFS='|' read -r name places vars want; do
+    reset_state
+    # shellcheck disable=SC2086
+    inst_as "$places" $vars; rc=$?
+    case $want in ksu) other=ap; says=KernelSU ;; ap) other=ksu; says=APatch ;; esac
+    if [ "$rc" -eq 0 ] && nm_linked "$want" && [ ! -L "$A/$other/bin/nm" ] && grep -qxF -- "- Root implementation: $says" "$W/inst.out" &&
+       grep -qxF -- '- Symlink created.' "$W/inst.out"; then ok "customize.sh: $name -> $says, nm linked there only"
+    else bad "customize.sh: $name -> $says, nm linked there only (rc=$rc)"; cat "$W/inst.out"; fi
+done <<'EOF2'
+APatch alone|ap apd|APATCH=true|ap
+APatch, no apd to be found||APATCH=true|ap
+KernelSU alone|ksu ksud|KSU=true|ksu
+KernelSU with a leftover apd in both places|ksu ksud ap apd|KSU=true|ksu
+KernelSU with a leftover apd, no ksud to be found|ap apd|KSU=true|ksu
+a KernelSU fork with a variable of its own and a leftover apd|ksu ksud ap apd|KSU=true KSU_SUKISU=true|ksu
+no variable, ksud and apd on PATH|ksud apd|NONE=|ksu
+no variable, ksud in its folder and apd on PATH|ksu apd|NONE=|ksu
+no variable, only apd on PATH|apd|NONE=|ap
+no variable, only apd in its folder|ap|NONE=|ap
+EOF2
+reset_state; inst_as "" NONE=; rc=$?
+if [ "$rc" -ne 0 ] && grep -qxF 'ABORT: ! Unsupported root env' "$W/inst.out" && [ -f "$W/as/bin/nm-arm64" ] && ! nm_linked ksu && ! nm_linked ap; then
+    ok "customize.sh: no variable and no tool of a manager -> refused, nothing changed"
+else bad "customize.sh: no variable and no tool of a manager (rc=$rc)"; cat "$W/inst.out"; fi
+# a link that an earlier install left is replaced; a link that cannot be made does not stop the install
+for c in "ap APATCH" "ksu KSU"; do
+    d=${c% *}; reset_state; AS_OLD_LINK="$A/$d/bin"; inst_as "$d" "${c#* }=true"; rc=$?; AS_OLD_LINK=
+    if [ "$rc" -eq 0 ] && nm_linked "$d"; then ok "customize.sh: an older nm link in $d/bin is replaced"
+    else bad "customize.sh: an older nm link in $d/bin (rc=$rc)"; cat "$W/inst.out"; fi
+done
+mkdir -p "$W/lnfail"; printf '#!/bin/sh\necho "ln: cannot create link: Read-only file system" >&2\nexit 1\n' > "$W/lnfail/ln"; chmod +x "$W/lnfail/ln"
+reset_state; AS_STUB="$W/lnfail"; inst_as ap APATCH=true; rc=$?; AS_STUB=
+if [ "$rc" -eq 0 ] && grep -qF "! Failed to create 'nm' symlink" "$W/inst.out" && grep -qxF -- '- Installation complete.' "$W/inst.out"; then
+    ok "customize.sh: nm link not made -> said, install goes on"
+else bad "customize.sh: nm link not made (rc=$rc)"; cat "$W/inst.out"; fi
+# an install that took APatch for KernelSU left its link in the other folder: uninstall clears both
+rm -rf "$A"; mkdir -p "$A/ksu/bin" "$A/ap/bin" "$A/nomount"; touch "$A/ksu/bin/ksud" "$A/ap/bin/apd"
+ln -s "$A/modules/nomount/bin/nm" "$A/ksu/bin/nm"; ln -s "$A/modules/nomount/bin/nm" "$A/ap/bin/nm"
+sed "s|/data/adb|$A|g" "$R/module/uninstall.sh" > "$W/as-uninstall.sh"; sh "$W/as-uninstall.sh" > "$W/script.out" 2>&1; rc=$?
+if [ "$rc" -eq 0 ] && [ ! -L "$A/ksu/bin/nm" ] && [ ! -L "$A/ap/bin/nm" ] && [ -e "$A/ksu/bin/ksud" ] && [ -e "$A/ap/bin/apd" ]; then
+    ok "uninstall.sh: nm links of both managers removed, their own tools kept"
+else bad "uninstall.sh: nm links of both managers (rc=$rc)"; cat "$W/script.out"; fi
+
+# what the installer says at its end. A driver runs that this module has no file of (self-built and flashed without a
+# reboot since, or loaded by hand): the next boot has nothing to load, so "ready" is wrong; the install still completes.
+# old_none: the installed module as the manager leaves it until the reboot; old_noko: an installed module without a driver;
+# old_gone: no installed module; old_fallback: as old_none, with a boot fallback of an earlier install, which this one drops
+old_none() { rm -rf "$W/old"; mkdir -p "$W/old"; cp "$R/module/module.prop" "$W/old/"; : > "$W/old/update"; }
+old_noko() { old_module x; rm "$W/old/lkm/nomount.ko"; }
+old_gone() { rm -rf "$W/old"; }
+old_fallback() { old_none; echo OLD > "$D/nomount-fallback.ko"; }
+driver_runs() { echo 'nomount 65536 0 - Live 0x0' > "$W/proc-modules"; }
+# the output as one line, without the frame of a warning box
+said() { tr '\n*' '  ' < "$W/inst.out" | tr -s ' '; }
+# the warning, however it is worded: one sentence says the driver is not this module's, one what is missing after a reboot
+warned() {
+    no="(^|[^a-z])(not|no|without|cannot|unless|until|[a-z]+n't)[^a-z.!]" mod='(this|the) (module|zip)' boot='(reboot|next boot|restart)'
+    said | grep -qiE "$no([^.!]*[^a-z.!])?$mod|$mod[^.!]*$no" && said | grep -qiE "$no([^.!]*[^a-z.!])?$boot|$boot[^.!]*$no"
+}
+I="$W/inst" other=nomount-android14-6.1.ko fits=nomount-android15-6.6.ko
+for c in "old_none $other 23" "old_noko $other 23" "old_none $fits 22" "old_noko $fits 23" "old_gone $other 23" "old_fallback $other 23"; do
+    set -- $c; reset_state; $1; driver_runs
+    (export INST_KO=$2 NM_STUB_VER=$3; inst); rc=$?
+    case $1 in
+        old_none) n="installed module not yet in place" ;; old_gone) n="no installed module" ;;
+        old_fallback) n="old boot fallback left" ;; *) n="installed module without a driver file" ;;
+    esac
+    case $2 in "$other") n="$n, no driver for this kernel in the zip" ;; *) n="$n, the zip's driver is refused" ;; esac
+    if [ "$rc" -eq 0 ] && [ ! -e "$I/lkm/nomount.ko" ] && ! grep -q 'ready for injection' "$W/inst.out" && warned &&
+       ! grep -q '^ABORT' "$W/inst.out"; then ok "customize.sh: foreign driver runs, $n -> warns of the next reboot, not ready"
+    else bad "customize.sh: foreign driver runs, $n -> warns of the next reboot, not ready (rc=$rc)"; cat "$W/inst.out"; fi
+    # everything after the message is still done
+    if [ "$rc" -eq 0 ] && [ -L "$W/root-bin/nm" ] && [ -x "$I/bin/nm" ] && grep -qxF -- '- Installation complete.' "$W/inst.out"; then
+        ok "customize.sh: foreign driver runs, $n -> install completes"
+    else bad "customize.sh: foreign driver runs, $n -> install completes (rc=$rc)"; cat "$W/inst.out"; fi
+done
+set --
+# such an install still leaves safe mode and clears the mark of an unfinished boot
+reset_state; old_none; driver_runs; touch "$D/disable"; echo other-boot > "$D/.booting"
+(export INST_KO=$other; inst); rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$D/disable" ] && [ ! -e "$D/.booting" ]; then ok "customize.sh: foreign driver runs, no driver file -> safe mode and boot mark cleared"
+else bad "customize.sh: foreign driver runs, no driver file, safe mode (rc=$rc)"; cat "$W/inst.out"; fi
+# the ends with a driver for the next boot keep their words and do not warn:
+# <name>|<installed module>|<runs: lkm, builtin or none>|<driver in the zip>|<loader's answer>|<driver version>|<message>
+while IFS='|' read -r name old runs ko loader ver want; do
+    reset_state; case $old in with) old_module OLD ;; *) $old ;; esac
+    if [ "$runs" = lkm ]; then driver_runs; else : > "$W/proc-modules"; fi
+    (export INST_KO="$ko" NM_STUB_VER="$ver"; [ "$runs" != none ] || export NM_STUB_NO_DRIVER=1
+     case $loader in exists) export KSUD_EXISTS=1 ;; ok:*) export KSUD_OK="${loader#ok:}" ;; esac; inst); rc=$?
+    case $want in ABORT*) good=1 ;; *) good=0 ;; esac
+    if [ "$rc" -eq "$good" ] && grep -qF "$want" "$W/inst.out" && ! warned && ! said | grep -qiE 'not (a )?part of this module|not start after' &&
+       { case $want in *ready*) true ;; *) ! grep -q 'ready for injection' "$W/inst.out" ;; esac; }; then ok "customize.sh: $name -> its own message"
+    else bad "customize.sh: $name -> its own message (rc=$rc, want: $want)"; cat "$W/inst.out"; fi
+done <<EOF2
+running driver, none in the zip, file in the installed module|with|lkm|$other|no|23|[OK] System is ready for injection.
+running driver, the zip's refused, file in the installed module|with|lkm|$fits|no|22|[OK] System is ready for injection.
+foreign driver runs, the zip's cannot be tried beside it|old_none|lkm|$fits|exists|23|[OK] Update staged. Reboot to activate the new driver.
+foreign driver too old, the zip's staged|old_none|lkm|$fits|exists|21|[!] A newer driver is staged for the next boot.
+foreign driver too old, none in the zip|old_none|lkm|$other|no|21|ABORT: ! Kernel driver v21 incompatible (v22 required)
+NoMount built in, no installed module|old_none|builtin|$other|no|22|[OK] System is ready for injection.
+NoMount built in and too old|old_none|builtin|$other|no|21|ABORT: ! Built-in driver v21 incompatible (v22 required)
+no driver, the zip's loads|old_none|none|$fits|ok:$fits|23|[OK] System is ready for injection.
+no driver, the zip's refused, the installed one restored|with|none|$fits|ok:lkm/nomount.ko|23|[OK] System is ready for injection.
+no driver, none in the zip, no installed file|old_noko|none|$other|no|23|ABORT: ! Kernel module not detected
+EOF2
+
 # bootloop_check runs twice per boot (metamount.sh and post-fs-data.sh); here boot_id is unreadable
 # and the wall clock ticks between the calls: the fallback is the boot time from /proc/stat
 printf '#!/bin/sh\nn=$(cat "$NM_DATE_FILE" 2>/dev/null || echo 1000); echo $((n + 1)) > "$NM_DATE_FILE"; echo "$n"\n' > "$S/date"
