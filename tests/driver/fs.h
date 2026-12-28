@@ -13,7 +13,7 @@ struct node {
     kuid_t uid;
     kgid_t gid;
     dev_t rdev;
-    struct timespec64 atime, mtime, ctime;
+    struct timespec64 atime, mtime, ctime, btime;
     char *data;             /* text of a file; what lies behind it up to size reads as zero */
     size_t length;
     loff_t size;
@@ -47,7 +47,7 @@ static struct node *new_node(struct super_block *sb, umode_t mode)
     n->ino = next_ino++;
     n->mode = mode;
     n->nlink = S_ISDIR(mode) ? 2 : 1;
-    n->atime = n->mtime = n->ctime = current_time();
+    n->atime = n->mtime = n->ctime = n->btime = current_time();
     n->next_offset = 3;
     return n;
 }
@@ -602,7 +602,17 @@ static int fs_getattr(NS_ARG const struct path *path, struct kstat *stat, u32 ma
         if (IS_IMMUTABLE(inode)) stat->attributes |= STATX_ATTR_IMMUTABLE;
         if (IS_VERITY(inode)) stat->attributes |= STATX_ATTR_VERITY;
         stat->attributes_mask |= STATX_ATTR_APPEND | STATX_ATTR_COMPRESSED | STATX_ATTR_ENCRYPTED | STATX_ATTR_IMMUTABLE | STATX_ATTR_NODUMP | STATX_ATTR_VERITY;
-        if (mask & STATX_BTIME) stat->result_mask |= STATX_BTIME;
+        if (mask & STATX_BTIME) { stat->result_mask |= STATX_BTIME; stat->btime = FS_I(inode)->node->btime; }
+#if FROM(6, 1)
+        if ((mask & STATX_DIOALIGN) && S_ISREG(inode->i_mode)) { stat->result_mask |= STATX_DIOALIGN; stat->dio_mem_align = stat->dio_offset_align = 4096; }
+#endif
+#if FROM(6, 18)
+        if (kind == FS_EXT4 && (mask & STATX_WRITE_ATOMIC) && S_ISREG(inode->i_mode)) {
+            stat->result_mask |= STATX_WRITE_ATOMIC;
+            stat->atomic_write_unit_min = stat->atomic_write_unit_max = 4096;
+            stat->atomic_write_segments_max = 1;
+        }
+#endif
     }
     if (kind == FS_EROFS) {
         stat->attributes |= STATX_ATTR_IMMUTABLE;

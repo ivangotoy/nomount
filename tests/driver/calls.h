@@ -309,6 +309,23 @@ static long sys_splice_write(struct file *f, struct pipe_inode_info *pipe, size_
     file_end_write(f);
     return done(n);
 }
+/* copy_file_range(), generic_copy_file_checks(): no file here has the call of its own, so within one filesystem it is a
+ * splice, and the size in the inode of @in bounds it */
+static long sys_copy_file_range(struct file *in, struct file *out, size_t size)
+{
+    struct pipe_inode_info pipe = { .len = 0 };
+    loff_t left = i_size_read(file_inode(in)) - in->f_pos;
+    long n;
+    FDGET(in);
+    FDGET(out);
+    if (S_ISDIR(file_inode(in)->i_mode) || S_ISDIR(file_inode(out)->i_mode)) return -EISDIR;
+    if (!(in->f_mode & FMODE_READ) || !(out->f_mode & FMODE_WRITE) || (out->f_flags & O_APPEND)) return -EBADF;
+    if (file_inode(in)->i_sb != file_inode(out)->i_sb) return -EXDEV;
+    if (IS_IMMUTABLE(file_inode(out))) return -EPERM;
+    if (left <= 0 || !size) return 0;
+    n = sys_splice_read(in, &pipe, min((loff_t)size, left));
+    return n > 0 ? sys_splice_write(out, &pipe, n) : n;
+}
 static long sys_fsync(struct file *f) { FDGET(f); return done(f->f_op->fsync ? CALL(f->f_op, fsync, f, 0, LLONG_MAX, 0) : -EINVAL); }
 /* fcntl(F_SETFL): setfl() */
 static long sys_setfl(struct file *f, unsigned int flags)
@@ -476,10 +493,11 @@ static long sys_getdents(struct file *f, void *buf, size_t size)
     if (!err) { __VA_ARGS__; path_put(&at); } \
     done(err); })
 
-static long stat_with(const char *path, unsigned int flags, struct kstat *st) { return WITH_PATH(path, flags, err = vfs_getattr_nosec(&at, st, STATX_BASIC_STATS | STATX_BTIME, 0)); }
+#define STATX_ALL (STATX_BASIC_STATS | STATX_BTIME | STATX_DIOALIGN | STATX_SUBVOL | STATX_WRITE_ATOMIC | STATX_DIO_READ_ALIGN) /* a statx() that asks for all */
+static long stat_with(const char *path, unsigned int flags, struct kstat *st) { return WITH_PATH(path, flags, err = vfs_getattr_nosec(&at, st, STATX_ALL, 0)); }
 static long sys_stat(const char *path, struct kstat *st) { return stat_with(path, LOOKUP_FOLLOW, st); }
 static long sys_lstat(const char *path, struct kstat *st) { return stat_with(path, 0, st); }
-static long sys_fstat(struct file *f, struct kstat *st) { return done(vfs_getattr_nosec(&f->f_path, st, STATX_BASIC_STATS | STATX_BTIME, 0)); }
+static long sys_fstat(struct file *f, struct kstat *st) { return done(vfs_getattr_nosec(&f->f_path, st, STATX_ALL, 0)); }
 static long sys_statfs(const char *path, struct kstatfs *st) { return WITH_PATH(path, LOOKUP_FOLLOW, err = CALL(at.dentry->d_sb->s_op, statfs, at.dentry, st)); }
 static long sys_access(const char *path, int mode)
 {

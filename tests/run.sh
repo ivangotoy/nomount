@@ -153,11 +153,11 @@ awk '/^static int nm_prepare_rule\(/,/^}$/' "$K_SRC" | grep -q 'kern_path(r_path
 
 # --- driver: a virtual inode copies the backing's immutable/append/sync flags at creation; a later chattr of the backing
 # makes the binding stale (file rules too, also when the rule's dentry is the bound one), so the next lookup builds a
-# virtual inode with the current flags; before, a removed immutable flag kept failing write opens (static check)
+# virtual inode with the current flags; before, a removed immutable flag kept failing write opens (static check; that a
+# file rule follows each flag at the next open, on and off, is run by the chattr case of tests/driver/metadata.c)
 awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'inode->i_flags |= (r_inode->i_flags & NM_BACKING_IFLAGS);' &&
     awk '/nm_inode_flags_match\(struct inode \*inode, struct inode \*r_inode\)$/,/^}$/' "$K_SRC" | grep -q '& NM_BACKING_IFLAGS);' &&
     awk '/^static bool nm_inode_matches_attrs\(/,/^}$/' "$K_SRC" | grep -q '&& nm_inode_flags_match(inode, r_inode));' &&
-    awk '/^static bool nm_binding_matches_rule\(/,/^}$/' "$K_SRC" | grep -A1 'if (likely(d == READ_ONCE(rule->r_path.dentry)))' | grep -q 'return nm_inode_flags_match(inode, r_inode);' &&
     ok "driver: a chattr of the backing after the virtual inode exists rebinds it with the new flags" || bad "driver: a virtual inode keeps the backing's flags of its creation time"
 
 # --- driver: ADD_RULE/DEL_RULE parse one kernel copy of the request, never the caller's shared page
@@ -2733,14 +2733,10 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror "$R/tests/readdir_
 elif [ -n "$CC" ]; then bad "readdir model build"; cat "$W/cc.out"
 else skp "readdir model (no C compiler)"; fi
 
-# --- driver stat answer: the functions cut from kernel/src, compiled with stand-ins
-drv_cut() { f=$1; shift; for p in "$@"; do sed -n "/^$p/,/^}/p" "$R/kernel/src/$f"; done; }
-{
-    drv_cut nomount.h 'static inline void nm_sync_inode_size(' 'static inline void nm_sync_inode_times(' 'static inline bool nm_is_immutable_fs('
-    echo '#if 0'; drv_cut nomount.c 'static int nm_getattr(struct vfsmount'
-} > "$W/driver_cut.h"
-if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$W" "$R/tests/driver_model.c" -o "$W/driver-model" 2>"$W/cc.out"; then
+# --- driver stat answer on 6.18: tests/driver_model.c, the whole driver in the model of tests/driver
+if [ -n "$CC" ] && CC=$CC sh "$R/tests/driver/cc.sh" "$R/tests/driver_model.c" "$W/driver-model" >"$W/cc.out" 2>&1; then
     check "driver stat: size, times and blocks of an edited backing file, no birth time" "$W/driver-model" times
+    check "driver stat: on 6.18 a field that is not marked valid is 0 (birth time, direct I/O and atomic write sizes)" "$W/driver-model" cleared
     check "driver stat: the immutable attribute on erofs only" "$W/driver-model" immutable
 elif [ -n "$CC" ]; then bad "driver model build"; cat "$W/cc.out"
 else skp "driver model (no C compiler)"; fi

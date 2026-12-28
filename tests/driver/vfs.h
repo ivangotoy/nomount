@@ -199,12 +199,18 @@ enum { DT_UNKNOWN, DT_FIFO, DT_CHR, DT_DIR = 4, DT_BLK = 6, DT_REG = 8, DT_LNK =
 #define ATTR_OPEN (1 << 15)
 #define STATX_BASIC_STATS 0x7ffU
 #define STATX_BTIME 0x800U
+#define STATX_DIOALIGN 0x2000U
+#define STATX_SUBVOL 0x8000U
+#define STATX_WRITE_ATOMIC 0x10000U
+#define STATX_DIO_READ_ALIGN 0x20000U
+#define STATX_CHANGE_COOKIE 0x40000000U
 #define STATX_ATTR_COMPRESSED 0x4
 #define STATX_ATTR_IMMUTABLE 0x10
 #define STATX_ATTR_APPEND 0x20
 #define STATX_ATTR_NODUMP 0x40
 #define STATX_ATTR_ENCRYPTED 0x800
 #define STATX_ATTR_VERITY 0x100000
+#define STATX_ATTR_DAX 0x200000
 #define MNT_NOEXEC 0x04
 #define MNT_READONLY 0x40
 #define SB_RDONLY 1U
@@ -275,7 +281,21 @@ struct kstat {
     kuid_t uid;
     kgid_t gid;
     loff_t size;
-    struct timespec64 atime, mtime, ctime;
+    struct timespec64 atime, mtime, ctime, btime;
+    u64 mnt_id;
+#if FROM(6, 1)
+    u32 dio_mem_align, dio_offset_align;
+#endif
+#if FROM(6, 6)
+    u64 change_cookie;
+#endif
+#if FROM(6, 12)
+    u64 subvol;
+    u32 atomic_write_unit_min, atomic_write_unit_max, atomic_write_segments_max;
+#endif
+#if FROM(6, 18)
+    u32 dio_read_offset_align, atomic_write_unit_max_opt;
+#endif
 };
 struct kstatfs { long f_type; };
 struct iattr {
@@ -584,11 +604,16 @@ static void clear_inode(struct inode *inode)
     inode->i_state = I_FREEING | I_CLEAR;
 }
 
-/* alloc_inode(), inode_init_always() */
+/* alloc_inode(), inode_init_always(). Nobody sets the dates: they are those of the inode that had the memory before */
 static struct inode *alloc_inode(struct super_block *sb)
 {
+    static struct timespec64 old = { 1230768000, 987654321 };
     struct inode *inode = CALL(sb->s_op, alloc_inode, sb);
     if (!inode) return NULL;
+    old.tv_sec += 86400;
+    inode_set_atime_to_ts(inode, old);
+    inode_set_mtime_to_ts(inode, old);
+    inode_set_ctime_to_ts(inode, old);
     inode->i_sb = sb;
     inode->i_opflags = sb->s_xattr ? IOP_XATTR : 0;
     inode->i_op = &empty_iops;
@@ -1270,6 +1295,7 @@ static int vfs_getattr_nosec(const struct path *path, struct kstat *stat, u32 ma
     struct inode *inode = d_backing_inode(path->dentry);
     memset(stat, 0, sizeof(*stat));
     stat->result_mask = STATX_BASIC_STATS;
+    stat->attributes_mask = STATX_ATTR_DAX;
     if (inode->i_op->getattr) return CALL(inode->i_op, getattr, NS path, stat, mask, flags);
     generic_fill(inode, stat);
     return 0;
