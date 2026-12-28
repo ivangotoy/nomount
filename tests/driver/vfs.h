@@ -307,6 +307,7 @@ struct inode_operations {
     int (*link)(struct dentry *, struct inode *, struct dentry *);
     int (*unlink)(struct inode *, struct dentry *);
     int (*symlink)(NS_ARG struct inode *, struct dentry *, const char *);
+    int (*mknod)(NS_ARG struct inode *, struct dentry *, umode_t, dev_t);
     MKDIR_RET (*mkdir)(NS_ARG struct inode *, struct dentry *, umode_t);
     int (*rmdir)(struct inode *, struct dentry *);
     int (*rename)(NS_ARG struct inode *, struct dentry *, struct inode *, struct dentry *, unsigned int);

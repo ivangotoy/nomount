@@ -119,6 +119,7 @@ static const char *open_last(struct nameidata *nd, struct file *f, unsigned int 
     struct inode *dir = nd->path.dentry->d_inode;
     bool got_write = false;
     struct dentry *d;
+    const char *link;
 
     nd->flags |= LOOKUP_OPEN | (flags & O_CREAT ? LOOKUP_CREATE | (flags & O_EXCL ? LOOKUP_EXCL : 0) : 0);
     if (nd->last_type != LAST_NORM) {
@@ -150,7 +151,8 @@ static const char *open_last(struct nameidata *nd, struct file *f, unsigned int 
     }
 found:
     if (nd->depth) put_link(nd);
-    return step_into(nd, WALK_TRAILING, d);
+    if ((link = step_into(nd, WALK_TRAILING, d))) nd->flags &= ~(LOOKUP_OPEN | LOOKUP_CREATE | LOOKUP_EXCL);
+    return link;
 }
 
 /* do_truncate() */
@@ -569,8 +571,8 @@ static long sys_name_to_handle(const char *path, u32 *fh, int words)
         else { fh[0] = (u32)inode->i_ino; fh[1] = inode->i_generation; err = 1; } });
 }
 
-/* filename_create(), do_mkdirat(), do_symlinkat(), do_linkat() */
-enum { MAKE_DIR, MAKE_LINK, MAKE_HARD };
+/* filename_create(), do_mkdirat(), do_symlinkat(), do_linkat(), do_mknodat() */
+enum { MAKE_DIR, MAKE_LINK, MAKE_HARD, MAKE_NODE };
 static long make_name(const char *path, int what, umode_t mode, const char *target, struct path *old)
 {
     struct path dir;
@@ -599,7 +601,8 @@ static long make_name(const char *path, int what, umode_t mode, const char *targ
 #else
             err = CALL(inode->i_op, mkdir, NS inode, d, make_mode(mode));
 #endif
-        } else if (what == MAKE_LINK && inode->i_op->symlink) err = CALL(inode->i_op, symlink, NS inode, d, target);
+        } else if (what == MAKE_NODE && inode->i_op->mknod) err = CALL(inode->i_op, mknod, NS inode, d, make_mode(mode), 0);
+        else if (what == MAKE_LINK && inode->i_op->symlink) err = CALL(inode->i_op, symlink, NS inode, d, target);
         else if (what == MAKE_HARD && inode->i_op->link && !S_ISDIR(old->dentry->d_inode->i_mode)) {
             inode_lock(old->dentry->d_inode);
             err = old->dentry->d_inode->i_nlink ? CALL(inode->i_op, link, old->dentry, inode, d) : -ENOENT;
@@ -613,6 +616,7 @@ static long make_name(const char *path, int what, umode_t mode, const char *targ
     return done(err);
 }
 static long sys_mkdir(const char *path, umode_t mode) { return make_name(path, MAKE_DIR, mode, NULL, NULL); }
+static long sys_mkfifo(const char *path, umode_t mode) { return make_name(path, MAKE_NODE, S_IFIFO | mode, NULL, NULL); }
 static long sys_symlink(const char *target, const char *path) { return make_name(path, MAKE_LINK, 0, target, NULL); }
 static long sys_link(const char *old, const char *path) { return WITH_PATH(old, 0, err = make_name(path, MAKE_HARD, 0, NULL, &at)); }
 
@@ -733,7 +737,9 @@ static long sys_rename2(const char *from, const char *path, unsigned int flags)
     d = __lookup_hash(&last_a, a.dentry, 0);
     if (IS_ERR(d)) { err = PTR_ERR(d); goto unlock; }
     if (d_is_negative(d)) { err = -ENOENT; goto put_d; }
-    to = __lookup_hash(&last_b, b.dentry, flags & RENAME_EXCHANGE ? 0 : LOOKUP_RENAME_TARGET);
+    /* from 6.15 the lookup of the new name also carries LOOKUP_CREATE, and LOOKUP_EXCL for RENAME_NOREPLACE */
+    to = __lookup_hash(&last_b, b.dentry, flags & RENAME_EXCHANGE ? 0 : LOOKUP_RENAME_TARGET |
+                       (FROM(6, 15) ? LOOKUP_CREATE | (flags & RENAME_NOREPLACE ? LOOKUP_EXCL : 0) : 0));
     if (IS_ERR(to)) { err = PTR_ERR(to); goto put_d; }
     if ((flags & RENAME_NOREPLACE) && d_is_positive(to)) err = -EEXIST;
     else if ((flags & RENAME_EXCHANGE) && d_is_negative(to)) err = -ENOENT;
