@@ -420,7 +420,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct nm_inode_info *bound = inode && nm_inode_is_virtual(inode) ? rcu_dereference(inode->i_private) : NULL;
     if (unlikely(!bound && (!parent_node || !rcu_access_pointer(parent_node->children)))) {
         rcu_read_unlock();
-        return nm_call_orig_revalidate(nm_get_orig_dops(iop), parent_inode, name, dentry, flags);
+        return nm_call_orig_revalidate(nm_get_orig_dops(iop, dentry), parent_inode, name, dentry, flags);
     }
 
     struct nm_node *node = bound ? bound->node : NULL;
@@ -452,7 +452,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 
     if (has_rule)
         return nm_drop_dentry(dentry, flags);
-    return nm_call_orig_revalidate(nm_get_orig_dops(iop), parent_inode, name, dentry, flags);
+    return nm_call_orig_revalidate(nm_get_orig_dops(iop, dentry), parent_inode, name, dentry, flags);
 }
 
 
@@ -740,6 +740,7 @@ static int nm_iterate_noted(struct file *file, struct file *real_file, struct di
     proxy_ctx.rd = rd;
     res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
     ctx->pos = proxy_ctx.ctx.pos;
+    if (real_file != file) real_file->f_pos = ctx->pos; /* as in nm_iterate_view */
     nm_rd_note_real(rd, ctx->pos, proxy_ctx.compat);
     return res;
 }
@@ -775,6 +776,8 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
     } while (nm_rd_read_on(res, proxy_ctx.emitted, before, proxy_ctx.ctx.pos) && !fatal_signal_pending(current));
     ctx->pos = proxy_ctx.ctx.pos;
+    /* as iterate_dir() does: overlayfs moves its cursor only on a seek away from its file's own position */
+    if (!native_view) real_file->f_pos = ctx->pos;
     nm_rd_note_real(rd, ctx->pos, compat);
     if (res < 0 || proxy_ctx.emitted) return res;
     /* stopped by a fatal signal before the end of the real entries: no virtual phase yet */
@@ -969,6 +972,9 @@ static void nm_hijacked_evict_inode(struct inode *inode)
         nm_destroy_virtual_inode(inode);
         truncate_inode_pages_final(&inode->i_data);
         clear_inode(inode);
+        /* tmpfs frees by type (a link's text, a folder's name tree), and it set up neither for this inode; the permission
+         * bits stay for an RCU path walk, a block device's type for evict(), which on 5.10 puts i_bdev by it */
+        if ((inode->i_mode & S_IFMT) != S_IFBLK) inode->i_mode &= ~S_IFMT;
         return;
     }
     nm_destroy_hijacked_inode(inode);
@@ -1020,6 +1026,10 @@ static int nm_open(struct inode *inode, struct file *file)
     if (r_inode && r_inode->i_nlink && !nm_own_mapping(inode) && nm_can_read_direct(inode, file, info, r_inode) && !nm_inode_permission(r_inode, MAY_READ)) {
         nm_sync_inode_size(inode, r_inode);
         file->private_data = NULL;
+#ifdef FMODE_CAN_ODIRECT
+        /* fcntl(O_DIRECT) is checked against this bit: ext4 and f2fs set it in their own open, which did not run */
+        if (r_inode->i_sb->s_magic == EXT4_SUPER_MAGIC || r_inode->i_sb->s_magic == F2FS_SUPER_MAGIC) file->f_mode |= FMODE_CAN_ODIRECT;
+#endif
         return 0;
     }
 
@@ -1735,11 +1745,23 @@ static long nm_dir_compat_ioctl(struct file *file, unsigned int cmd, unsigned lo
 #endif
 #endif
 
+/* overlayfs keeps a place of its own that only its llseek moves: a real position goes on to the backing directory, a
+ * virtual cursor never does. The backing's answer does not count: it may bound offsets that its iterate takes */
+static loff_t nm_dir_llseek(struct file *file, loff_t offset, int whence)
+{
+    struct file *real_file = file->private_data;
+    loff_t ret = default_llseek(file, offset, whence);
+
+    if (ret >= 0 && real_file && !nm_rd_is_virtual(nm_rd_get(file, false), ret, nm_rd_compat()))
+        vfs_llseek(real_file, ret, SEEK_SET);
+    return ret;
+}
+
 static const struct file_operations nm_dir_fops = {
     .owner = THIS_MODULE,
     .open = nm_open,
     .release = nm_release,
-    .llseek = default_llseek,
+    .llseek = nm_dir_llseek,
     .read = generic_read_dir,
     .iterate_shared = nm_dir_iterate_dir,
 #if defined(NM_HAS_ITERATE)
@@ -1896,7 +1918,8 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
     ops->orig_fop = fop;
     ops->orig_dops = NULL;
     ops->node = node;
-    ops->sb_pseudo = nm_is_pseudo_fs(inode->i_sb);
+    /* proc keeps the stock entry an excluded uid looked up: it needs the revalidation, or everybody gets that entry */
+    ops->sb_pseudo = nm_is_pseudo_fs(inode->i_sb) && inode->i_sb->s_magic != PROC_SUPER_MAGIC;
     if (iop) {
         ops->fake_iop = *iop;
         ops->fake_iop.lookup = nm_hijacked_lookup;
@@ -2793,6 +2816,29 @@ static int nm_check_dir_rule_sb(const char *v_path, u16 v_len, const struct nm_r
     return err;
 }
 
+/* a name on tmpfs or ramfs is its dentry and nothing else: dropped for a rule it never comes back, so a rule for a name
+ * that is there already is refused */
+static int nm_check_tmpfs_name(const char *v_path, u16 v_len)
+{
+    struct path parent;
+    struct dentry *stock;
+    char *buf;
+    int name = v_len, err;
+
+    while (v_path[name - 1] != '/') name--;
+    if (!(buf = kmemdup_nul(v_path, name, GFP_KERNEL))) return -ENOMEM;
+    err = kern_path(buf, LOOKUP_FOLLOW, &parent);
+    kfree(buf);
+    if (err) return 0;
+    if (parent.dentry->d_sb->s_magic == TMPFS_MAGIC || parent.dentry->d_sb->s_magic == RAMFS_MAGIC) {
+        stock = nm_hash_and_lookup(parent.dentry, &(struct qstr)QSTR_INIT(v_path + name, v_len - name));
+        if (stock && d_is_positive(stock) && !nm_inode_is_virtual(d_inode(stock))) err = -EOPNOTSUPP;
+        dput(stock);
+    }
+    path_put(&parent);
+    return err;
+}
+
 static void nm_invalidate_cached_child(const char *path, u16 len)
 {
     char *buf;
@@ -2852,6 +2898,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
     kfree(r_buf);
     if (err) return err;
     if ((err = nm_check_dir_rule_sb(v_path, v_len, &new_rule))) goto out_rule;
+    if ((err = nm_check_tmpfs_name(v_path, v_len))) goto out_rule;
 
     u32 hash = nm_name_hash(v_path, v_len);
     fresh = !(node = nm_find_node(v_path, v_len, hash));

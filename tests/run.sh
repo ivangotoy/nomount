@@ -219,7 +219,7 @@ awk '/^static void nm_hijack_dentry_ops\(/,/^}$/' "$K_SRC" | grep -q 'dentry->d_
 # shared only where the filesystem's read path can take that (FUSE reads its own data from the file, tmpfs and
 # overlayfs have no readpage), and mmap needs the shared mapping (static check, both mmap entry points)
 awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'if (!nm_backing_mapping_unsafe(r_inode->i_sb)) inode->i_mapping = r_inode->i_mapping;' &&
-    grep -A6 '^static bool nm_backing_mapping_unsafe(' "$R/kernel/src/nomount.h" > "$W/unsafe" && grep -q 'case 0x65735546:' "$W/unsafe" &&
+    awk '/^static bool nm_backing_mapping_unsafe\(/,/^}$/' "$R/kernel/src/nomount.h" > "$W/unsafe" && grep -q 'case 0x65735546:' "$W/unsafe" &&
     grep -q 'case TMPFS_MAGIC:' "$W/unsafe" && grep -q 'case OVERLAYFS_SUPER_MAGIC:' "$W/unsafe" &&
     [ "$(grep -c 'if (nm_own_mapping(file_inode(desc->file))) return -ENODEV;\|if (nm_own_mapping(file_inode(file))) return -ENODEV;' "$K_SRC")" -eq 2 ] &&
     ok "driver: no backing mapping shared with FUSE, tmpfs or overlayfs, no mmap without it" || bad "driver: backing mapping shared with a filesystem that misuses the virtual file"
@@ -1949,6 +1949,15 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
         rm -rf "$ed/aa"
     else bad "nm.c build with NM_DEFAULT_TARGETS"; cat "$W/cc.out"
     fi
+    # a target the driver cannot take (EOPNOTSUPP): nm shows the number, a module's other rules still reach the driver
+    mkdir -p "$W/nomod/etc/nm-fake-dir"; : > "$W/nomod/etc/nm-fake-dir/a"; : > "$W/nomod/etc/nm-fake-dir/b"; refused='nm: the driver refused the request: errno 95'
+    export NM_FAKE_ADD_ERRNO=95; nm_split rule add /a /b; rc=$?; unset NM_FAKE_ADD_ERRNO
+    [ "$rc" -eq 1 ] && grep -qxF "$refused" "$W/nm.stderr" && ! grep -q 'same filesystem' "$W/nm.stderr" && ok "nm rule add of a target that is not supported: exit 1, errno 95 on stderr" ||
+        bad "nm rule add of a target that is not supported (rc=$rc): $(cat "$W/nm.stderr")"
+    export NM_FAKE_ADD_FAIL=/etc/nm-fake-dir/a:95; nm_split module load "$W/nomod" --targets=etc; rc=$?; unset NM_FAKE_ADD_FAIL
+    [ "$rc" -eq 1 ] && grep -q 'errno 95$' "$W/nm.stderr" && grep -qx 'nm_load_status=1' "$W/nm.stderr" && grep -qx 'path=/etc/nm-fake-dir/a' "$W/drv.log" && grep -qx 'path=/etc/nm-fake-dir/b' "$W/drv.log" &&
+        ok "nm module load with a target that is not supported: nm_load_status=1, errno 95, the other rule is sent" ||
+        bad "nm module load with a target that is not supported (rc=$rc): $(grep '^path=' "$W/drv.log" | tr '\n' ' ') $(cat "$W/nm.stderr")"
     # --- nm: words a command does not take, lists that cannot be written, kernel log lines
     # nm built with stand-ins for the driver, for /dev/kmsg and for a standard output that fails (tests/nm_fake_files.c), over
     # a modules dir of its own: alpha and delta are enabled, beta is disabled; the only partition is etc
@@ -2599,20 +2608,35 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror "$R/tests/readdir_
 elif [ -n "$CC" ]; then bad "readdir model build"; cat "$W/cc.out"
 else skp "readdir model (no C compiler)"; fi
 
-# --- driver stat answer and uid rules: the functions cut from kernel/src, compiled with stand-ins
+# --- driver stat answer: the functions cut from kernel/src, compiled with stand-ins
 drv_cut() { f=$1; shift; for p in "$@"; do sed -n "/^$p/,/^}/p" "$R/kernel/src/$f"; done; }
 {
-    drv_cut nomount.h 'struct nm_rule {' 'struct nm_rule_array {' 'static inline void nm_sync_inode_size(' 'static inline void nm_sync_inode_times(' 'static inline bool nm_is_immutable_fs('
+    drv_cut nomount.h 'static inline void nm_sync_inode_size(' 'static inline void nm_sync_inode_times(' 'static inline bool nm_is_immutable_fs('
     echo '#if 0'; drv_cut nomount.c 'static int nm_getattr(struct vfsmount'
 } > "$W/driver_cut.h"
-drv_cut nomount.c 'static bool nm_rules_overlap(' 'static struct nm_rule \*nm_select_rule(' 'static inline void nm_copy_rule(' \
-    'static int nm_add_rule_locked(' 'static int nm_del_rule_locked(' > "$W/driver_cut_rules.h"
 if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$W" "$R/tests/driver_model.c" -o "$W/driver-model" 2>"$W/cc.out"; then
     check "driver stat: size, times and blocks of an edited backing file, no birth time" "$W/driver-model" times
     check "driver stat: the immutable attribute on erofs only" "$W/driver-model" immutable
-    check "driver rules: --uid-range all beside the global rule, each deleted alone" "$W/driver-model" uidall
 elif [ -n "$CC" ]; then bad "driver model build"; cat "$W/cc.out"
 else skp "driver model (no C compiler)"; fi
+
+# --- the whole driver in a model of the kernel's file system layer (tests/driver/README.md): each tests/driver/*.c is a
+# program that prints its cases (<name> <text>) and runs the one it is given; a new file needs no change here
+for f in "$R"/tests/driver/*.c; do
+    prog=${f##*/}; prog=${prog%.c}
+    if [ -z "$CC" ]; then skp "driver $prog (no C compiler)"; continue; fi
+    if ! CC=$CC sh "$R/tests/driver/cc.sh" "$f" "$W/driver-$prog" > "$W/cc.out" 2>&1; then bad "driver $prog build"; sed 's/^/     /' "$W/cc.out"; continue; fi
+    if ! "$W/driver-$prog" > "$W/cases" 2>&1 || [ ! -s "$W/cases" ]; then bad "driver $prog names no cases"; sed 's/^/     /' "$W/cases"; continue; fi
+    while read -r c text; do check "driver $prog: $text" "$W/driver-$prog" "$c" < /dev/null; done < "$W/cases"
+done
+
+# --- what README.md says on mmap: the line that promises ENODEV names every filesystem whose files the driver refuses to
+# map (the cases incfs_map and map_kinds of tests/driver/backing.c), and the read-only shared mapping
+grep 'mmap' "$R/README.md" | grep 'ENODEV' > "$W/readme-mmap"
+grep -qi 'incfs' "$W/readme-mmap" &&
+    ok "README: mmap of a file on incfs is named as refused" || bad "README: mmap of a file on incfs is not named as refused"
+grep -q 'FUSE' "$W/readme-mmap" && grep -q 'tmpfs' "$W/readme-mmap" && grep -qi 'overlayfs' "$W/readme-mmap" && grep -q 'EACCES' "$W/readme-mmap" &&
+    ok "README: mmap is named as refused on FUSE, tmpfs and overlayfs, and as read-only when shared" || bad "README: the sentence on mmap lacks FUSE, tmpfs, overlayfs or the read-only shared mapping"
 
 # --- release cleanup (module-ci.sh release): delete only a release the forge still reports as a draft.
 # The publish PATCH may be applied by the forge while its reply is lost; deleting on "PUBLISHED != 1"

@@ -477,9 +477,14 @@ static inline struct nm_sop *nm_get_nm_sop(const struct super_operations *sop) {
     return NULL;
 }
 
-static inline const struct dentry_operations *nm_get_orig_dops(struct nm_dir_ops *iop)
+/* the dentry's own table where it has a copy: one folder of proc holds entries of several tables (kernel files, pids) */
+static inline const struct dentry_operations *nm_get_orig_dops(struct nm_dir_ops *iop, const struct dentry *dentry)
 {
-    return iop ? smp_load_acquire(&iop->orig_dops) : NULL;
+    const struct dentry_operations *dop = READ_ONCE(dentry->d_op);
+
+    if (!iop) return NULL;
+    if (dop && dop != &nm_dops && dop->d_revalidate == nm_dops.d_revalidate) return container_of(dop, struct nm_fake_dops, fake)->orig;
+    return smp_load_acquire(&iop->orig_dops);
 }
 
 static inline int nm_call_orig_revalidate(const struct dentry_operations *dops, struct inode *parent_inode,
@@ -494,11 +499,13 @@ static inline int nm_call_orig_revalidate(const struct dentry_operations *dops, 
 }
 
 /* page-cache reads on a virtual file pass the virtual struct file to the backing a_ops: FUSE takes its fuse_file
- * from file->private_data; tmpfs and overlayfs mappings have no readpage/read_folio at all */
+ * from file->private_data, incfs refuses a file that is not its own; tmpfs and overlayfs mappings have no
+ * readpage/read_folio at all */
 static bool nm_backing_mapping_unsafe(struct super_block *sb)
 {
     switch (sb->s_magic) {
     case 0x65735546: /* FUSE_SUPER_MAGIC, not in every kernel's magic.h */
+    case 0x5346434e49ULL & ULONG_MAX: /* INCFS_MAGIC_NUMBER, Android only */
     case TMPFS_MAGIC:
     case OVERLAYFS_SUPER_MAGIC:
         return true;
