@@ -519,7 +519,14 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     struct inode *inode;
     struct dentry *res = ERR_PTR(-ENOMEM);
 
-    if (rule_info->flags & NM_FLAG_WHITEOUT) goto negative_dentry;
+    if (rule_info->flags & NM_FLAG_WHITEOUT) {
+        if (!(flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET)) || sb_rdonly(dir->i_sb)) goto negative_dentry;
+        /* f2fs and ext4 trust this lookup and would add the hidden name a second time; without write access
+         * to the dir the answer stays that of any missing name */
+        int err = nm_inode_permission(dir, MAY_WRITE | MAY_EXEC);
+        res = ERR_PTR(err ? err : -EPERM);
+        goto out;
+    }
     if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }
     /* kernfs keeps its own s_op: its evict_inode would kernfs_put() a virtual inode's i_private */
     if (!nm_get_nm_sop(smp_load_acquire(&dir->i_sb->s_op))) { res = ERR_PTR(-EOPNOTSUPP); goto out; }
