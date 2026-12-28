@@ -24,7 +24,7 @@ check_imports() {
     [ -z "$bad" ] || { printf '%s would not load:\n%s\n' "$1" "$bad" >&2; return 1; }
 }
 
-# Kernels that build NoMount in (CONFIG_NOMOUNT=y) compile the code the module build leaves out (#ifndef MODULE,
+# Kernels that build NoMount in (CONFIG_NOMOUNT=y) compile the code without what only a module has (#ifdef MODULE,
 # unused-only-in-modules statics) and stop on warnings: the source is also compiled that way against the arm64 kdir,
 # and a failed compile or any warning stops the build.
 #   check_builtin <kernel/src> <work dir>

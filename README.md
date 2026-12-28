@@ -89,7 +89,7 @@ Since NoMount operates at the VFS layer, it requires kernel-level integration. H
 * **Standard GKI Kernels (5.10+):** You **DO NOT** need to modify your kernel. The NoMount release ZIP includes pre-compiled LKMs (Loadable Kernel Modules) that will inject the VFS subsystem automatically upon flashing.
 * **Legacy Kernels (< 5.10) and Strict Kernels:** If you are on an older kernel (e.g., 4.14, 4.19) or a strictly locked kernel (e.g., Sultan kernels with `CONFIG_INTEGRATED_MODULES=y`), the pre-compiled LKMs will not load. You will need to integrate NoMount directly into your kernel source or compile a specific LKM for your device.
 
-For detailed instructions on how to patch your kernel source or compile a custom LKM, please read [kernel/README.md](kernel/README.md).
+For detailed instructions on how to patch your kernel source or compile a custom LKM, please read [kernel/README.md](kernel/README.md). Its setup script takes the source from upstream (maxsteeel/nomount), without this fork's changes; for these, use `kernel/src` of this repository.
 
 ### How to Install the NoMount Metamodule
 
@@ -122,7 +122,7 @@ The subsystem is controlled via the `nm` binary. The CLI uses a simple command s
 | `nm rule add --whiteout <vpath>` | Hide the file/directory at `vpath` (whiteout). |
 | `nm rule add --opaque <vdir> <rdir>` | Hide the original contents of `vdir` and use `rdir` as the new base. |
 | `nm rule del <vpath>` | Remove a specific injection rule. |
-| `nm rule list [--json] [--mod=<id\|path>]` | Show currently active injection rules (optionally filtered by module; `json` without the dashes works too). |
+| `nm rule list [--json] [--mod=<id\|path>]` | Show currently active injection rules (optionally filtered by module, whose whiteouts are then not listed: a whiteout names no module; `json` without the dashes works too). |
 | `nm rule clear` | Flush all rules immediately. |
 
 > **Rules whose target is on a writable mount are root-only configuration.** Module rules target the read-only system partitions. A rule for a path on a writable mount (for example under `/data`) is supported, but only root should set one up, and only for files nothing else renames or links: on a writable mount, a `RENAME_EXCHANGE` started from a directory NoMount does not manage, or a hardlink into such a directory, hands the redirected file to the filesystem underneath, which then works on a file that is not its own. Such a rule also ties two filesystems together: a write through the redirected file waits while its backing filesystem is frozen, so on kernels that freeze filesystems for suspend, a write in flight can hang the suspend.
@@ -146,7 +146,7 @@ Instead of scoping rules, you can globally isolate a UID so it sees the stock fi
 | `nm uid del <uid> [<uid> ...]` | Remove app UIDs from the exception list. |
 | `nm uid list` | List all isolated UIDs. |
 | `nm uid clear` | Clear all isolated UIDs. |
-| `nm uid block_isolated on/off` | Toggle blocking for Android isolated processes (UIDs 90000-99999); `1` and `0` work too. |
+| `nm uid block_isolated on/off` | Toggle blocking for Android isolated processes (UIDs 90000-99999 of every Android user); `1` and `0` work too. |
 | `nm uid block_isolated` | Print the blocking state: `1` (on) or `0` (off). |
 
 ### Module Commands
@@ -161,7 +161,7 @@ Instead of scoping rules, you can globally isolate a UID so it sees the stock fi
 ### General Commands
 | Command | Description |
 | --- | --- |
-| `nm clear all` | Flush all rules and UID blocks immediately (`nm clear` alone does the same). |
+| `nm clear all` | Flush all rules and UID blocks immediately (`nm clear` alone does the same); the `block_isolated` switch stays as it is. |
 | `nm clear rules` | Flush all rules (same as `nm rule clear`). |
 | `nm clear uid` | Clear all isolated UIDs (same as `nm uid clear`). |
 | `nm version` | Show the kernel subsystem version. |
@@ -182,7 +182,7 @@ The first word alone also works for the common commands:
 | `nm v`, `nm -v` | `nm version` |
 
 ### Exit Codes and Messages
-Lists and the version go to stdout; every error goes to stderr.
+Lists, the version and the usage go to stdout; every error goes to stderr.
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Done. |
@@ -193,7 +193,7 @@ Lines on stderr that scripts can match:
 | Line | Meaning |
 | --- | --- |
 | `nm: no NoMount driver answered: errno <n>` | No driver took the request: the driver is not loaded, or `nm` does not run as root (`errno 19`). Printed once per run, for a one-page and a multipage request alike; the check whether the driver takes multipage requests prints nothing. |
-| `nm: the driver refused the request: errno <n>` | The driver answered with an error and the command printed nothing else. |
+| `nm: the driver refused the request: errno <n>` | The driver answered with an error. For `nm rule add` and `nm rule del` it can follow a more exact line, like the EXDEV one below. |
 | `nm_load_status=<0\|1>`, `nm_unload_status=<0\|1>` | Result of `nm module load` / `nm module unload` for one module path. `nm_load_status=1` (exit code 1) also when the driver refused a rule of the second walk of a module with a dangling symlink, with an older one-page driver as with the current one. |
 | `nm: a rule was refused: its backing is on the same filesystem as its target (EXDEV); the rest of the batch was still processed` | A rule's real path is on the filesystem it would be injected into. |
 | `nm: module load: duplicate entry exists, continuing` | `nm module load` found rules that already exist (a module loaded twice); it exits 0 unless the driver refused another rule of the module. An older one-page driver answers each request of the first walk with its first failed rule only, so a rule it refuses after a duplicate in the same request is not reported there. |

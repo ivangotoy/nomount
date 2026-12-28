@@ -170,10 +170,13 @@ Notes:
 - Also in this release: upstream's WebUI changes up to 3b1ba84. While no NoMount driver answers, the WebUI hides the tabs and controls that need one; each tab loads once while its data is valid and again after a failed load, and a list that recovers from an error keeps its layout. Upstream's module script changes of that range are not taken: the fork keeps its per-module boot loop, its locks and its boot status descriptions.
 
 ### Fork fixes after v2.3.1-1116
-- Also in this release: upstream's v2.4.0 changes up to ad478af (the list at the top of this file), except the three below.
-- module/: not taken from upstream: the bootloop guard that lets unfinished boots pass before it acts. In this fork one boot that started NoMount and never completed still turns on Safe Mode, charging boots included. The disable reason file and the shared preflight function are not taken either; the fork keeps its per-module boot loop and its boot status descriptions.
+- Also in this release: upstream's v2.4.0 changes up to ad478af (the list at the top of this file), except what the next lines name.
+- module/: not taken from upstream: the bootloop guard that lets unfinished boots pass before it acts. In this fork one boot that started NoMount and never completed still turns on Safe Mode, charging boots included. The disable reason file and the shared preflight function with its version line in the boot log are not taken either; the fork keeps its per-module boot loop and its boot status descriptions.
 - kernel/: not taken from upstream: the copy of the SELinux label through `security_inode_getsecctx` and `security_inode_notifysecctx`. No GKI symbol list names these two functions. The label of a redirected file still comes from its backing file, through the xattr handlers.
 - kernel/: not taken from upstream: its directory listing cursor and the listing shortcut for directories that need no filtering; the fork's listing stays.
-- kernel/: `stat` of a redirected file on squashfs or erofs is answered from the virtual file and reports the immutable attribute, as a stock file there does.
-- module/: on android17-6.18 the installer picks the driver of the kernel's KMI generation, kg5 or kg6, and stops when it cannot tell which one the kernel is. The zip has a driver for each.
-- nm: `nm rule list --mod=<id|path>` lists the rules of one module.
+- kernel/: direct reads leave out tmpfs and files with fs-verity, and `fsync` goes through the backing file, where upstream's list says otherwise.
+- kernel/: not taken from upstream: `--uid-range all` as another word for the global rule. It stays a scoped rule that wins over the global one, as README.md says.
+- kernel/: `stat` of a redirected file on squashfs or erofs is answered from the virtual file with the backing file's current size, times and blocks. On erofs it reports the immutable attribute, as a stock file there does.
+- module/: on kernel 6.18 the installer picks the driver of the kernel's KMI generation, kg5 or kg6; the zip has one for each. On android17-6.18 it stops when it cannot tell the generation, except when NoMount is built into the kernel; on a 6.18 kernel without an Android version in its name it then tries both. A driver of your own named as kernel/README.md says is tried after the shipped one.
+- nm: `nm rule list --mod=<id|path>` lists the rules of one module, without its whiteouts: a whiteout names no module.
+- webui/: the new unload and load of a module that another loader injected touches only rules whose files lie in that module's folder, brings all of them back after an unload that failed half way, and does not load anything while Safe Mode is on. Its whiteouts stay as they are.
