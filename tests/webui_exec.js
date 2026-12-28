@@ -825,51 +825,13 @@ esac
                 is('card', p.look('ext'), 'Active, 1 files, Hot Unload');
             });
 
-            // Hot Load of an external module tries every saved rule; what is refused stays saved. `rest` is what a person
-            // does next, whatever the button says after a refresh of the list: all out, then all in
+            // a rule that is refused stays saved. `rest` is what a person does next, whatever the button says after a refresh
+            // of the list: all out, then all in
             const rest = async (p, id) => {
                 await p.refresh();
                 if (/Hot Unload/.test(p.look(id))) await p.hot(id);
                 await p.hot(id);
             };
-            for (const [which, gone, left] of [['first', 'a', 'b@10123 b@10456 c'], ['middle', 'b@10123', 'a b@10456 c']])
-                await row(`Hot Load of an external module whose ${which} file is missing brings the others back`, async (is) => {
-                    external('ext', ['a', 'b@10123', 'b@10456', 'c']);
-                    const p = await openPage();
-                    await p.hot('ext');
-                    is('rules after Hot Unload', rulesNow(), '');
-                    fs.rmSync(`${mods}/ext/files/${gone}`);
-                    await p.hot('ext');
-                    is('rules', rulesNow(), left);
-                    is('message', says(p, /errno 2\b/), 'said');
-                    put(`${mods}/ext/files/${gone}`);
-                    await rest(p, 'ext');
-                    is('rules with the file back', rulesNow(), 'a b@10123 b@10456 c');
-                });
-            await row('Hot Load of an external module with two refused rules shows the first error', async (is) => {
-                external('ext', ['a', 'b', 'c', 'd']);
-                const p = await openPage();
-                await p.hot('ext');
-                set('refuse', '/system/etc/b 20\n/system/etc/c 12');
-                await p.hot('ext');
-                is('rules', rulesNow(), 'a d');
-                is('message', says(p, /errno 20\b/), 'said');
-                set('refuse');
-                await rest(p, 'ext');
-                is('rules once nothing is refused', rulesNow(), 'a b c d');
-            });
-            await row('Hot Load of an external module with a rule that is refused without a word: an error, and the rule stays saved', async (is) => {
-                external('ext', ['a', 'b', 'c']);
-                const p = await openPage();
-                await p.hot('ext');
-                set('refuse', '/system/etc/b 7');
-                await p.hot('ext');
-                is('rules', rulesNow(), 'a c');
-                is('messages', p.toasts.length, 1);
-                set('refuse');
-                await rest(p, 'ext');
-                is('rules once nothing is refused', rulesNow(), 'a b c');
-            });
 
             // --- what stays as it is
             for (const [name, marks, off, on] of [
@@ -1122,13 +1084,13 @@ esac
                 external('ext', ['a', 'b', 'c', 'd']);
                 const p = await openPage();
                 await p.hot('ext');
-                set('refuse', '/system/etc/a 12');
+                set('refuse', '/system/etc/d 12');
                 let drawn;
                 p.before = (c) => { if (/\brule add\b/.test(c) && c.includes('/system/etc/c')) { p.before = null; drawn = p.refresh(); } };
                 await p.hot('ext');
                 await drawn;
                 is('refreshed', !!drawn, true);
-                is('rules', rulesNow(), 'b c d');
+                is('rules', rulesNow(), 'a b c');
                 is('card', p.look('ext'), 'Active, 3 files, Hot Unload');
             });
         } finally { fs.rmSync(root, { recursive: true, force: true }); }

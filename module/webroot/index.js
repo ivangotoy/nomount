@@ -1106,16 +1106,11 @@ async function unloadExternalModule(modId) {
 async function loadExternalModule(modId) {
     const rules = externalSnapshots.get(modId);
     if (!rules) throw new Error('No saved rules for this module (reload lost the snapshot)');
-    // a refused rule does not keep back the others: it stays saved for the next try
-    let firstError = null;
     for (const [key, r] of rules) {
         const { errno, stderr } = await exec(`if [ -f ${FILES.disable} ]; then echo 'Safe Mode is on' >&2; false; else ${ruleAddCmd(r)}; fi`);
-        if (errno) firstError ||= new Error(stderr || `Failed to add rule: ${r.virtual}`);
-        else rules.delete(key);
-        // it refuses them all, and none may follow when it ends meanwhile
-        if (/^Safe Mode is on/.test(stderr)) break;
+        if (errno) throw new Error(stderr || `Failed to add rule: ${r.virtual}`);
+        rules.delete(key);
     }
-    if (firstError) throw firstError;
     externalSnapshots.delete(modId);
 }
 
