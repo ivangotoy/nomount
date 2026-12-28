@@ -740,6 +740,7 @@ static int nm_iterate_noted(struct file *file, struct file *real_file, struct di
     proxy_ctx.rd = rd;
     res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
     ctx->pos = proxy_ctx.ctx.pos;
+    if (real_file != file) real_file->f_pos = ctx->pos; /* as in nm_iterate_view */
     nm_rd_note_real(rd, ctx->pos, proxy_ctx.compat);
     return res;
 }
@@ -775,6 +776,8 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
     } while (nm_rd_read_on(res, proxy_ctx.emitted, before, proxy_ctx.ctx.pos) && !fatal_signal_pending(current));
     ctx->pos = proxy_ctx.ctx.pos;
+    /* as iterate_dir() does: overlayfs moves its cursor only on a seek away from its file's own position */
+    if (!native_view) real_file->f_pos = ctx->pos;
     nm_rd_note_real(rd, ctx->pos, compat);
     if (res < 0 || proxy_ctx.emitted) return res;
     /* stopped by a fatal signal before the end of the real entries: no virtual phase yet */
@@ -1023,6 +1026,10 @@ static int nm_open(struct inode *inode, struct file *file)
     if (r_inode && r_inode->i_nlink && !nm_own_mapping(inode) && nm_can_read_direct(inode, file, info, r_inode) && !nm_inode_permission(r_inode, MAY_READ)) {
         nm_sync_inode_size(inode, r_inode);
         file->private_data = NULL;
+#ifdef FMODE_CAN_ODIRECT
+        /* fcntl(O_DIRECT) is checked against this bit: ext4 and f2fs set it in their own open, which did not run */
+        if (r_inode->i_sb->s_magic == EXT4_SUPER_MAGIC || r_inode->i_sb->s_magic == F2FS_SUPER_MAGIC) file->f_mode |= FMODE_CAN_ODIRECT;
+#endif
         return 0;
     }
 
@@ -1738,11 +1745,23 @@ static long nm_dir_compat_ioctl(struct file *file, unsigned int cmd, unsigned lo
 #endif
 #endif
 
+/* overlayfs keeps a place of its own that only its llseek moves: a real position goes on to the backing directory, a
+ * virtual cursor never does. The backing's answer does not count: it may bound offsets that its iterate takes */
+static loff_t nm_dir_llseek(struct file *file, loff_t offset, int whence)
+{
+    struct file *real_file = file->private_data;
+    loff_t ret = default_llseek(file, offset, whence);
+
+    if (ret >= 0 && real_file && !nm_rd_is_virtual(nm_rd_get(file, false), ret, nm_rd_compat()))
+        vfs_llseek(real_file, ret, SEEK_SET);
+    return ret;
+}
+
 static const struct file_operations nm_dir_fops = {
     .owner = THIS_MODULE,
     .open = nm_open,
     .release = nm_release,
-    .llseek = default_llseek,
+    .llseek = nm_dir_llseek,
     .read = generic_read_dir,
     .iterate_shared = nm_dir_iterate_dir,
 #if defined(NM_HAS_ITERATE)
