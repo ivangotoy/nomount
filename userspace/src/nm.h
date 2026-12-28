@@ -171,6 +171,8 @@ struct nm_walk {
     size_t root_len;
     int has_injectable;
     int retry;
+    int dead;                    /* dead links in the module's own folders */
+    int sent;
     int per_rule;
     int error;
     const char *targets;
@@ -700,6 +702,7 @@ static void nm_emit(struct nm_walk *ctx, unsigned flags) {
         rc = nm_collect_mapping(ctx, flags);
     } else {
         const char *real = ctx->payload->cmd == NM_CMD_ADD_RULE && !(flags & NM_FLAG_WHITEOUT) ? ctx->path : NULL;
+        ctx->sent++;
         rc = nm_queue_rule(ctx->payload, &global_rule, flags, NULL, nm_vpath(ctx), real);
         if (!rc && ctx->per_rule) rc = nm_flush_rules(ctx->payload);
     }
@@ -817,6 +820,16 @@ static int nm_skip_partition_symlink(struct nm_walk *ctx)
     return nm_dir_exists(dev) > 0;
 }
 
+/* is the folder of ctx->path one of the module, and not one of the device that a link led to? */
+static noinline int nm_in_module(struct nm_walk *ctx)
+{
+    char real[PATH_MAX], *name = strrchr(ctx->path, '/');
+    *name = '\0';
+    int in = realpath(ctx->path, real) && nm_path_prefix(real, strlen(real), ctx->path, ctx->root_len);
+    *name = '/';
+    return in;
+}
+
 /* --- module traversal --- */
 
 static int nm_marker(int fd, const char *name) {
@@ -901,9 +914,12 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
             if (errno != ENOENT && errno != ENOTDIR) return -errno;
             /* The target may be a rule still queued in this batch. */
             ctx->retry = 1;
+            ctx->dead += nm_in_module(ctx);
             return 0;
         }
         type = st.st_mode >> 12;
+        /* Only a 0/0 device is a whiteout: a link to another one (/dev/null) is sent as the link, like one to a file. */
+        if (type == DT_CHR && st.st_rdev) type = DT_REG;
         if (type == DT_DIR && nm_skip_partition_symlink(ctx)) return 0;
         if (ctx->catalog && (rc = nm_collect_mapping(ctx, type == DT_DIR ? NM_FLAG_VIRTUAL_DIR : 0))) return rc;
     }
@@ -937,6 +953,8 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
             nm_warn_loop(ctx->path);
             rc = 0;
         }
+        /* It vanished after its folder was read. */
+        if (rc == -ENOENT) rc = 0;
         ctx->path[len] = '\0';
         if (rc) break;
     }
@@ -960,7 +978,7 @@ static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
         if (rc) return rc;
         rc = nm_walk_module(ctx, AT_FDCWD, ctx->path, DT_UNKNOWN, NULL);
         ctx->path[ctx->root_len] = '\0';
-        if (rc) return rc;
+        if (rc && rc != -ENOENT) return rc;
     }
     return rc;
 }
@@ -999,6 +1017,7 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
 {
     static const char note[] = "nm: module load: duplicate entry exists, continuing\n";
     struct nm_walk ctx = { .payload = payload };
+    int dead = INT_MAX, gone = INT_MAX, sent = 0, idle = 0;
     int rc = 0;
 
     if (!realpath(mod_path, ctx.path)) rc = -errno;
@@ -1008,9 +1027,9 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
         for (int pass = 0; ; pass++) {
             int flush, queue, dup;
             payload->arg1 = payload->data_size = 0;
-            ctx.retry = 0;
+            ctx.retry = ctx.dead = ctx.sent = 0;
             ctx.error = 0;
-            /* An older (one-page) driver answers a request with the status of its first failed rule. On the second
+            /* An older (one-page) driver answers a request with the status of its first failed rule. On a later
              * pass the first rules are the ones already added (-EEXIST): one rule per request keeps a refused rule
              * from hiding behind them. */
             ctx.per_rule = pass && !nm_enable_multipage(payload);
@@ -1023,7 +1042,20 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             if (is_load && queue == -EEXIST) queue = 0;
             rc = queue ? queue : flush;
             if (!rc && dup && !pass) write_strn(STDERR_FILENO, note, sizeof(note) - 1);
-            if (rc || !is_load || !ctx.retry || pass) break;
+            /* The backing of a rule vanished: the next walk does not find it. If that one sends no rule less, the
+             * driver refused for another reason. */
+            if (is_load && rc == -ENOENT && ctx.sent < gone) {
+                gone = ctx.sent;
+                continue;
+            }
+            if (rc || !is_load || !ctx.retry) break;
+            /* Walk on while links come to life. New rules alone, found through a link to a folder of the device, are
+             * worth one more walk only: where the rules land in that folder, every walk finds new ones. */
+            if (ctx.dead < dead) {
+                dead = ctx.dead;
+                idle = 0;
+            } else if (ctx.sent <= sent || idle++) break;
+            sent = ctx.sent;
         }
     } else if (!rc) rc = -ENOTDIR;
     return rc;
