@@ -285,7 +285,7 @@ long nm_test_syscall(long nr, ...)
             if (rf) {
                 if (!fgets(line, sizeof(line), rf)) { total = k; break; }
                 if (idx++ < k) continue;
-                if (sscanf(line, "%u %u %u %u %u %511s %511s", &h.flags, &h.uid, &h.uid_end, &h.deny_start, &h.deny_end, v, r) != 7) {
+                if (sscanf(line, "%u %u %u %u %u %511s %511[^\n]", &h.flags, &h.uid, &h.uid_end, &h.deny_start, &h.deny_end, v, r) != 7) {
                     p->status = -EINVAL;
                     break;
                 }

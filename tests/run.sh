@@ -1428,9 +1428,9 @@ g_row "a power cut after a completed boot is no bootloop" $?
 # a boot without a driver that completed, then a power cut; the marker of that boot may be on the disk by now
 g_new; G_LOADER=none; g_boot a; g_held; rc=$?; g_complete; g_crash disk; G_LOADER=ksud; g_boot b; [ "$rc" -eq 0 ] && g_injected && ! g_safe
 g_row "a power cut after a completed boot without a driver is no bootloop" $?
-g_new; g_boot a; cat "$G/crash-driver.marker" "$G/crash-module.marker" > "$G/markers"
-[ "$(cat "$G/markers")" = "$(printf 'boot-a\nboot-a')" ] && g_injected && [ "$(cat "$G/ram/nomount/.booting")" = boot-a ]
-g_row "the marker holds this boot's id before the driver is loaded and before the first module" $?
+g_new; g_boot a; cat "$G/crash-driver.marker" "$G/crash-module.marker" "$G/crash-driver/nomount/.booting" "$G/crash-module/nomount/.booting" > "$G/markers"
+[ "$(cat "$G/markers")" = "$(printf 'boot-a\nboot-a\nboot-a\nboot-a')" ] && g_injected && [ "$(cat "$G/ram/nomount/.booting")" = boot-a ]
+g_row "the marker holds this boot's id, on the disk too, before the driver is loaded and before the first module" $?
 g_new; rc=0
 for b in a b c; do g_boot $b; g_injected && ! g_safe || rc=1; g_complete; [ ! -e "$G/ram/nomount/.booting" ] || rc=1; done
 g_start d; g_run metamount.sh; g_injected && g_run post-fs-data.sh && g_injected && ! g_safe || rc=1
