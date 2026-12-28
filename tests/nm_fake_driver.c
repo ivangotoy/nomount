@@ -28,6 +28,12 @@
  *     status is its first failed rule's (the current driver lets a real error
  *     replace -EEXIST)
  *   NM_FAKE_ISOLATED=1: the isolated-uid block is on (the state request answers "1\n", else "0\n")
+ *   NM_FAKE_STATE=<dir>: what one nm sends is there for the next, as in a driver that stays loaded: <dir>/rules
+ *     (lines as in NM_FAKE_RULE_FILE), <dir>/uids and <dir>/isolated. An add takes the place of the rule with the same
+ *     uids and vpath, a uid that is there answers -EEXIST, one that is not -ENOENT, a clear of the rules or of all
+ *     leaves the isolated-uid block as it is. Requests take turns.
+ *   NM_FAKE_CLEAR_SLOW=1 (with NM_FAKE_STATE): a clear of the rules takes effect when <dir>/go is there, else after
+ *     2 seconds; <dir>/clearing is there until then
  */
 #include <errno.h>
 #include <stdarg.h>
@@ -35,6 +41,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #define FAKE_MAGIC 0x4E4F4D4F554E54ULL
 #define FAKE_MAX_PAYLOAD (1024 * 1024)
@@ -71,6 +79,52 @@ static unsigned int env_uint(const char *name, unsigned int def)
 {
     const char *v = getenv(name);
     return v && *v ? (unsigned int)strtoul(v, NULL, 10) : def;
+}
+
+/* the file of the kept state, NULL without NM_FAKE_STATE */
+static const char *state_file(const char *name)
+{
+    static char path[3][4096];
+    static int turn;
+    char *p = path[turn = (turn + 1) % 3];
+    if (!getenv("NM_FAKE_STATE")) return NULL;
+    snprintf(p, sizeof(path[0]), "%s/%s", getenv("NM_FAKE_STATE"), name);
+    return p;
+}
+
+/* takes the lines out that end their first field with key (all lines for a NULL key), then appends add; how many went */
+static int state_change(const char *name, const char *key, const char *add)
+{
+    char old[4096], line[1200];
+    const char *file = state_file(name);
+    FILE *in, *out;
+    int gone = 0;
+    snprintf(old, sizeof(old), "%s", state_file("old"));
+    if (rename(file, old) && errno != ENOENT) exit(99);
+    in = fopen(old, "r");
+    if (!(out = fopen(file, "w"))) exit(99);
+    while (in && fgets(line, sizeof(line), in)) {
+        const char *rest = strchr(line, ' ');
+        if (!key || (rest && !strncmp(rest, key, strlen(key)))) gone++;
+        else fputs(line, out);
+    }
+    if (add) fputs(add, out);
+    if (in) { fclose(in); remove(old); }
+    fclose(out);
+    return gone;
+}
+
+/* the second fields of a state file, joined by spaces */
+static char *state_words(const char *name)
+{
+    static char words[4096];
+    char line[1200], word[600];
+    FILE *in = fopen(state_file(name), "r");
+    words[0] = 0;
+    while (in && fgets(line, sizeof(line), in))
+        if (sscanf(line, "%*s %599s", word) == 1 && strlen(words) + strlen(word) + 2 < sizeof(words)) strcat(strcat(words, word), " ");
+    if (in) fclose(in);
+    return words;
 }
 
 /* add (r_len present) or del records from arg1 to data_size, as the driver walks them */
@@ -113,6 +167,14 @@ static void walk_rules(struct fake_payload *p, unsigned int avail, FILE *f, int 
             /* an older driver keeps the batch's first error; the current one lets a real error replace -EEXIST */
             if (err && (!p->status || (!getenv("NM_FAKE_ONE_PAGE") && p->status == -EEXIST && err != -EEXIST)))
                 p->status = err;
+            if (!err && state_file("rules")) {
+                struct fake_rule_hdr h = { 0 };
+                char key[600], rule[1200];
+                memcpy(add ? (char *)&h : (char *)&h.uid, p->buffer + pos, add ? sizeof(h) : 4 * sizeof(h.uid));
+                snprintf(key, sizeof(key), " %u %u %u %u %.*s ", h.uid, h.uid_end, h.deny_start, h.deny_end, (int)v_len, p->buffer + pos + hdr);
+                snprintf(rule, sizeof(rule), "%u%s%.*s\n", h.flags, key, r_len ? (int)r_len : 1, r_len ? p->buffer + pos + hdr + v_len : "-");
+                state_change("rules", key, add ? rule : NULL);
+            }
         }
         pos += hdr + v_len + r_len;
     }
@@ -171,6 +233,13 @@ long nm_test_syscall(long nr, ...)
         return -1;
     }
     p->status = 0;
+    if (getenv("NM_FAKE_CLEAR_SLOW") && state_file("rules") && (p->cmd == 6 || p->cmd == 7)) {
+        FILE *c = fopen(state_file("clearing"), "w");
+        if (c) fclose(c);
+        for (int i = 0; i < 200 && access(state_file("go"), F_OK); i++) usleep(10000);
+    }
+    static FILE *lock; /* held until this nm ends */
+    if (state_file("lock") && !lock && (!(lock = fopen(state_file("lock"), "a")) || flock(fileno(lock), LOCK_EX))) exit(99);
     switch (p->cmd) {
     case 1: /* NM_CMD_GET_VERSION */
         memcpy(p->buffer, "23", 2);
@@ -183,12 +252,29 @@ long nm_test_syscall(long nr, ...)
     case 3: /* NM_CMD_DEL_RULE */
         walk_rules(p, avail, f, 0, "NM_FAKE_DEL_ERRNO");
         break;
+    case 4: case 5: /* NM_CMD_ADD_UID, NM_CMD_DEL_UID */
+        if (state_file("uids")) {
+            char key[16], line[20];
+            snprintf(key, sizeof(key), " %u\n", p->target_uid);
+            snprintf(line, sizeof(line), "uid%s", key);
+            if (state_change("uids", key, p->cmd == 4 ? line : NULL)) p->status = p->cmd == 4 ? -EEXIST : 0;
+            else p->status = p->cmd == 4 ? 0 : -ENOENT;
+        }
+        break;
+    case 6: case 7: case 8: /* NM_CMD_CLEAR_ALL, NM_CMD_CLEAR_RULES, NM_CMD_CLEAR_UIDS */
+        if (state_file("rules") && p->cmd != 8) state_change("rules", NULL, NULL);
+        if (state_file("uids") && p->cmd != 7) state_change("uids", NULL, NULL);
+        if (state_file("clearing")) remove(state_file("clearing"));
+        break;
+    case 11: /* NM_CMD_BLOCK_ISOLATED_UIDS */
+        if (state_file("isolated")) state_change("isolated", NULL, p->arg1 ? "isolated on\n" : NULL);
+        break;
     case 12: /* NM_CMD_GET_ISOLATED_STATE: as the driver, the state and a newline */
-        memcpy(p->buffer, getenv("NM_FAKE_ISOLATED") ? "1\n" : "0\n", 2);
+        memcpy(p->buffer, (state_file("isolated") ? *state_words("isolated") : getenv("NM_FAKE_ISOLATED") != NULL) ? "1\n" : "0\n", 2);
         p->data_size = 2;
         break;
     case 9: { /* NM_CMD_GET_LIST: rule k is line k of NM_FAKE_RULE_FILE, else /v<k> -> /r<k> */
-        const char *rule_file = getenv("NM_FAKE_RULE_FILE");
+        const char *rule_file = getenv("NM_FAKE_STATE") ? state_file("rules") : getenv("NM_FAKE_RULE_FILE");
         FILE *rf = rule_file ? fopen(rule_file, "r") : NULL;
         unsigned int total = rf ? ~0U : env_uint("NM_FAKE_RULES", 0), k = p->arg1, idx = 0;
         char line[1024];
@@ -223,7 +309,7 @@ long nm_test_syscall(long nr, ...)
         break;
     }
     case 10: { /* NM_CMD_GET_UIDS */
-        char *list = strdup(getenv("NM_FAKE_UIDS") ? getenv("NM_FAKE_UIDS") : ""), *s = list, *tok;
+        char *list = strdup(state_file("uids") ? state_words("uids") : getenv("NM_FAKE_UIDS") ? getenv("NM_FAKE_UIDS") : ""), *s = list, *tok;
         unsigned int idx = 0, start = p->arg1;
         p->data_size = 0;
         while ((tok = strtok(s, " "))) {

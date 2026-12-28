@@ -519,6 +519,173 @@ run_script post-fs-data.sh; rc=$?
 if [ "$rc" -eq 0 ] && [ ! -e "$D/disable" ]; then ok "post-fs-data.sh: leftover mkdir-lock dirs of the previous version do not block boot"
 else bad "post-fs-data.sh with leftover lock dirs (rc=$rc)"; cat "$W/script.out"; fi
 
+# --- KernelSU's soft restart (ksud soft-reboot) with the real scripts, the real nm and a fake driver that stays loaded: Android
+# starts again on the same kernel. The order is ksud's: emulated-soft-reboot.d and emulated-soft-reboot.sh (NoMount's first, then
+# those of the enabled modules, together up to 5 seconds), Android stops, post-fs-data.d, updated modules moved into place,
+# modules marked for removal deleted, post-fs-data.sh, metamount.sh, Android starts, service.sh, boot-completed.sh. A stage
+# whose script is not there is passed over. The modules inject into etc, a folder every host has.
+SCC=$(command -v cc || command -v gcc || command -v clang || true)
+KS="$W/ksu"; KM="$KS/modules"; KD="$W/ksu-driver"; KNM="$W/ksu-nm"
+if [ -n "$SCC" ] && [ -d /etc ] && "$SCC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main -DNM_DEFAULT_TARGETS='"etc"' -c "$R/userspace/src/nm.c" -o "$W/ksu-nm.o" 2> "$W/ksu-cc.out" &&
+   "$SCC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$W/ksu-nm.o" -o "$KNM" 2>> "$W/ksu-cc.out"; then
+    kto=; have timeout && kto="timeout 30"
+    ks_nm() { NM_FAKE_STATE="$KD" "$KNM" "$@"; }
+    # a script as ksud runs it: from its own folder, with NoMount's nm on PATH (first here: a PC may have another nm)
+    ks_run() { (cd "${1%/*}" && KSU=true KSU_MODULE=nomount NM_FAKE_STATE="$KD" NOMOUNT_MODULES_DIR="$KM" MODULE_DIR="$KM" PATH="$KS/bin:$PATH" $kto sh "$1") >> "$W/script.out" 2>&1; }
+    ks_common() { for s in "$KS/$1.d"/*; do [ ! -f "$s" ] || ks_run "$s"; done; }
+    # KRC is the exit status of NoMount's own script, 0 when there is none
+    ks_scripts() {
+        KRC=0; [ ! -f "$KM/nomount/$1" ] || { ks_run "$KM/nomount/$1"; KRC=$?; }
+        for s in "$KM"/*; do
+            case $s in */nomount) continue ;; esac
+            [ ! -f "$s/$1" ] || [ -e "$s/disable" ] || [ -e "$s/remove" ] || ks_run "$s/$1"
+        done
+    }
+    ks_soft_stage() { ks_common emulated-soft-reboot; ks_scripts emulated-soft-reboot.sh; }
+    ks_modules() {
+        for m in "$KS/modules_update"/*; do
+            [ -d "$m" ] || continue
+            t="$KM/${m##*/}"; off=; [ ! -e "$t/disable" ] || off=1
+            rm -rf "$t"; mv "$m" "$t"; [ -z "$off" ] || : > "$t/disable"
+        done
+        for m in "$KM"/*; do [ ! -e "$m/remove" ] || rm -rf "$m"; done
+    }
+    ks_mount() { ks_common post-fs-data; ks_modules; ks_scripts post-fs-data.sh; ks_run "$KM/nomount/metamount.sh"; }
+    ks_android() { ks_common service; ks_scripts service.sh; ks_scripts boot-completed.sh; }
+    ks_boot() { ks_mount; ks_android; }
+    ks_soft() { ks_soft_stage; ks_mount; ks_android; }
+    ks_module() { mkdir -p "$1/etc"; echo "id=${1##*/}" > "$1/module.prop"; }
+    # what a uid finds at a path: stock (no rule, or the uid is excluded), the text of the injected file, hidden
+    # (whiteout), or missing (a rule whose file is gone hides the stock file)
+    ks_sees() {
+        r=$(ks_nm uid list | tr -d ' ,'); [ "$1" -lt 90000 ] || [ "$(ks_nm uid block_isolated)" != 1 ] || { echo stock; return; }
+        printf '%s\n' "$r" | grep -qx "$1" && { echo stock; return; }
+        ks_nm rule list | grep -qxF "$2 (whiteout)" && { echo hidden; return; }
+        r=$(ks_nm rule list | sed -n "s|^$2 -> ||p"); [ -n "$r" ] || { echo stock; return; }
+        cat "$r" 2>/dev/null || echo missing
+    }
+    ks_show() { cat "$W/script.out"; echo "rules:"; ks_nm rule list; echo "uids: $(ks_nm uid list | tr -d ' \n') isolated: $(ks_nm uid block_isolated) data: $(ls -A "$D" | tr '\n' ' ')"; }
+    # a new phone: no rules, the modules keep, gone, off and upd, uid 10123 excluded, isolated apps blocked
+    ks_new() {
+        reset_state; rm -rf "$KS" "$KD"; mkdir -p "$KM" "$KS/modules_update" "$KS/post-fs-data.d" "$KS/bin" "$KD"; : > "$W/script.out"
+        cp -R "$M" "$KM/nomount"; cp "$KNM" "$KM/nomount/bin/nm"; cp "$KNM" "$KS/bin/nm"
+        for m in keep gone off upd; do ks_module "$KM/$m"; echo "$m" > "$KM/$m/etc/nm-soft-$m"; done
+        echo upd > "$KM/upd/etc/nm-soft-dropped"
+        printf '%s' '[{"uid":"10123","label":"A","pkg":"p.a"}]' > "$D/.exclusion_list.json"; : > "$D/.block_isolated_uids"
+    }
+    # row name, what came, what is wanted
+    ks_is() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: wanted '$3', came '$2'"; ks_show; fi; }
+    E=/etc/nm-soft
+
+    # one start, then a soft restart with every pending change
+    ks_new; echo 'nm rule add /etc/nm-soft-early "$0"' > "$KS/post-fs-data.d/early.sh"; echo 'nm rule add /etc/nm-soft-late "$0"' > "$KM/keep/post-fs-data.sh"
+    echo 'nm rule add /etc/nm-soft-own "${0%/*}/own"' > "$KM/keep/service.sh"; echo own > "$KM/keep/own"
+    { echo 'nm rule add /etc/nm-soft-gone-own "${0%/*}/module.prop"'; echo 'nm rule add --whiteout /etc/nm-soft-gone-hides'; } > "$KM/gone/service.sh"
+    echo 'nm rule add /etc/nm-soft-once "$0"' > "$KS/post-fs-data.d/once.sh"
+    ks_boot
+    own() { [ "$(ks_sees 0 $E-early)" = 'nm rule add /etc/nm-soft-early "$0"' ] && [ "$(ks_sees 0 $E-late)" = 'nm rule add /etc/nm-soft-late "$0"' ] && [ "$(ks_sees 0 $E-own)" = own ]; }
+    got="$(ks_sees 0 $E-keep) $(ks_sees 0 $E-gone) $(ks_sees 0 $E-off) $(ks_sees 0 $E-upd) $(ks_sees 0 $E-dropped) $(ks_sees 0 $E-gone-own)"
+    ks_is "ordinary boot: the files of every enabled module are injected" "$got" "keep gone off upd upd id=gone"
+    if own; then ok "ordinary boot: rules set by post-fs-data.d and by a module's own scripts stay"; else bad "ordinary boot: rules set by post-fs-data.d and by a module's own scripts stay"; ks_show; fi
+    if [ "$(ks_sees 10123 $E-keep) $(ks_sees 99001 $E-keep) $(ks_sees 10124 $E-keep)" = "stock stock keep" ] && [ ! -e "$D/.booting" ] && [ ! -e "$D/disable" ]; then
+        ok "ordinary boot: exclusions and the isolated block are set, the boot marker is gone"
+    else bad "ordinary boot: exclusions and the isolated block are set, the boot marker is gone"; ks_show; fi
+    ks_is "ordinary boot: a file hidden by a module's own script is hidden, a rule of a second post-fs-data.d script is set" "$(ks_sees 0 $E-gone-hides) $(ks_sees 0 $E-once)" "hidden $(cat "$KS/post-fs-data.d/once.sh")"
+    : > "$KM/gone/remove"; : > "$KM/off/disable"; rm -f "$KS/post-fs-data.d/once.sh"
+    ks_module "$KS/modules_update/upd"; echo upd2 > "$KS/modules_update/upd/etc/nm-soft-upd"; echo added > "$KS/modules_update/upd/etc/nm-soft-added"
+    ks_module "$KS/modules_update/fresh"; echo fresh > "$KS/modules_update/fresh/etc/nm-soft-fresh"
+    ks_soft_stage; ks_mount
+    hidden="$(ks_sees 10123 $E-keep) $(ks_sees 99001 $E-keep)"; marker=$(cat "$D/.booting" 2>/dev/null)
+    ks_android
+    ks_is "soft restart: the file of a removed module is stock again" "$(ks_sees 0 $E-gone)" "stock"
+    ks_is "soft restart: a rule the service.sh of a removed module had added is gone" "$(ks_sees 0 $E-gone-own)" "stock"
+    ks_is "soft restart: a file the service.sh of a removed module had hidden is stock again" "$(ks_sees 0 $E-gone-hides)" "stock"
+    ks_is "soft restart: the rule of a post-fs-data.d script that was deleted is gone" "$(ks_sees 0 $E-once)" "stock"
+    ks_is "soft restart: a module that was switched off is not active" "$(ks_sees 0 $E-off)" "stock"
+    ks_is "soft restart: an updated module shows its new files, a file it no longer has is stock" "$(ks_sees 0 $E-upd) $(ks_sees 0 $E-added) $(ks_sees 0 $E-dropped)" "upd2 added stock"
+    ks_is "soft restart: a module that stays and a newly installed one are injected" "$(ks_sees 0 $E-keep) $(ks_sees 0 $E-fresh)" "keep fresh"
+    if own; then ok "soft restart: rules set by post-fs-data.d and by a module's own scripts are there again"; else bad "soft restart: rules set by post-fs-data.d and by a module's own scripts are there again"; ks_show; fi
+    ks_is "soft restart: an excluded and an isolated app see no injected file before service.sh runs" "$hidden" "stock stock"
+    ks_is "soft restart: exclusions and the isolated block are there afterwards" "$(ks_sees 10123 $E-keep) $(ks_sees 99001 $E-keep) $(ks_sees 10124 $E-keep)" "stock stock keep"
+    if [ "$marker" = "$(cat /proc/sys/kernel/random/boot_id)" ] && [ ! -e "$D/.booting" ] && [ ! -e "$D/disable" ]; then ok "soft restart: the boot marker holds this boot until Android has started, no Safe Mode"
+    else bad "soft restart: the boot marker holds this boot until Android has started, no Safe Mode: '$marker'"; ks_show; fi
+
+    # a second one, with nothing left to change but what happened since the first
+    : > "$KM/fresh/skip_mount"; rm -f "$KM/off/disable"; ks_soft
+    ks_is "soft restart: a module set to skip mount after an earlier soft restart is not active" "$(ks_sees 0 $E-fresh)" "stock"
+    ks_is "soft restart: a module switched on again is injected" "$(ks_sees 0 $E-off)" "off"
+
+    # Safe Mode, switched on while the driver is loaded with rules, and off again
+    ks_new; ks_boot; : > "$D/disable"; : > "$L"; ks_soft
+    ks_is "soft restart with Safe Mode on: no module is injected" "$(ks_nm rule list)" ""
+    if [ -e "$D/disable" ] && [ ! -e "$D/.booting" ]; then ok "soft restart with Safe Mode on: Safe Mode stays on, no boot marker"; else bad "soft restart with Safe Mode on: Safe Mode stays on, no boot marker"; ks_show; fi
+    rm -f "$D/disable"; ks_soft
+    ks_is "soft restart after Safe Mode is switched off: modules and exclusions are back" "$(ks_sees 0 $E-keep) $(ks_sees 0 $E-gone) $(ks_sees 10123 $E-keep)" "keep gone stock"
+
+    # an ordinary boot in Safe Mode with a driver built into the kernel: NoMount injects nothing and leaves alone what others set
+    ks_new; : > "$D/disable"; echo 'nm rule add /etc/nm-soft-early "$0"' > "$KS/post-fs-data.d/early.sh"; ks_boot
+    ks_is "ordinary boot with Safe Mode on: a rule set by post-fs-data.d stays, no module is injected" "$(ks_nm rule list)" "$E-early -> $KS/post-fs-data.d/early.sh"
+
+    # a driver that takes its time to clear: nothing may still be clearing when the modules are injected
+    ks_new; ks_boot; export NM_FAKE_CLEAR_SLOW=1; ks_soft_stage; ks_mount; : > "$KD/go"
+    n=0; while [ -e "$KD/clearing" ] && [ "$n" -lt 5 ]; do sleep 1; n=$((n + 1)); done
+    unset NM_FAKE_CLEAR_SLOW; ks_android
+    ks_is "soft restart with a driver that is slow to clear: the modules stay injected" "$(ks_sees 0 $E-keep) $(ks_sees 0 $E-off) $(ks_sees 0 $E-upd)" "keep off upd"
+
+    # the first start has not ended yet: the marker is there and names this boot
+    ks_new; ks_mount; m1=$(cat "$D/.booting"); ks_soft
+    if [ -n "$m1" ] && [ ! -e "$D/disable" ] && [ ! -e "$D/.booting" ] && [ "$(ks_sees 0 $E-keep)" = keep ]; then ok "soft restart before Android had started: no bootloop, modules are injected"
+    else bad "soft restart before Android had started: no bootloop, modules are injected"; ks_show; fi
+    # the phone dies in the soft restart: the next boot finds a marker of another boot id and turns Safe Mode on
+    ks_soft_stage; ks_mount; rm -rf "$KD"; mkdir "$KD"; [ ! -s "$D/.booting" ] || echo other-boot > "$D/.booting"
+    ks_mount
+    if [ -e "$D/disable" ] && [ -z "$(ks_nm rule list)" ]; then ok "a boot after a soft restart that never ended turns Safe Mode on"; else bad "a boot after a soft restart that never ended turns Safe Mode on"; ks_show; fi
+
+    # two at once: whichever comes last starts from the pending changes and injects all
+    ks_new; ks_boot; : > "$KM/gone/disable"
+    (ks_soft_stage; ks_mount) & ks_soft_stage; ks_mount; wait; ks_android
+    got="$(ks_sees 0 $E-keep) $(ks_sees 0 $E-off) $(ks_sees 0 $E-upd)"
+    if [ "$got" = "keep off upd" ] && [ ! -e "$D/disable" ]; then ok "two soft restarts at once: every enabled module is injected"; else bad "two soft restarts at once: every enabled module is injected: $got"; ks_show; fi
+    ks_is "two soft restarts at once: a module that was switched off is not active" "$(ks_sees 0 $E-gone)" "stock"
+
+    # the stage before Android stops: it ends well and in its 5 seconds, also without a driver and while NoMount's locks are held
+    ks_stage_time() { t0=$(date +%s); ks_soft_stage; t=$(($(date +%s) - t0)); }
+    ks_new; : > "$L"; export NM_FAKE_ABSENT=1; ks_stage_time
+    if [ "$KRC" -eq 0 ] && [ "$t" -le 5 ] && [ ! -e "$D/disable" ] && [ ! -e "$D/.booting" ]; then ok "soft restart without a driver: the stage before Android stops ends well within its 5 seconds"
+    else bad "soft restart without a driver: the stage before Android stops ends well within its 5 seconds: status $KRC after $t s"; ks_show; fi
+    ks_mount; ks_android
+    if [ ! -e "$D/disable" ] && [ ! -e "$D/.booting" ] && grep -q '^lkmloader ' "$L"; then ok "soft restart without a driver: the driver is tried again, no Safe Mode"
+    else bad "soft restart without a driver: the driver is tried again, no Safe Mode"; cat "$L"; ks_show; fi
+    : > "$D/disable"; : > "$L"; ks_soft; unset NM_FAKE_ABSENT
+    if [ "$KRC" -eq 0 ] && ! grep -qE '^(lkmloader|rmmod)' "$L" && [ -e "$D/disable" ]; then ok "soft restart with Safe Mode on and no driver: none is loaded"
+    else bad "soft restart with Safe Mode on and no driver: none is loaded (status $KRC)"; cat "$L" "$W/script.out"; fi
+    ks_new; ks_boot
+    exec 6>> "$D/.boot.flock" 7>> "$D/.lkm.flock" 8>> "$D/.inject.flock"
+    "$KNM" --try-lock <&6 && "$KNM" --try-lock <&7 && "$KNM" --try-lock <&8; rc=$?
+    if [ "$rc" -eq 0 ]; then
+        ks_stage_time 6>&- 7>&- 8>&-
+        [ "$t" -le 5 ] && ok "soft restart while NoMount's locks are held: the stage before Android stops ends within its 5 seconds" || { bad "soft restart while NoMount's locks are held: the stage before Android stops ends within its 5 seconds: it took $t s"; cat "$W/script.out"; }
+    else skp "soft restart while NoMount's locks are held (no file locks here)"; fi
+    exec 6>&- 7>&- 8>&-
+else
+    if [ -n "$SCC" ] && [ -d /etc ]; then bad "nm.c with the soft restart's fake driver does not build"; cat "$W/ksu-cc.out"; else skp "soft restart (no C compiler or no /etc)"; fi
+fi
+# what the release build puts into the zip: its two lines that copy and pack module/, on a copy of the tree's module/
+if have bash && have zip && have python3 && grep -q 'cp -a module "\$M"' "$C" && grep -q 'zip .*"\$OUT/module.zip" \.)' "$C"; then
+    Z="$W/pack"; mkdir -p "$Z/tree" "$Z/out"; cp -Rp "$R/module" "$Z/tree/module"
+    { printf 'set -euo pipefail\nM=$1/module-build W=$1/webui-build OUT=$1/out; cd "$1/tree"\n'; grep 'cp -a module "\$M"' "$C"; grep 'zip .*"\$OUT/module.zip" \.)' "$C"; } > "$Z/pack.sh"
+    bash "$Z/pack.sh" "$Z" > "$Z/log" 2>&1
+    python3 -I -c 'import sys, zipfile
+for i in zipfile.ZipFile(sys.argv[1]).infolist(): print("%o" % (i.external_attr >> 16), i.filename)' "$Z/out/module.zip" 2>> "$Z/log" | grep '\.sh$' > "$Z/list"
+    mode=$(sed -n 's/ metamount\.sh$//p' "$Z/list")
+    if [ -n "$mode" ] && grep -qx "$mode post-fs-data.sh" "$Z/list" && grep -qx "$mode service.sh" "$Z/list" && [ -z "$(grep -v "^$mode " "$Z/list")" ] &&
+       [ "$(wc -l < "$Z/list")" -eq "$(ls "$R"/module/*.sh | wc -l)" ]; then ok "release zip: every script of module/ is in it, all with one mode"
+    else bad "release zip: every script of module/ is in it, all with one mode"; cat "$Z/list" "$Z/log"; fi
+    [ -n "$mode" ] && grep -qx "$mode emulated-soft-reboot.sh" "$Z/list" && ok "release zip: KernelSU's soft restart script is in it with the mode of the other boot scripts" ||
+        { bad "release zip: KernelSU's soft restart script is in it with the mode of the other boot scripts"; cat "$Z/list" "$Z/log"; }
+else skp "release zip of the boot scripts (bash, zip, python3 or the pack lines missing)"
+fi
+
 # --- driver install (customize.sh) and the boot fallback; ksud stub: KSUD_OK=<path part that loads>, KSUD_EXISTS=1
 K="$W/ksud-bin"; mkdir -p "$K"
 cat > "$K/ksud" <<'EOF2'
