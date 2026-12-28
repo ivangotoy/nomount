@@ -122,6 +122,7 @@ struct nm_args {
     const char *mod_path;
     const char *mod_targets;     /* space-separated, NULL = default */
     const char *mod_only;        /* comma-separated, NULL = all */
+    const char *mod_refused;     /* first word module load/unload does not take */
     const char *rule_mod;        /* rule list filter: mod id or path */
 };
 
@@ -350,8 +351,10 @@ static noinline void parse_arguments(long argc, char **argv, struct nm_args *par
             else if (!strncmp(a, "--only=", 7)) parsed_args->mod_only = a + 7;
             else if (strcmp(a, "--json") == 0) parsed_args->is_json = 1;
             else if (strcmp(a, "--all") == 0) parsed_args->mod_all = 1;
-            else if (!parsed_args->mod_path) parsed_args->mod_path = a;
+            else if (!strncmp(a, "--", 2) || parsed_args->mod_path) { if (!parsed_args->mod_refused) parsed_args->mod_refused = a; }
+            else parsed_args->mod_path = a;
         }
+        if (parsed_args->mod_all && !parsed_args->mod_refused) parsed_args->mod_refused = parsed_args->mod_path;
     }
 
     /* Legacy Commands */
@@ -367,12 +370,16 @@ static noinline void parse_arguments(long argc, char **argv, struct nm_args *par
     else if (strcmp(c1, "--help") == 0 || strcmp(c1, "-h") == 0) { parsed_args->action = ACTION_HELP; }
 }
 
+/* a write to stdout failed: a list or the version that did not arrive in full is no success */
+static int nm_stdout_lost;
+
 static noinline void write_strn(int fd, const char *s, size_t len) {
     size_t off = 0;
     while (off < len) {
         ssize_t n = write(fd, s + off, len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (fd == STDOUT_FILENO) nm_stdout_lost = 1;
             break;
         }
         off += n;
@@ -962,13 +969,18 @@ static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
 
 static void nm_kmsg(const char *prio, const char *msg, const char *arg)
 {
+    char buffer[PATH_MAX];
     int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
     if (fd < 0) return;
-    write_strn(fd, prio, strlen(prio));
-    write_strn(fd, "nomount: ", 9);
-    write_strn(fd, msg, strlen(msg));
-    if (arg) write_strn(fd, arg, strlen(arg));
-    write_strn(fd, "\n", 1);
+    struct nm_output out = { buffer, 0, fd };
+    list_print_str(&out, prio);
+    list_print_literal(&out, "nomount: ");
+    list_print_str(&out, msg);
+    if (arg) list_print_str(&out, arg);
+    /* the kernel makes one record of each write and refuses a longer one (976 bytes before 6.6, then 1024) */
+    if (out.used > 975) out.used = 975;
+    list_print_literal(&out, "\n");
+    list_flush(&out);
     close(fd);
 }
 
@@ -1021,6 +1033,12 @@ static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *ar
     const char *targets = args->mod_targets ? args->mod_targets : NM_DEFAULT_TARGETS;
     int rc = 0;
 
+    if (args->mod_refused) {
+        print_err_literal("nm: unknown option or one path too many: ");
+        write_strn(STDERR_FILENO, args->mod_refused, strlen(args->mod_refused));
+        print_err_literal(" (options are written --only=<a,b,...>, --targets=\"...\"; a path starting with -- is written ./--name)\n");
+        return 1;
+    }
     if (args->mod_all) {
         static const char *modules_dir = NM_MODULES_DIR;
         DIR *d = opendir(modules_dir);
@@ -1221,7 +1239,7 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
     list_flush(&out);
 skip_list:
     nm_catalog_free(&cat);
-    return rc ? nm_error("module list", rc) : 0;
+    return rc ? nm_error("module list", rc) : nm_stdout_lost;
 }
 
 #endif // #ifndef NM_H

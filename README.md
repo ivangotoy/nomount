@@ -120,8 +120,8 @@ The subsystem is controlled via the `nm` binary. The CLI uses a simple command s
 | --- | --- |
 | `nm rule add <vpath> <rpath>` | Inject `rpath` file/directory at `vpath`. An `rpath` on the same filesystem as the place it is injected into is refused (`EXDEV`): a rename between the two would deadlock. |
 | `nm rule add --whiteout <vpath>` | Hide the file/directory at `vpath` (whiteout). |
-| `nm rule add --opaque <vdir> <rdir>` | Hide the original contents of `vdir` and use `rdir` as the new base. |
-| `nm rule del <vpath>` | Remove a specific injection rule. |
+| `nm rule add --opaque <vdir> <rdir>` | Hide the original contents of `vdir`: the folder shows only what is injected into it, not the files of `rdir`. A plain `nm rule add <vdir> <rdir>` shows the files of `rdir`. |
+| `nm rule del [UID flags] <vpath>` | Remove the rule of `vpath` with exactly the given UID scope (`--uid`, `--uid-range`, `--uid-excluded` as in `add`, see below); without a UID flag, the rule for all UIDs. No fitting rule is no error: nothing is removed, exit code 0. |
 | `nm rule list [--json] [--mod=<id\|path>]` | Show currently active injection rules (optionally filtered by module, whose whiteouts are then not listed: a whiteout names no module, and neither are files reached through a link that leads out of the module's folder; `json` without the dashes works too). |
 | `nm rule clear` | Flush all rules immediately. |
 
