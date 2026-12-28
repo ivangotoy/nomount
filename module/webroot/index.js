@@ -1103,10 +1103,8 @@ async function unloadExternalModule(modId) {
 async function loadExternalModule(modId) {
     const rules = externalSnapshots.get(modId);
     if (!rules) throw new Error('No saved rules for this module (reload lost the snapshot)');
-    const { errno: safeMode } = await exec(`[ ! -f ${FILES.disable} ]`);
-    if (safeMode) throw new Error('Safe Mode is on');
     for (const [key, r] of rules) {
-        const { errno, stderr } = await exec(ruleAddCmd(r));
+        const { errno, stderr } = await exec(`if [ -f ${FILES.disable} ]; then echo 'Safe Mode is on' >&2; false; else ${ruleAddCmd(r)}; fi`);
         if (errno) throw new Error(stderr || `Failed to add rule: ${r.virtual}`);
         rules.delete(key);
     }

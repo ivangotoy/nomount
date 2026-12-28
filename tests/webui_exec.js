@@ -21,7 +21,7 @@ function exprs(line) {
 
 const CONST = /^(NM_BIN|MOD_DIR|NM_DATA|NM_STATE_SEP|FILES\.\w+|filter)$/;
 // the whole expression is one shellQuote()/shellNum() call (one level of inner parentheses), not one followed by more
-const SAFE = /^(shellQuote|shellNum)\((?:[^()]|\([^()]*\))*\)$|^\w+\.map\(shellNum\)\.join\(' '\)$/;
+const SAFE = /^(shellQuote|shellNum)\((?:[^()]|\([^()]*\))*\)$|^\w+\.map\(shellNum\)\.join\(' '\)$|^ruleAddCmd\(r\)$/;
 // ruleAddCmd/ruleDelCmd join arguments they quoted one by one: run below with hostile paths
 const RULE_CMD = /^\s*return `\$\{NM_BIN\} rule (add|del) \$\{a\.join\(' '\)\}`;$/;
 let shellLiterals = 0, inShell = false;
@@ -370,11 +370,15 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
             const names = ['shellQuote', 'ruleUidArgs', 'ruleAddCmd', 'ruleDelCmd', 'getExternalRules', 'unloadExternalModule', 'loadExternalModule'];
             const fns = new Function('exec', 'NM_BIN', 'MOD_DIR', 'FILES', [pick(/const shellQuote = .*\n/), pick(/const externalSnapshots = .*\n/),
                 ...names.slice(1).map((n) => extract(n)), `return { ${names.join(', ')} };`].join('\n'))(async (c) => {
+                const guard = c.match(/^if (\[ -f \S+ \]); then [^;]*; false; else (\/nm .*); fi$/s);
+                if (guard && !spawnSync('sh', ['-c', guard[1]]).status) return { errno: 1, stdout: '', stderr: 'Safe Mode is on' };
+                if (guard) c = guard[2];
                 if (!c.startsWith('/nm ')) return { errno: spawnSync('sh', ['-c', c]).status, stdout: '', stderr: '' };
                 if (nm.failOn && nm.failOn(c)) return { errno: 1, stdout: '', stderr: 'nm failed' };
                 if (c.startsWith('/nm rule list ')) return { errno: 0, stdout: JSON.stringify(nm.rules), stderr: '' };
                 if (c.startsWith('/nm rule del ')) nm.rules = nm.rules.filter((r) => fns.ruleDelCmd(r) !== c);
                 else nm.rules = nm.rules.concat(nm.all.find((r) => fns.ruleAddCmd(r) === c) || { added: c });
+                if (nm.after) nm.after(c);
                 return { errno: 0, stdout: '', stderr: '' };
             }, '/nm', '/data/adb/modules', { disable });
             nm.all = rules;
@@ -401,6 +405,17 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
             fs.rmSync(disable);
             err = await nm.try('loadExternalModule');
             if (err || nm.list() !== '/system/a') fail(`external load, Safe Mode off again: rules ${nm.list()} (${err})`);
+
+            // Safe Mode turned on during a load: the rules after that are not added, the next load brings them
+            nm = hot([rule('a', `${A}/a`), rule('b', `${A}/b`)]);
+            await nm.try('unloadExternalModule');
+            nm.after = () => fs.writeFileSync(disable, '');
+            err = await nm.try('loadExternalModule');
+            if (!/Safe Mode/.test(err) || nm.list() !== '/system/a') fail(`external load, Safe Mode turned on during it: rules ${nm.list()} (${err})`);
+            nm.after = null;
+            fs.rmSync(disable);
+            err = await nm.try('loadExternalModule');
+            if (err || nm.list() !== '/system/a /system/b') fail(`external load after that: rules ${nm.list()} (${err})`);
 
             // an unload that fails half way and is tried again, then a load that does the same: every rule is back, once
             const three = [rule('a', `${A}/a`), rule('b', `${A}/b`, { uid: 10123, uid_end: 10123 }), rule('b', `${A}/b2`, { uid: 10456, uid_end: 10456 })];
