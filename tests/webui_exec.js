@@ -569,7 +569,8 @@ esac
             const ids = {}, store = {}, window = { addEventListener() {} };
             const p = { toasts: [], before: null, running: 0 };
             const document = { documentElement: new El('html'), body: new El('body'), getElementById: (i) => ids[i] ||= new El('div'), createElement: (t) => new El(t),
-                createTextNode: (t) => new Text(t), createDocumentFragment: () => new El('#fragment'), querySelector: () => null, querySelectorAll: () => [], addEventListener() {} };
+                createTextNode: (t) => new Text(t), createDocumentFragment: () => new El('#fragment'), querySelector: () => null, addEventListener() {},
+                querySelectorAll: (s) => (s === '#modules-list .module-card' ? ids['modules-list'].querySelectorAll('.module-card') : []) };
             const ksu = { toast: (m) => { p.toasts.push(String(m)); }, exec(cmd, opt, cb) {
                 if (p.before) p.before(cmd);
                 p.running++;

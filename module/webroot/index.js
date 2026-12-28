@@ -2263,7 +2263,7 @@ function initDelegationAndAttach() {
     const updateModuleCardDOM = async (card, modId) => {
         const mod = (await readModules([modId])).find(m => m.modId === modId);
         // a refresh meanwhile has drawn a new card
-        card = [...document.getElementById('modules-list').querySelectorAll('.module-card')].find(c => c.dataset.moduleId === modId) ?? card;
+        card = [...document.querySelectorAll('#modules-list .module-card')].find(c => c.dataset.moduleId === modId) ?? card;
         const newFileCount = mod?.fileCount ?? 0;
         const statusKey = mod?.statusKey ?? 'status_inactive';
         const nowLoaded = newFileCount > 0;
