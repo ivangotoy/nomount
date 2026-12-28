@@ -113,6 +113,7 @@ enum { DT_UNKNOWN, DT_FIFO, DT_CHR, DT_DIR = 4, DT_BLK = 6, DT_REG = 8, DT_LNK =
 #define I_WILL_FREE (1 << 4)
 #define I_FREEING (1 << 5)
 #define I_CLEAR (1 << 6)
+#define I_DONTCACHE (1 << 16)
 #define O_ACCMODE 3
 #define O_RDONLY 0
 #define O_WRONLY 1
@@ -679,13 +680,20 @@ static void iput(struct inode *inode)
     if (atomic_read(&inode->i_count) <= 0) fatal("iput() without a reference");
     if (!atomic_dec_and_test(&inode->i_count)) return;
     drop = inode->i_sb->s_op->drop_inode ? CALL(inode->i_sb->s_op, drop_inode, inode) : generic_drop_inode(inode);
-    if (!drop && (inode->i_sb->s_flags & SB_ACTIVE)) return;
+    if (!drop && !(inode->i_state & I_DONTCACHE) && (inode->i_sb->s_flags & SB_ACTIVE)) return;
     evict(inode);
 }
 static void ihold(struct inode *inode)
 {
     atomic_inc(&inode->i_count);
     WARN_ON(atomic_read(&inode->i_count) < 2);
+}
+
+static struct inode *igrab(struct inode *inode)
+{
+    if (inode->i_state & (I_FREEING | I_WILL_FREE)) return NULL;
+    atomic_inc(&inode->i_count);
+    return inode;
 }
 
 static bool inode_ready(void *p) { return !(((struct inode *)p)->i_state & I_NEW); }
@@ -954,7 +962,8 @@ static bool is_subdir(const struct dentry *d, const struct dentry *top)
     return d == top;
 }
 
-/* shrink_dcache_parent(), shrink_dcache_sb(): unused dentries below @top, or of the whole filesystem */
+/* shrink_dcache_parent(), shrink_dcache_sb(): unused dentries below @top, or of the whole filesystem; the driver's call
+ * for a whole filesystem can stop at a place with the name of its s_id, before the first dentry goes */
 static void shrink_dcache(struct super_block *sb, struct dentry *top)
 {
     struct dentry *d;
@@ -963,7 +972,23 @@ again:
         if (!d->d_count && d != top && (!top || is_subdir(d, top))) { dput(dentry_kill(d)); goto again; }
 }
 #define shrink_dcache_parent(d) shrink_dcache((d)->d_sb, d)
-#define shrink_dcache_sb(sb) shrink_dcache(sb, NULL)
+static void shrink_dcache_sb(struct super_block *sb) { point(sb->s_id); shrink_dcache(sb, NULL); }
+
+/* d_prune_aliases(): the names of an inode that nobody uses; the caller has a reference to the inode */
+static void d_prune_aliases(struct inode *inode)
+{
+    struct dentry *d;
+    point(inode->i_sb->s_id);
+again:
+    hlist_for_each_entry(d, &inode->i_dentry, d_u.d_alias) if (!d->d_count) { dput(dentry_kill(d)); goto again; }
+}
+/* d_mark_dontcache(): the names of an inode, and the inode, go with their last user */
+static void d_mark_dontcache(struct inode *inode)
+{
+    struct dentry *d;
+    hlist_for_each_entry(d, &inode->i_dentry, d_u.d_alias) d->d_flags |= DCACHE_DONTCACHE;
+    inode->i_state |= I_DONTCACHE;
+}
 
 static void detach_mounts(struct dentry *);
 
