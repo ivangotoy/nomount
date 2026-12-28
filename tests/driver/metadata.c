@@ -825,13 +825,13 @@ CASE(shrinks_fuse, "a file on FUSE is cut while it is open: FIONREAD knows the s
 CASE(grows_direct, "a file grows while it is open and fcntl sets O_DIRECT: FIONREAD knows the size of the last read")
 {
     struct file *f;
-    char buf[4];
+    static char sector[512] __aligned(512); /* a direct read takes whole sectors only */
     disk_file(FS_F2FS, "0123456789");
     f = open_file("/disk/file", O_RDONLY);
     must(sys_setfl(f, O_DIRECT));
     append("/data/mod/file", "abcdef");
-    expect_int("read", sys_read(f, buf, 4), 4);
-    expect_int("bytes left", bytes_left(f), 12);
+    expect_int("read", sys_read(f, sector, 512), 16);
+    expect_int("bytes left", bytes_left(f), 0);
     sys_close(f);
 }
 
