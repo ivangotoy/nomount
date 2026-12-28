@@ -3,7 +3,8 @@
  * -Dsyscall=nm_test_syscall -Dmain=nm_main and linked with this file; every
  * request nm sends is appended to $NM_FAKE_LOG as one line, followed by one
  * "path=<vpath>" line per rule an add or del request carries; an add also logs
- * "rule flags=<flags> <vpath> -> <real path>".
+ * "rule flags=<flags> <vpath> -> <real path>", a del "del uids=<first>-<last>
+ * except=<first>-<last> <vpath>".
  *
  * As the driver: the key data is the 8-byte payload address (one page) or the
  * 16-byte multipage form (address, total size up to 1 MiB, flags 0); any other
@@ -150,6 +151,11 @@ static void walk_rules(struct fake_payload *p, unsigned int avail, FILE *f, int 
             struct fake_rule_hdr h;
             memcpy(&h, p->buffer + pos, sizeof(h));
             fprintf(f, "rule flags=%u %.*s -> %.*s\n", h.flags, (int)v_len, p->buffer + pos + hdr, (int)r_len, p->buffer + pos + hdr + v_len);
+        }
+        if (f && !add) {
+            struct fake_del_hdr h;
+            memcpy(&h, p->buffer + pos, sizeof(h));
+            fprintf(f, "del uids=%u-%u except=%u-%u %.*s\n", h.uid, h.uid_end, h.deny_start, h.deny_end, (int)v_len, p->buffer + pos + hdr);
         }
         {
             int err = getenv(errno_env) ? -atoi(getenv(errno_env)) : 0;

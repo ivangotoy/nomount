@@ -1949,6 +1949,321 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
         rm -rf "$ed/aa"
     else bad "nm.c build with NM_DEFAULT_TARGETS"; cat "$W/cc.out"
     fi
+    # --- nm: words a command does not take, lists that cannot be written, kernel log lines
+    # nm built with stand-ins for the driver, for /dev/kmsg and for a standard output that fails (tests/nm_fake_files.c), over
+    # a modules dir of its own: alpha and delta are enabled, beta is disabled; the only partition is etc
+    cm="$W/cmd-mods"; mkdir -p "$cm/alpha/etc" "$cm/beta/etc" "$cm/delta/etc"; cm=$(cd -P "$cm" && pwd)
+    for s in alpha beta delta; do printf 'id=%s\nname=%s\n' "$s" "$s" > "$cm/$s/module.prop"; : > "$cm/$s/etc/$s.conf"; done; : > "$cm/beta/disable"
+    if "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main -Dopen=nm_test_open -Dwrite=nm_test_write -Dwritev=nm_test_writev \
+           '-DNM_DEFAULT_TARGETS="etc"' "-DNM_MODULES_DIR=\"$cm\"" -c "$R/userspace/src/nm.c" -o "$W/nm-cmd.o" 2>"$W/cc.out" &&
+       "$CC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$R/tests/nm_fake_files.c" "$W/nm-cmd.o" -o "$W/nm-cmd" 2>>"$W/cc.out"; then
+        cmd_pwd=$(pwd); export NM_FAKE_KMSG="$W/cmd.kmsg"
+        # shellcheck disable=SC2086
+        nm_raw() { : > "$W/drv.log"; : > "$W/cmd.kmsg"; NM_FAKE_LOG="$W/drv.log" $to "$W/nm-cmd" "$@"; }
+        nm_cmd() { nm_raw "$@" > "$W/nm.stdout" 2> "$W/nm.stderr"; }
+        # what the call changed in the driver: the kind of each request and its paths
+        cmd_sent() {
+            sed -n -e 's/^cmd=2 .*/add/p' -e 's/^cmd=3 .*/del/p' -e 's/^cmd=\([4-8]\) .*/request \1/p' -e 's/^cmd=\(11\) .*/request \1/p' \
+                -e 's/^path=//p' "$W/drv.log" | tr '\n' ' '
+        }
+        cmd_state() { echo "rc=$rc sent: $(cmd_sent) stderr: $(tr '\n' ' ' < "$W/nm.stderr")"; }
+        # a refusal: exit 1, nothing changed, and a line on stderr that is more than a status or an errno
+        cmd_refused() {
+            nm_cmd "$@"; rc=$?
+            [ "$rc" -eq 1 ] && [ -z "$(cmd_sent)" ] && grep -v '^nm_[a-z]*_status=' "$W/nm.stderr" | grep -v ': errno [0-9]*$' | grep -q .
+        }
+
+        # nm module load/unload: a word it does not know is refused, not dropped (which loads or unloads more, or less,
+        # than the command names)
+        mod_refused() {
+            why=$1; shift; cmd_bad=
+            for a in load unload; do cmd_refused module "$a" "$@" || cmd_bad="$cmd_bad $a: $(cmd_state)"; done
+            [ -z "$cmd_bad" ] && ok "nm module load/unload: $why is refused, nothing sent" || bad "nm module load/unload: $why is not refused:$cmd_bad"
+        }
+        mod_refused "a second path" "$cm/alpha" "$cm/delta"
+        mod_refused "a path after --all" --all "$cm/alpha"
+        mod_refused "a path before --all" "$cm/alpha" --all
+        mod_refused "--only with a blank for the = sign" --all --only delta
+        mod_refused "--only without a value" --all --only
+        mod_refused "--targets with a blank for the = sign" "$cm/alpha" --targets etc
+        mod_refused "--targets without a value" "$cm/alpha" --targets
+        mod_refused "a misspelled --only" --all --onyl=delta
+        mod_refused "an unknown option after the path" "$cm/alpha" --dry-run
+        mod_refused "an unknown option before the path" --dry-run "$cm/alpha"
+
+        # the right forms: options before or after the path, --only with and without --all, a path that begins with a dash
+        mod_sends() {
+            why=$1 want=$2; shift 2; cmd_bad=
+            for a in load unload; do
+                nm_cmd module "$a" "$@"; rc=$?
+                [ "$a" = load ] && v=add || v=del
+                case " $* " in *" --all "*) s= ;; *) s="nm_${a}_status=0" ;; esac
+                [ "$rc" -eq 0 ] && [ "$(cmd_sent)" = "$(for p in $want; do printf '%s %s ' "$v" "$p"; done)" ] && [ "$(cat "$W/nm.stderr")" = "$s" ] ||
+                    cmd_bad="$cmd_bad $a: $(cmd_state)"
+            done
+            [ -z "$cmd_bad" ] && ok "nm module load/unload: $why" || bad "nm module load/unload: $why:$cmd_bad"
+        }
+        mod_sends "a path alone, as the page and the boot script call it" /etc/alpha.conf "$cm/alpha"
+        mod_sends "--targets= after the path" /etc/alpha.conf "$cm/alpha" --targets=etc
+        mod_sends "--targets= before the path" /etc/alpha.conf --targets=etc "$cm/alpha"
+        mod_sends "--only= next to a path changes nothing" /etc/alpha.conf "$cm/alpha" --only=delta
+        mod_sends "--all" "/etc/alpha.conf /etc/delta.conf" --all
+        mod_sends "--only= after --all" /etc/delta.conf --all --only=delta
+        mod_sends "--only= and --targets= before --all" /etc/delta.conf --only=delta,beta --targets=etc --all
+        mkdir -p "$W/dash/--name/etc" "$W/dash/-name/etc"; : > "$W/dash/--name/etc/two.conf"; : > "$W/dash/-name/etc/one.conf"
+        cd "$W/dash" || exit 1
+        mod_sends "a relative path that begins with -- is given as ./--name" /etc/two.conf ./--name
+        mod_sends "a relative path that begins with one dash" /etc/one.conf -name
+        cd "$cmd_pwd" || exit 1
+        cmd_bad=
+        for a in load unload; do nm_cmd module "$a" --all --only=; rc=$?; [ -z "$(cmd_sent)" ] || cmd_bad="$cmd_bad $a: $(cmd_state)"; done
+        [ -z "$cmd_bad" ] && ok "nm module load/unload --all: an empty --only= never means every module" || bad "nm module load/unload --all --only=:$cmd_bad"
+        cmd_bad=
+        for a in load unload; do
+            nm_cmd module "$a" "$cm/missing"; rc=$?
+            [ "$rc" -eq 1 ] && [ -z "$(cmd_sent)" ] && [ "$(tail -n 1 "$W/nm.stderr")" = "nm_${a}_status=1" ] || cmd_bad="$cmd_bad $a: $(cmd_state)"
+            for s in "" --targets=etc --only=alpha; do
+                # shellcheck disable=SC2086
+                nm_cmd module "$a" $s; rc=$?
+                [ "$rc" -eq 1 ] && [ -z "$(cmd_sent)" ] && [ -s "$W/nm.stderr" ] || cmd_bad="$cmd_bad $a without a path ($s): $(cmd_state)"
+            done
+        done
+        [ -z "$cmd_bad" ] && ok "nm module load/unload: a path that is not there keeps its status line, no path at all is an error" ||
+            bad "nm module load/unload of a missing path:$cmd_bad"
+
+        # nm rule clear and nm uid clear take no further word: --mod, a uid or an empty variable never clears everything
+        clear_refused() {
+            why=$1; shift
+            for a in rule uid; do
+                cmd_refused "$a" clear "$@" && ok "nm $a clear $why: refused, nothing cleared" || bad "nm $a clear $why: $(cmd_state)"
+            done
+        }
+        clear_refused "--mod=alpha" --mod=alpha
+        clear_refused "--mod alpha" --mod alpha
+        clear_refused "--uid 10123" --uid 10123
+        clear_refused "10123" 10123
+        clear_refused "/etc/alpha.conf" /etc/alpha.conf
+        clear_refused "--json" --json
+        clear_refused "with an empty word" ""
+        # nm clear rules and nm clear uid are the same two commands under another name
+        for s in "rules --mod=alpha" "rules --uid 10123" "uid 10123" "uid --json"; do
+            # shellcheck disable=SC2086
+            cmd_refused clear $s && ok "nm clear $s: refused, nothing cleared" || bad "nm clear $s: $(cmd_state)"
+        done
+
+        # the short old commands, the aliases and a list option in each of its forms ask the driver for the same as ever
+        short_sends() {
+            want=$1; shift; nm_cmd "$@"; rc=$?
+            [ "$rc" -eq 0 ] && [ ! -s "$W/nm.stderr" ] && [ "$(cmd_sent)" = "$want" ] || cmd_bad="$cmd_bad nm $*: $(cmd_state);"
+        }
+        cmd_bad=
+        for s in add a "rule add"; do
+            # shellcheck disable=SC2086
+            short_sends 'add /v ' $s /v /r
+        done
+        for s in w whiteout "add --whiteout" "rule add --whiteout"; do
+            # shellcheck disable=SC2086
+            short_sends 'add /v ' $s /v; grep -q '^rule flags=4 /v -> $' "$W/drv.log" || cmd_bad="$cmd_bad nm $s: no whiteout;"
+        done
+        for s in del d "rule del"; do
+            # shellcheck disable=SC2086
+            short_sends 'del /v ' $s /v
+        done
+        for s in block b "uid add"; do
+            # shellcheck disable=SC2086
+            short_sends 'request 4 request 4 ' $s 10001 10002
+        done
+        for s in unblock u "uid del"; do
+            # shellcheck disable=SC2086
+            short_sends 'request 5 ' $s 10001
+        done
+        short_sends 'request 6 ' clear; short_sends 'request 6 ' clear all; short_sends 'request 7 ' clear rules; short_sends 'request 7 ' rule clear
+        short_sends 'request 8 ' clear uid; short_sends 'request 8 ' uid clear
+        [ -z "$cmd_bad" ] && ok "nm: the short old commands and the clear commands send what the long ones do" || bad "nm short commands:$cmd_bad"
+        same_out() {
+            nm_cmd "$@"; rc=$?
+            [ "$rc" -eq 0 ] && [ ! -s "$W/nm.stderr" ] && [ "$(cat "$W/nm.stdout")" = "$want" ] || cmd_bad="$cmd_bad nm $*: rc=$rc $(cat "$W/nm.stdout" "$W/nm.stderr" | tr '\n' ' ');"
+        }
+        cmd_bad=; export NM_FAKE_RULES=3 NM_FAKE_UIDS="10001 10002 10003"
+        want=$(printf '/v0 -> /r0\n/v1 -> /r1\n/v2 -> /r2'); same_out rule list; same_out list; same_out l
+        want='/v1 -> /r1'; same_out rule list --mod /r1; same_out rule list --mod=/r1; same_out l --mod /r1
+        want=$(printf '[\n  {\n    "virtual": "/v1",\n    "real": "/r1"\n  }\n]')
+        for s in "rule list --json --mod=/r1" "rule list --mod /r1 --json" "rule list json --mod /r1" "rule list --mod=/r1 json" "l json --mod /r1"; do
+            # shellcheck disable=SC2086
+            same_out $s
+        done
+        want=$(printf '[\n  10001,\n  10002,\n  10003\n]')
+        for s in "uid list" "uid list --json" "uid list json" "list uid" "l uid"; do
+            # shellcheck disable=SC2086
+            same_out $s
+        done
+        want=23; same_out version; same_out v; same_out -v
+        unset NM_FAKE_RULES NM_FAKE_UIDS
+        [ -z "$cmd_bad" ] && ok "nm: every form of the list and version commands prints the same as ever" || bad "nm list forms:$cmd_bad"
+
+        # nm rule del asks for the rule with exactly the scope of the call (0-0: the rule for all UIDs); the driver answers
+        # a rule that does not exist with 0, and so does nm
+        del_scope() {
+            want=$1; shift; nm_cmd rule del "$@"; rc=$?
+            [ "$rc" -eq 0 ] && [ ! -s "$W/nm.stdout" ] && [ ! -s "$W/nm.stderr" ] && [ "$(grep '^del ' "$W/drv.log")" = "del $want" ] || cmd_bad="$cmd_bad ($*) $(cmd_state)"
+        }
+        cmd_bad=
+        del_scope 'uids=0-0 except=0-0 /v' /v
+        del_scope 'uids=10123-10123 except=0-0 /v' --uid 10123 /v
+        del_scope 'uids=10000-19999 except=10100-10199 /v' --uid-range 10000-19999 --uid-excluded 10100-10199 /v
+        del_scope 'uids=0-4294967295 except=0-0 /v' /v --uid-range all
+        [ -z "$cmd_bad" ] && ok "nm rule del: one request with the scope of the call, exit 0 also when no rule fits" || bad "nm rule del scope:$cmd_bad"
+        long=; i=0; while [ "$i" -lt 17 ]; do long="$long/$(printf '%0250d' "$i")"; i=$((i + 1)); done
+        nm_cmd rule add "$long" /r0 /v /r; rc=$?
+        [ "$rc" -eq 3 ] && [ "$(cmd_sent)" = 'add /v ' ] && ok "nm rule add: a path too long for one request is exit 3, the other rule is sent" ||
+            bad "nm rule add of a path too long for one request (rc=$rc) sent: $(cmd_sent | cut -c 1-200)"
+
+        # a list or the version that did not arrive in full is no success: exit 1
+        printf '%s\n' "rule list" "rule list --json" list "uid list" "uid list --json" "module list" "module list --json" version > "$W/lists"
+        export NM_FAKE_UIDS="10001 10002" NM_FAKE_RULES=3
+        cd "$cm" || exit 1
+        if [ -c /dev/full ]; then
+            while IFS= read -r s; do
+                # shellcheck disable=SC2086
+                nm_cmd $s; r1=$?; n=$(wc -c < "$W/nm.stdout")
+                # shellcheck disable=SC2086
+                nm_raw $s > /dev/full 2> "$W/nm.stderr"; r2=$?
+                [ "$r1" -eq 0 ] && [ "$n" -gt 0 ] && [ "$r2" -eq 1 ] && ok "nm $s onto a full disk: exit 1" || bad "nm $s: rc=$r1 with $n bytes to a file, rc=$r2 onto a full disk"
+            done < "$W/lists"
+            # nothing to write is nothing lost, and a command without a list does not care about its standard output
+            unset NM_FAKE_RULES; cmd_bad=
+            for s in "rule list" "rule add /v /r" "rule del /v" "uid add 10001" "clear all" "module load alpha" "module unload --all"; do
+                # shellcheck disable=SC2086
+                nm_raw $s > /dev/full 2> "$W/nm.stderr"; rc=$?; [ "$rc" -eq 0 ] || cmd_bad="$cmd_bad nm $s: $(cmd_state)"
+            done
+            [ -z "$cmd_bad" ] && ok "nm on a full disk: an empty list and the commands that print nothing still end with 0" || bad "nm with nothing to print on a full disk:$cmd_bad"
+            # the boot script needs the exit code of the load also when nobody can take the messages
+            cmd_bad=
+            for s in "module load alpha" "module unload alpha" "module load --all"; do
+                : > "$W/nm.stderr"
+                # shellcheck disable=SC2086
+                nm_raw $s > "$W/nm.stdout" 2> /dev/full; rc=$?
+                [ "$rc" -eq 0 ] && cmd_sent | grep -q '/etc/alpha.conf' || cmd_bad="$cmd_bad nm $s: $(cmd_state)"
+            done
+            [ -z "$cmd_bad" ] && ok "nm module load/unload: messages that cannot be written do not fail the load" || bad "nm module load/unload with stderr on a full disk:$cmd_bad"
+        else skp "nm lists onto a full disk (no /dev/full)"
+        fi
+        cd "$cmd_pwd" || exit 1
+        cmd_bad=; export NM_FAKE_RULES=3
+        while IFS= read -r s; do
+            # shellcheck disable=SC2086
+            nm_raw $s > /dev/null 2> "$W/nm.stderr"; rc=$?; [ "$rc" -eq 0 ] && [ ! -s "$W/nm.stderr" ] || cmd_bad="$cmd_bad nm $s: $(cmd_state)"
+        done < "$W/lists"
+        [ -z "$cmd_bad" ] && ok "nm lists and version to /dev/null: exit 0, no message" || bad "nm lists to /dev/null:$cmd_bad"
+        nm_raw rule list >&- 2> "$W/nm.stderr"; rc=$?
+        [ "$rc" -eq 1 ] && ok "nm rule list with a closed standard output: exit 1" || bad "nm rule list with a closed standard output (rc=$rc)"
+        # a list of several writes: the disk is full after the first ones, or one write is lost and the later ones are not
+        export NM_FAKE_RULES=2000 NM_FAKE_PAGE=100
+        nm_cmd rule list; rc=$?; cp "$W/nm.stdout" "$W/list.full"
+        [ "$rc" -eq 0 ] && [ "$(wc -l < "$W/list.full")" -eq 2000 ] && ok "nm rule list: 2000 rules" || bad "nm rule list of 2000 rules (rc=$rc): $(wc -l < "$W/list.full") lines"
+        ( trap '' XFSZ; ulimit -f 16; nm_raw rule list > "$W/list.part" 2> "$W/nm.stderr" ); rc=$?
+        n=$(wc -c < "$W/list.part")
+        [ "$rc" -eq 1 ] && [ "$n" -gt 0 ] && [ "$n" -lt "$(wc -c < "$W/list.full")" ] && ok "nm rule list: a list cut off after its first part is exit 1" ||
+            bad "nm rule list cut off (rc=$rc): $n of $(wc -c < "$W/list.full") bytes written"
+        cmd_bad=
+        for i in 1 2 3; do
+            export NM_FAKE_OUT_FAIL="$i:28"; nm_cmd rule list; rc=$?; unset NM_FAKE_OUT_FAIL
+            [ "$rc" -eq 1 ] || { [ "$rc" -eq 0 ] && cmp -s "$W/nm.stdout" "$W/list.full"; } || cmd_bad="$cmd_bad write $i lost: rc=$rc, $(wc -c < "$W/nm.stdout") bytes;"
+        done
+        [ -z "$cmd_bad" ] && ok "nm rule list: a part lost in the middle is exit 1, although the rest was written" || bad "nm rule list with a lost part:$cmd_bad"
+        # the module list is written in several parts too, once there are enough modules
+        long=$(printf '%0250d' 7); set --; i=10; while [ "$i" -lt 30 ]; do set -- "$@" "$cm/m$i"; i=$((i + 1)); done
+        mkdir -p "$@"; for s in "$@"; do printf 'name=%s\n' "$long" > "$s/module.prop"; done
+        for s in "module list" "module list --json"; do
+            # shellcheck disable=SC2086
+            nm_cmd $s; r1=$?; cp "$W/nm.stdout" "$W/mods.full"; n=$(wc -c < "$W/mods.full")
+            # shellcheck disable=SC2086
+            export NM_FAKE_OUT_FAIL=1:28; nm_cmd $s; r2=$?; unset NM_FAKE_OUT_FAIL
+            [ "$r1" -eq 0 ] && [ "$n" -gt 5000 ] && { [ "$r2" -eq 1 ] || { [ "$r2" -eq 0 ] && cmp -s "$W/nm.stdout" "$W/mods.full"; }; } &&
+                ok "nm $s: a first part that is lost is exit 1, although the rest was written" ||
+                bad "nm $s with a lost first part: rc=$r1 with $n bytes, then rc=$r2 with $(wc -c < "$W/nm.stdout") bytes"
+        done
+        rm -rf "$@"; set --
+        # what is no loss: a write that a signal interrupts, one that takes a part only, a pipe that is full for a while
+        export NM_FAKE_OUT_FAIL=1:4; nm_cmd rule list; r1=$?; unset NM_FAKE_OUT_FAIL; cmp -s "$W/nm.stdout" "$W/list.full" || r1="$r1 differs"
+        export NM_FAKE_OUT_MAX=1000; nm_cmd rule list; r2=$?; unset NM_FAKE_OUT_MAX; cmp -s "$W/nm.stdout" "$W/list.full" || r2="$r2 differs"
+        [ "$r1$r2" = 00 ] && ok "nm rule list: an interrupted and a partial write are carried on, exit 0" || bad "nm rule list, interrupted write: $r1, partial writes: $r2"
+        for s in current older; do
+            if [ "$s" = older ]; then export NM_FAKE_ONE_PAGE=1; fi
+            { nm_raw rule list 2> "$W/nm.stderr"; echo $? > "$W/list.rc"; } | cat > "$W/list.part"; unset NM_FAKE_ONE_PAGE
+            [ "$(cat "$W/list.rc")" = 0 ] && cmp -s "$W/list.part" "$W/list.full" && [ ! -s "$W/nm.stderr" ] && ok "nm rule list through a pipe, $s driver: complete, exit 0" ||
+                bad "nm rule list through a pipe, $s driver (rc=$(cat "$W/list.rc")): $(wc -l < "$W/list.part") lines, $(cat "$W/nm.stderr")"
+        done
+        # a reader that ends early (the list is longer than any pipe buffer): no message, no hang; with SIGPIPE nm is killed
+        # by it (141), where the caller ignores it the write fails
+        export NM_FAKE_RULES=20000
+        { nm_raw rule list 2> "$W/nm.stderr"; echo $? > "$W/list.rc"; } | head -n 1 > "$W/list.part"; rc=$(cat "$W/list.rc")
+        case $rc in 141|1|0) [ ! -s "$W/nm.stderr" ] && [ "$(cat "$W/list.part")" = '/v0 -> /r0' ] ;; *) false ;; esac &&
+            ok "nm rule list | head -n 1: the first line, no message" || bad "nm rule list | head -n 1 (rc=$rc): $(cat "$W/list.part" "$W/nm.stderr")"
+        ( trap '' PIPE; { nm_raw rule list 2> "$W/nm.stderr"; echo $? > "$W/list.rc"; } | head -n 1 > "$W/list.part" ); rc=$(cat "$W/list.rc")
+        case $rc in 0|1) [ ! -s "$W/nm.stderr" ] && [ "$(cat "$W/list.part")" = '/v0 -> /r0' ] ;; *) false ;; esac &&
+            ok "nm rule list | head -n 1 with SIGPIPE ignored: the first line, no message" || bad "nm rule list | head -n 1, SIGPIPE ignored (rc=$rc): $(cat "$W/list.part" "$W/nm.stderr")"
+        # the same for every list and the version, short as they are: a reader that has gone (EPIPE) is no reason for a message
+        cmd_bad=; export NM_FAKE_RULES=3 NM_FAKE_OUT_FAIL=1:32
+        while IFS= read -r s; do
+            # shellcheck disable=SC2086
+            nm_cmd $s; rc=$?
+            case $rc in 0|1) [ ! -s "$W/nm.stderr" ] ;; *) false ;; esac || cmd_bad="$cmd_bad nm $s: $(cmd_state)"
+        done < "$W/lists"
+        unset NM_FAKE_OUT_FAIL
+        [ -z "$cmd_bad" ] && ok "nm lists and version for a reader that has gone: no message" || bad "nm lists for a reader that has gone:$cmd_bad"
+        unset NM_FAKE_RULES NM_FAKE_UIDS
+        # lists of one byte less than nm's output buffer, exactly as long, and one byte more
+        cmd_bad=; export NM_FAKE_RULE_FILE="$W/list.rules" NM_FAKE_PAGE=20
+        for n in 4095 4096 4097; do
+            i=0; while [ "$i" -lt 40 ]; do echo "0 0 0 0 0 /v$(printf '%091d' "$i") /r"; i=$((i + 1)); done > "$W/list.rules"
+            echo "0 0 0 0 0 /v$(printf "%0$((n - 4009))d" 0) /r" >> "$W/list.rules"
+            sed 's/^0 0 0 0 0 //; s/ / -> /' "$W/list.rules" > "$W/list.want"
+            nm_cmd rule list; rc=$?
+            [ "$rc" -eq 0 ] && [ "$(wc -c < "$W/list.want")" -eq "$n" ] && cmp -s "$W/nm.stdout" "$W/list.want" || cmd_bad="$cmd_bad $n: rc=$rc $(wc -c < "$W/nm.stdout") bytes;"
+        done
+        unset NM_FAKE_RULE_FILE NM_FAKE_PAGE
+        [ -z "$cmd_bad" ] && ok "nm rule list: complete just below, at and just above the size of the output buffer" || bad "nm rule list around the output buffer:$cmd_bad"
+
+        # nm module load/unload --all: every line in the kernel log is one record with its level
+        export NM_FAKE_ADD_FAIL=/etc/alpha.conf:22; nm_cmd module load --all; rc=$?; unset NM_FAKE_ADD_FAIL
+        printf '%s\n' '6|nomount: Injection started' '6|nomount: loading module alpha' '3|nomount: failed loading module alpha' '6|nomount: SKIPPED module beta' \
+            '6|nomount: loading module delta' '3|nomount: Injection completed with errors.' > "$W/kmsg.want"
+        [ "$rc" -eq 1 ] && cmp -s "$W/cmd.kmsg" "$W/kmsg.want" && ok "nm module load --all: each kernel log line is one record, a failed module is one with the error level" ||
+            bad "nm module load --all kernel log (rc=$rc): $(diff "$W/kmsg.want" "$W/cmd.kmsg")"
+        nm_cmd module unload --all; rc=$?
+        printf '%s\n' '6|nomount: Module unload started' '6|nomount: unloading module alpha' '6|nomount: SKIPPED module beta' \
+            '6|nomount: unloading module delta' '6|nomount: Module unload completed' > "$W/kmsg.want"
+        [ "$rc" -eq 0 ] && cmp -s "$W/cmd.kmsg" "$W/kmsg.want" && ok "nm module unload --all: each kernel log line is one record with its level" ||
+            bad "nm module unload --all kernel log (rc=$rc): $(diff "$W/kmsg.want" "$W/cmd.kmsg")"
+        # the longest name a folder can have still fits into one record, whole
+        long=$(printf '%0255d' 7)
+        if mkdir -p "$cm/$long/etc" 2>/dev/null; then
+            : > "$cm/$long/etc/long.conf"
+            export NM_FAKE_DEL_ERRNO=22; nm_cmd module unload --all --only="$long"; rc=$?; unset NM_FAKE_DEL_ERRNO
+            [ "$rc" -eq 1 ] && grep -qxF "6|nomount: unloading module $long" "$W/cmd.kmsg" && grep -qxF "3|nomount: failed unloading module $long" "$W/cmd.kmsg" &&
+                ok "nm module unload --all: the longest module name is whole in its kernel log record" ||
+                bad "nm module unload --all, longest module name (rc=$rc): $(cut -c 1-80 "$W/cmd.kmsg")"
+            rm -rf "${cm:?}/${long:?}"
+        else skp "nm module unload --all with the longest module name (the filesystem takes no name of 255 bytes)"
+        fi
+        # a kernel log that cannot be opened or written holds nothing up; one module alone writes no line of its own there
+        cmd_bad=
+        for s in closed 22 12; do
+            if [ "$s" = closed ]; then unset NM_FAKE_KMSG; else export NM_FAKE_KMSG="$W/cmd.kmsg" NM_FAKE_KMSG_ERRNO="$s"; fi
+            for a in load unload; do
+                [ "$a" = load ] && v=add || v=del
+                nm_cmd module "$a" --all; rc=$?
+                [ "$rc" -eq 0 ] && [ "$(cmd_sent)" = "$v /etc/alpha.conf $v /etc/delta.conf " ] && [ ! -s "$W/nm.stderr" ] || cmd_bad="$cmd_bad $a, log $s: $(cmd_state)"
+            done
+        done
+        export NM_FAKE_KMSG="$W/cmd.kmsg"; unset NM_FAKE_KMSG_ERRNO
+        [ -z "$cmd_bad" ] && ok "nm module load/unload --all: a kernel log that takes nothing does not stop or fail it" || bad "nm module load/unload --all without a kernel log:$cmd_bad"
+        nm_cmd module load "$cm/alpha"; rc=$?
+        [ "$rc" -eq 0 ] && [ ! -s "$W/cmd.kmsg" ] && ok "nm module load of one path: leaves the kernel log to its caller" || bad "nm module load of one path (rc=$rc) logs: $(cat "$W/cmd.kmsg")"
+        unset NM_FAKE_KMSG
+    else bad "nm.c build with stand-ins for its files"; cat "$W/cc.out"
+    fi
 else
     if [ -n "$CC" ]; then bad "nm.c fake-driver build"; cat "$W/cc.out"; else skp "nm CLI fake-driver tests (no C compiler)"; fi
 fi
