@@ -1700,9 +1700,13 @@ static int nm_d_revalidate_wrapper(struct dentry *dentry, unsigned int flags) {
     #define nm_d_revalidate_fn nm_d_revalidate_wrapper
 #endif
 
+/* after the shutdown release a virtual dentry goes with its last user: a cached one keeps the backing mount busy */
+static int nm_d_delete(const struct dentry *dentry) { return READ_ONCE(nm_shutdown_released); }
+
 static const struct dentry_operations nm_dops = {
     .d_revalidate = nm_d_revalidate_fn,
     .d_weak_revalidate = nm_d_revalidate_wrapper,
+    .d_delete = nm_d_delete,
 };
 
 /** Ops tables **/
@@ -2047,6 +2051,7 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
     if (injected || !orig) {
         new_flags = dentry->d_flags & ~DCACHE_OPS;
         new_flags |= (DCACHE_OP_REVALIDATE | DCACHE_OP_WEAK_REVALIDATE);
+        if (injected) new_flags |= DCACHE_OP_DELETE;
         dentry->d_op = &nm_dops;
         smp_store_release(&dentry->d_flags, new_flags);
     } else if (iop && fake && container_of(fake, struct nm_fake_dops, fake)->orig == orig) {
@@ -2567,10 +2572,19 @@ static void nm_reclaim(struct work_struct *work)
 
 static void nm_shutdown_release(void)
 {
+    struct nm_sop *nm_sop;
+
     if (READ_ONCE(nm_shutdown_released)) return;
     WRITE_ONCE(nm_shutdown_released, true);
     nm_clear_state(NM_CLEAR_UIDS | NM_CLEAR_RULES);
     flush_work(&nm_reclaim_work);
+
+    /* unused virtual dentries still pin their backing; nm_mutex keeps each superblock: its put_super waits for it.
+     * Only one with our evict_inode has virtual inodes; a kernfs one has no put_super hook and may be gone */
+    mutex_lock(&nm_mutex);
+    list_for_each_entry(nm_sop, &nm_sb_list, list)
+        if (nm_sop->fake_sop.evict_inode == nm_hijacked_evict_inode) shrink_dcache_sb(nm_sop->sb);
+    mutex_unlock(&nm_mutex);
 }
 
 
