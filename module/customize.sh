@@ -11,8 +11,8 @@ ui_print "- Device Architecture: $ARCH"
 ARCH_BIN="$ARCH"
 [ "$ARCH_BIN" = "x64" ] && ARCH_BIN="x86_64"
 
-# Check root implementation
-if [ "$KSU" = "true" ] || command -v ksud >/dev/null 2>&1 || [ -x /data/adb/ksu/bin/ksud ]; then
+# Check root implementation (under APatch a ksud is only a leftover of an earlier KernelSU)
+if [ "$KSU" = "true" ] || { [ "$APATCH" != "true" ] && { command -v ksud >/dev/null 2>&1 || [ -x /data/adb/ksu/bin/ksud ]; }; }; then
   ROOT_IMP=ksu
   ui_print "- Root implementation: KernelSU"
 elif [ "$APATCH" = "true" ] || command -v apd >/dev/null 2>&1 || [ -x /data/adb/ap/bin/apd ]; then
@@ -332,6 +332,11 @@ if [ "$STAGED_FOR_REBOOT" = true ]; then
   if [ "$NM_CURRENT_VER" -ge "$NM_REQUIRED_VER" ]; then
     ui_print "       The current driver keeps working until then."
   fi
+elif [ "$BUILTIN" = false ] && [ ! -f "$MODPATH/lkm/nomount.ko" ]; then
+  # self-built and not rebooted since, or loaded by hand: the next boot has no driver file to load
+  ui_print "  [!] The running driver is not part of this module."
+  ui_print "  [!] NoMount will not start after a reboot unless the"
+  ui_print "      driver is loaded in the same way again."
 else
   ui_print "  [OK] System is ready for injection."
 fi
