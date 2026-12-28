@@ -173,6 +173,7 @@ struct nm_walk {
     int retry;
     int dead;                    /* dead links in the module's own folders */
     int sent;
+    unsigned long long set;      /* sum over the hashes of the sent paths: the same rules give the same sum */
     int per_rule;
     int error;
     const char *targets;
@@ -702,6 +703,9 @@ static void nm_emit(struct nm_walk *ctx, unsigned flags) {
         rc = nm_collect_mapping(ctx, flags);
     } else {
         const char *real = ctx->payload->cmd == NM_CMD_ADD_RULE && !(flags & NM_FLAG_WHITEOUT) ? ctx->path : NULL;
+        unsigned long long hash = 14695981039346656037ULL;
+        for (const char *s = nm_vpath(ctx); *s; s++) hash = (hash ^ (unsigned char)*s) * 1099511628211ULL;
+        ctx->set += hash;
         ctx->sent++;
         rc = nm_queue_rule(ctx->payload, &global_rule, flags, NULL, nm_vpath(ctx), real);
         if (!rc && ctx->per_rule) rc = nm_flush_rules(ctx->payload);
@@ -1017,7 +1021,8 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
 {
     static const char note[] = "nm: module load: duplicate entry exists, continuing\n";
     struct nm_walk ctx = { .payload = payload };
-    int dead = INT_MAX, gone = INT_MAX, sent = 0, idle = 0;
+    int dead = INT_MAX, gone = INT_MAX, idle = 0;
+    unsigned long long set = 0;
     int rc = 0;
 
     if (!realpath(mod_path, ctx.path)) rc = -errno;
@@ -1028,6 +1033,7 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             int flush, queue, dup;
             payload->arg1 = payload->data_size = 0;
             ctx.retry = ctx.dead = ctx.sent = 0;
+            ctx.set = 0;
             ctx.error = 0;
             /* An older (one-page) driver answers a request with the status of its first failed rule. On a later
              * pass the first rules are the ones already added (-EEXIST): one rule per request keeps a refused rule
@@ -1048,14 +1054,15 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
                 gone = ctx.sent;
                 continue;
             }
-            if (rc || !is_load || !ctx.retry) break;
-            /* Walk on while links come to life. New rules alone, found through a link to a folder of the device, are
+            if (rc || !is_load || (!ctx.retry && dead == INT_MAX)) break;
+            /* Walk on while links come to life, also after the last one: a folder of the device can have been read
+             * before the walk put a link into it. New rules alone, found through a link to a folder of the device, are
              * worth one more walk only: where the rules land in that folder, every walk finds new ones. */
             if (ctx.dead < dead) {
                 dead = ctx.dead;
                 idle = 0;
-            } else if (ctx.sent <= sent || idle++) break;
-            sent = ctx.sent;
+            } else if (ctx.set == set || idle++) break;
+            set = ctx.set;
         }
     } else if (!rc) rc = -ENOTDIR;
     return rc;

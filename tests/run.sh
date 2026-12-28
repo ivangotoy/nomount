@@ -2391,7 +2391,26 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
         lk_sent '0 /etc/lib.so -> M/etc/lib.so' '0 /etc/lib.so.1 -> M/etc/lib.so.1' '0 /etc/lib.so.1.2 -> M/etc/lib.so.1.2' '0 /etc/dir/b.conf -> M/etc/dir/b.conf' \
             '0 /etc/dir/o1 -> M/etc/dir/o1' '0 /etc/dir/o2 -> M/etc/dir/o2' '0 /etc/linkdir/b.conf -> M/etc/linkdir/b.conf' && [ "$rc" -eq 0 ] &&
             lk_says nm_load_status=0 && [ "$(lk_times /etc/lib.so.1.2)" -le 4 ] && ok "$t" || lk_bad "$t"
-        # the number of walks: one without a dead link, two with a link the first walk brings to life or that stays dead
+        # the walk that brings both links to life read the folder of the device before the file link was in it
+        for l in "" beside; do
+            t="nm module load: a file link in a folder that another link leads to is injected in both places${l:+, a dead link beside them}"
+            lk_mod tool; mkdir "$m/etc/tool-2.1"; echo x > "$m/etc/tool-2.1/lib.so.2"
+            ln -s "$lr/etc/tool-2.1/lib.so.2" "$m/etc/tool-2.1/lib.so"; ln -s "$lr/etc/tool-2.1" "$m/etc/tool"; [ -z "$l" ] || ln -s missing "$m/etc/dead"
+            lk_nm "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+            lk_sent '0 /etc/tool-2.1/lib.so -> M/etc/tool-2.1/lib.so' '0 /etc/tool-2.1/lib.so.2 -> M/etc/tool-2.1/lib.so.2' \
+                '0 /etc/tool/lib.so -> M/etc/tool/lib.so' '0 /etc/tool/lib.so.2 -> M/etc/tool/lib.so.2' && [ "$rc" -eq 0 ] &&
+                lk_says nm_load_status=0 && [ "$(lk_times /etc/tool-2.1/lib.so.2)" -le 4 ] && ok "$t" || lk_bad "$t"
+        done
+        # the second walk finds one rule more (lib.so.1) and one less (the link to the hidden file): as many as the first
+        t="nm module load: a chain is injected although the module hides a file that another link of it leads to"
+        lk_chain; echo stock > "$lr/etc/legacy"; ln -s "$lr/etc/legacy" "$m/etc/oldlink"
+        if mknod "$m/etc/legacy" c 0 0 2>/dev/null; then
+            lk_nm "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+            lk_sent '0 /etc/lib.so -> M/etc/lib.so' '0 /etc/lib.so.1 -> M/etc/lib.so.1' '0 /etc/lib.so.1.2 -> M/etc/lib.so.1.2' \
+                '0 /etc/oldlink -> M/etc/oldlink' '4 /etc/legacy ->' && [ "$rc" -eq 0 ] && lk_says nm_load_status=0 && ok "$t" || lk_bad "$t"
+        else skp "$t (mknod of a 0/0 device refused)"; fi
+        # the number of walks: one without a dead link, two with links that stay dead, at most three with links the first
+        # walk brings to life
         for drv in current older; do
             o=; [ "$drv" = older ] && o=NM_FAKE_ONE_PAGE=1
             t="nm module load ($drv driver): one walk for a module whose links all lead somewhere"
@@ -2400,12 +2419,12 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
             lk_nm $o "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
             [ "$rc" -eq 0 ] && [ "$(lk_paths)" = 'path=/etc/a.conf path=/etc/dir/b.conf path=/etc/link.conf path=/etc/link2.conf path=/etc/linkdir/b.conf ' ] &&
                 lk_says nm_load_status=0 && ok "$t" || lk_bad "$t: $(lk_paths)"
-            t="nm module load ($drv driver): two walks for links to a file and a folder that the module adds"
+            t="nm module load ($drv driver): three walks at most for links to a file and a folder that the module adds"
             lk_mod late; mkdir "$m/etc/dir"; : > "$m/etc/a.conf"; : > "$m/etc/dir/b.conf"; ln -s "$lr/etc/a.conf" "$m/etc/link.conf"; ln -s "$lr/etc/dir" "$m/etc/linkdir"
             # shellcheck disable=SC2086
             lk_nm $o "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
             lk_sent '0 /etc/a.conf -> M/etc/a.conf' '0 /etc/dir/b.conf -> M/etc/dir/b.conf' '0 /etc/link.conf -> M/etc/link.conf' \
-                '0 /etc/linkdir/b.conf -> M/etc/linkdir/b.conf' && [ "$rc" -eq 0 ] && lk_says nm_load_status=0 && [ "$(lk_times /etc/a.conf)" -eq 2 ] && ok "$t" || lk_bad "$t"
+                '0 /etc/linkdir/b.conf -> M/etc/linkdir/b.conf' && [ "$rc" -eq 0 ] && lk_says nm_load_status=0 && [ "$(lk_times /etc/a.conf)" -le 3 ] && ok "$t" || lk_bad "$t"
             # missing beside it, missing on the device, below a file, and two that wait for each other
             t="nm module load ($drv driver): links that stay dead are left out without a message after exactly two walks"
             lk_mod dead; : > "$m/etc/a.conf"; ln -s missing "$m/etc/d1"; ln -s "$lr/etc/none" "$m/etc/d2"; ln -s a.conf/x "$m/etc/d3"
