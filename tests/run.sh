@@ -2077,6 +2077,29 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
     [ "$rc" -eq 1 ] && grep -q 'errno 95$' "$W/nm.stderr" && grep -qx 'nm_load_status=1' "$W/nm.stderr" && grep -qx 'path=/etc/nm-fake-dir/a' "$W/drv.log" && grep -qx 'path=/etc/nm-fake-dir/b' "$W/drv.log" &&
         ok "nm module load with a target that is not supported: nm_load_status=1, errno 95, the other rule is sent" ||
         bad "nm module load with a target that is not supported (rc=$rc): $(grep '^path=' "$W/drv.log" | tr '\n' ' ') $(cat "$W/nm.stderr")"
+    # --- nm: rules for ranges of uids. The driver refuses a rule whose uids another rule of the path has (EEXIST): nm rule add
+    # names the errno and ends with 1, and the other rules of the call are sent. The driver gets the range and the exclusion
+    # as they were given (fields of the request: flags, first and last uid, first and last excluded uid)
+    export NM_FAKE_ADD_ERRNO=17; nm_split rule add --uid-range 10000-19999 /v /r; rc=$?; unset NM_FAKE_ADD_ERRNO
+    [ "$rc" -eq 1 ] && [ ! -s "$W/nm.stdout" ] && [ "$(cat "$W/nm.stderr")" = 'nm: the driver refused the request: errno 17' ] && [ "$(grep -c '^path=/v$' "$W/drv.log")" -eq 1 ] &&
+        ok "nm rule add of a range that overlaps another rule: exit 1, errno 17 on stderr, asked once" ||
+        bad "nm rule add of a range that overlaps another rule (rc=$rc): $(cat "$W/nm.stdout" "$W/nm.stderr" "$W/drv.log")"
+    rs="$W/range-state"; mkdir "$rs"; export NM_FAKE_STATE="$rs"
+    export NM_FAKE_ADD_FAIL=/v1:17; nm_split rule add --uid-range 10000-19999 /v0 /r0 /v1 /r1 /v2 /r2; rc=$?; unset NM_FAKE_ADD_FAIL
+    [ "$rc" -eq 1 ] && grep -q 'errno 17$' "$W/nm.stderr" && [ "$(sort "$rs/rules")" = "$(printf '0 10000 19999 0 0 /v%s /r%s\n' 0 0 2 2)" ] &&
+        ok "nm rule add of several paths, one overlaps another rule: exit 1, the others are added" ||
+        bad "nm rule add of several paths, one overlaps another rule (rc=$rc): $(cat "$W/nm.stderr" "$rs/rules")"
+    range_adds() { want=$1; shift; rm -f "$rs/rules"; nm_split rule add "$@"; rc=$?; [ "$rc" -eq 0 ] && [ ! -s "$W/nm.stderr" ] && [ "$(cat "$rs/rules")" = "$want" ] || range_bad="$range_bad ($*) rc=$rc $(cat "$W/nm.stderr" "$rs/rules")"; }
+    range_bad=
+    range_adds '0 10000 19999 10123 10123 /v /r' --uid-range 10000-19999 --uid-excluded 10123 /v /r
+    range_adds '0 10000 19999 10100 10199 /v /r' --uid-excluded 10100-10199 --uid-range 10000-19999 /v /r
+    range_adds '0 10000 19999 10000 19999 /v /r' --uid-range 10000-19999 --uid-excluded 10000-19999 /v /r
+    range_adds '0 0 4294967295 10050 10060 /v /r' --uid-range all --uid-excluded 10050-10060 /v /r
+    range_adds '0 0 4294967295 0 0 /v /r' --uid-range all /v /r
+    range_adds '0 10123 10123 0 0 /v /r' --uid 10123 /v /r
+    range_adds '0 0 0 0 0 /v /r' /v /r
+    unset NM_FAKE_STATE
+    [ -z "$range_bad" ] && ok "nm rule add: the range and the exclusion reach the driver as they were given" || bad "nm rule add of ranges:$range_bad"
     # --- nm: words a command does not take, lists that cannot be written, kernel log lines
     # nm built with stand-ins for the driver, for /dev/kmsg and for a standard output that fails (tests/nm_fake_files.c), over
     # a modules dir of its own: alpha and delta are enabled, beta is disabled; the only partition is etc
