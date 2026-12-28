@@ -1949,6 +1949,646 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
         rm -rf "$ed/aa"
     else bad "nm.c build with NM_DEFAULT_TARGETS"; cat "$W/cc.out"
     fi
+    # --- nm: words a command does not take, lists that cannot be written, kernel log lines
+    # nm built with stand-ins for the driver, for /dev/kmsg and for a standard output that fails (tests/nm_fake_files.c), over
+    # a modules dir of its own: alpha and delta are enabled, beta is disabled; the only partition is etc
+    cm="$W/cmd-mods"; mkdir -p "$cm/alpha/etc" "$cm/beta/etc" "$cm/delta/etc"; cm=$(cd -P "$cm" && pwd)
+    for s in alpha beta delta; do printf 'id=%s\nname=%s\n' "$s" "$s" > "$cm/$s/module.prop"; : > "$cm/$s/etc/$s.conf"; done; : > "$cm/beta/disable"
+    if "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main -Dopen=nm_test_open -Dwrite=nm_test_write -Dwritev=nm_test_writev \
+           '-DNM_DEFAULT_TARGETS="etc"' "-DNM_MODULES_DIR=\"$cm\"" -c "$R/userspace/src/nm.c" -o "$W/nm-cmd.o" 2>"$W/cc.out" &&
+       "$CC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$R/tests/nm_fake_files.c" "$W/nm-cmd.o" -o "$W/nm-cmd" 2>>"$W/cc.out"; then
+        cmd_pwd=$(pwd); export NM_FAKE_KMSG="$W/cmd.kmsg"
+        # shellcheck disable=SC2086
+        nm_raw() { : > "$W/drv.log"; : > "$W/cmd.kmsg"; NM_FAKE_LOG="$W/drv.log" $to "$W/nm-cmd" "$@"; }
+        nm_cmd() { nm_raw "$@" > "$W/nm.stdout" 2> "$W/nm.stderr"; }
+        # what the call changed in the driver: the kind of each request and its paths
+        cmd_sent() {
+            sed -n -e 's/^cmd=2 .*/add/p' -e 's/^cmd=3 .*/del/p' -e 's/^cmd=\([4-8]\) .*/request \1/p' -e 's/^cmd=\(11\) .*/request \1/p' \
+                -e 's/^path=//p' "$W/drv.log" | tr '\n' ' '
+        }
+        cmd_state() { echo "rc=$rc sent: $(cmd_sent) stderr: $(tr '\n' ' ' < "$W/nm.stderr")"; }
+        # a refusal: exit 1, nothing changed, and a line on stderr that is more than a status or an errno
+        cmd_refused() {
+            nm_cmd "$@"; rc=$?
+            [ "$rc" -eq 1 ] && [ -z "$(cmd_sent)" ] && grep -v '^nm_[a-z]*_status=' "$W/nm.stderr" | grep -v ': errno [0-9]*$' | grep -q .
+        }
+
+        # nm module load/unload: a word it does not know is refused, not dropped (which loads or unloads more, or less,
+        # than the command names)
+        mod_refused() {
+            why=$1; shift; cmd_bad=
+            for a in load unload; do cmd_refused module "$a" "$@" || cmd_bad="$cmd_bad $a: $(cmd_state)"; done
+            [ -z "$cmd_bad" ] && ok "nm module load/unload: $why is refused, nothing sent" || bad "nm module load/unload: $why is not refused:$cmd_bad"
+        }
+        mod_refused "a second path" "$cm/alpha" "$cm/delta"
+        mod_refused "a path after --all" --all "$cm/alpha"
+        mod_refused "a path before --all" "$cm/alpha" --all
+        mod_refused "--only with a blank for the = sign" --all --only delta
+        mod_refused "--only without a value" --all --only
+        mod_refused "--targets with a blank for the = sign" "$cm/alpha" --targets etc
+        mod_refused "--targets without a value" "$cm/alpha" --targets
+        mod_refused "a misspelled --only" --all --onyl=delta
+        mod_refused "an unknown option after the path" "$cm/alpha" --dry-run
+        mod_refused "an unknown option before the path" --dry-run "$cm/alpha"
+
+        # the right forms: options before or after the path, --only with and without --all, a path that begins with a dash
+        mod_sends() {
+            why=$1 want=$2; shift 2; cmd_bad=
+            for a in load unload; do
+                nm_cmd module "$a" "$@"; rc=$?
+                [ "$a" = load ] && v=add || v=del
+                case " $* " in *" --all "*) s= ;; *) s="nm_${a}_status=0" ;; esac
+                [ "$rc" -eq 0 ] && [ "$(cmd_sent)" = "$(for p in $want; do printf '%s %s ' "$v" "$p"; done)" ] && [ "$(cat "$W/nm.stderr")" = "$s" ] ||
+                    cmd_bad="$cmd_bad $a: $(cmd_state)"
+            done
+            [ -z "$cmd_bad" ] && ok "nm module load/unload: $why" || bad "nm module load/unload: $why:$cmd_bad"
+        }
+        mod_sends "a path alone, as the page and the boot script call it" /etc/alpha.conf "$cm/alpha"
+        mod_sends "--targets= after the path" /etc/alpha.conf "$cm/alpha" --targets=etc
+        mod_sends "--targets= before the path" /etc/alpha.conf --targets=etc "$cm/alpha"
+        mod_sends "--only= next to a path changes nothing" /etc/alpha.conf "$cm/alpha" --only=delta
+        mod_sends "--all" "/etc/alpha.conf /etc/delta.conf" --all
+        mod_sends "--only= after --all" /etc/delta.conf --all --only=delta
+        mod_sends "--only= and --targets= before --all" /etc/delta.conf --only=delta,beta --targets=etc --all
+        mkdir -p "$W/dash/--name/etc" "$W/dash/-name/etc"; : > "$W/dash/--name/etc/two.conf"; : > "$W/dash/-name/etc/one.conf"
+        cd "$W/dash" || exit 1
+        mod_sends "a relative path that begins with -- is given as ./--name" /etc/two.conf ./--name
+        mod_sends "a relative path that begins with one dash" /etc/one.conf -name
+        cd "$cmd_pwd" || exit 1
+        cmd_bad=
+        for a in load unload; do nm_cmd module "$a" --all --only=; rc=$?; [ -z "$(cmd_sent)" ] || cmd_bad="$cmd_bad $a: $(cmd_state)"; done
+        [ -z "$cmd_bad" ] && ok "nm module load/unload --all: an empty --only= never means every module" || bad "nm module load/unload --all --only=:$cmd_bad"
+        cmd_bad=
+        for a in load unload; do
+            nm_cmd module "$a" "$cm/missing"; rc=$?
+            [ "$rc" -eq 1 ] && [ -z "$(cmd_sent)" ] && [ "$(tail -n 1 "$W/nm.stderr")" = "nm_${a}_status=1" ] || cmd_bad="$cmd_bad $a: $(cmd_state)"
+            for s in "" --targets=etc --only=alpha; do
+                # shellcheck disable=SC2086
+                nm_cmd module "$a" $s; rc=$?
+                [ "$rc" -eq 1 ] && [ -z "$(cmd_sent)" ] && [ -s "$W/nm.stderr" ] || cmd_bad="$cmd_bad $a without a path ($s): $(cmd_state)"
+            done
+        done
+        [ -z "$cmd_bad" ] && ok "nm module load/unload: a path that is not there keeps its status line, no path at all is an error" ||
+            bad "nm module load/unload of a missing path:$cmd_bad"
+
+        # nm rule clear and nm uid clear take no further word: --mod, a uid or an empty variable never clears everything
+        clear_refused() {
+            why=$1; shift
+            for a in rule uid; do
+                cmd_refused "$a" clear "$@" && ok "nm $a clear $why: refused, nothing cleared" || bad "nm $a clear $why: $(cmd_state)"
+            done
+        }
+        clear_refused "--mod=alpha" --mod=alpha
+        clear_refused "--mod alpha" --mod alpha
+        clear_refused "--uid 10123" --uid 10123
+        clear_refused "10123" 10123
+        clear_refused "/etc/alpha.conf" /etc/alpha.conf
+        clear_refused "--json" --json
+        clear_refused "with an empty word" ""
+        # nm clear rules and nm clear uid are the same two commands under another name
+        for s in "rules --mod=alpha" "rules --uid 10123" "uid 10123" "uid --json"; do
+            # shellcheck disable=SC2086
+            cmd_refused clear $s && ok "nm clear $s: refused, nothing cleared" || bad "nm clear $s: $(cmd_state)"
+        done
+
+        # the short old commands, the aliases and a list option in each of its forms ask the driver for the same as ever
+        short_sends() {
+            want=$1; shift; nm_cmd "$@"; rc=$?
+            [ "$rc" -eq 0 ] && [ ! -s "$W/nm.stderr" ] && [ "$(cmd_sent)" = "$want" ] || cmd_bad="$cmd_bad nm $*: $(cmd_state);"
+        }
+        cmd_bad=
+        for s in add a "rule add"; do
+            # shellcheck disable=SC2086
+            short_sends 'add /v ' $s /v /r
+        done
+        for s in w whiteout "add --whiteout" "rule add --whiteout"; do
+            # shellcheck disable=SC2086
+            short_sends 'add /v ' $s /v; grep -q '^rule flags=4 /v -> $' "$W/drv.log" || cmd_bad="$cmd_bad nm $s: no whiteout;"
+        done
+        for s in del d "rule del"; do
+            # shellcheck disable=SC2086
+            short_sends 'del /v ' $s /v
+        done
+        for s in block b "uid add"; do
+            # shellcheck disable=SC2086
+            short_sends 'request 4 request 4 ' $s 10001 10002
+        done
+        for s in unblock u "uid del"; do
+            # shellcheck disable=SC2086
+            short_sends 'request 5 ' $s 10001
+        done
+        short_sends 'request 6 ' clear; short_sends 'request 6 ' clear all; short_sends 'request 7 ' clear rules; short_sends 'request 7 ' rule clear
+        short_sends 'request 8 ' clear uid; short_sends 'request 8 ' uid clear
+        [ -z "$cmd_bad" ] && ok "nm: the short old commands and the clear commands send what the long ones do" || bad "nm short commands:$cmd_bad"
+        same_out() {
+            nm_cmd "$@"; rc=$?
+            [ "$rc" -eq 0 ] && [ ! -s "$W/nm.stderr" ] && [ "$(cat "$W/nm.stdout")" = "$want" ] || cmd_bad="$cmd_bad nm $*: rc=$rc $(cat "$W/nm.stdout" "$W/nm.stderr" | tr '\n' ' ');"
+        }
+        cmd_bad=; export NM_FAKE_RULES=3 NM_FAKE_UIDS="10001 10002 10003"
+        want=$(printf '/v0 -> /r0\n/v1 -> /r1\n/v2 -> /r2'); same_out rule list; same_out list; same_out l
+        want='/v1 -> /r1'; same_out rule list --mod /r1; same_out rule list --mod=/r1; same_out l --mod /r1
+        want=$(printf '[\n  {\n    "virtual": "/v1",\n    "real": "/r1"\n  }\n]')
+        for s in "rule list --json --mod=/r1" "rule list --mod /r1 --json" "rule list json --mod /r1" "rule list --mod=/r1 json" "l json --mod /r1"; do
+            # shellcheck disable=SC2086
+            same_out $s
+        done
+        want=$(printf '[\n  10001,\n  10002,\n  10003\n]')
+        for s in "uid list" "uid list --json" "uid list json" "list uid" "l uid"; do
+            # shellcheck disable=SC2086
+            same_out $s
+        done
+        want=23; same_out version; same_out v; same_out -v
+        unset NM_FAKE_RULES NM_FAKE_UIDS
+        [ -z "$cmd_bad" ] && ok "nm: every form of the list and version commands prints the same as ever" || bad "nm list forms:$cmd_bad"
+
+        # nm rule del asks for the rule with exactly the scope of the call (0-0: the rule for all UIDs); the driver answers
+        # a rule that does not exist with 0, and so does nm
+        del_scope() {
+            want=$1; shift; nm_cmd rule del "$@"; rc=$?
+            [ "$rc" -eq 0 ] && [ ! -s "$W/nm.stdout" ] && [ ! -s "$W/nm.stderr" ] && [ "$(grep '^del ' "$W/drv.log")" = "del $want" ] || cmd_bad="$cmd_bad ($*) $(cmd_state)"
+        }
+        cmd_bad=
+        del_scope 'uids=0-0 except=0-0 /v' /v
+        del_scope 'uids=10123-10123 except=0-0 /v' --uid 10123 /v
+        del_scope 'uids=10000-19999 except=10100-10199 /v' --uid-range 10000-19999 --uid-excluded 10100-10199 /v
+        del_scope 'uids=0-4294967295 except=0-0 /v' /v --uid-range all
+        [ -z "$cmd_bad" ] && ok "nm rule del: one request with the scope of the call, exit 0 also when no rule fits" || bad "nm rule del scope:$cmd_bad"
+        long=; i=0; while [ "$i" -lt 17 ]; do long="$long/$(printf '%0250d' "$i")"; i=$((i + 1)); done
+        nm_cmd rule add "$long" /r0 /v /r; rc=$?
+        [ "$rc" -eq 3 ] && [ "$(cmd_sent)" = 'add /v ' ] && ok "nm rule add: a path too long for one request is exit 3, the other rule is sent" ||
+            bad "nm rule add of a path too long for one request (rc=$rc) sent: $(cmd_sent | cut -c 1-200)"
+
+        # a list or the version that did not arrive in full is no success: exit 1
+        printf '%s\n' "rule list" "rule list --json" list "uid list" "uid list --json" "module list" "module list --json" version > "$W/lists"
+        export NM_FAKE_UIDS="10001 10002" NM_FAKE_RULES=3
+        cd "$cm" || exit 1
+        if [ -c /dev/full ]; then
+            while IFS= read -r s; do
+                # shellcheck disable=SC2086
+                nm_cmd $s; r1=$?; n=$(wc -c < "$W/nm.stdout")
+                # shellcheck disable=SC2086
+                nm_raw $s > /dev/full 2> "$W/nm.stderr"; r2=$?
+                [ "$r1" -eq 0 ] && [ "$n" -gt 0 ] && [ "$r2" -eq 1 ] && ok "nm $s onto a full disk: exit 1" || bad "nm $s: rc=$r1 with $n bytes to a file, rc=$r2 onto a full disk"
+            done < "$W/lists"
+            # nothing to write is nothing lost, and a command without a list does not care about its standard output
+            unset NM_FAKE_RULES; cmd_bad=
+            for s in "rule list" "rule add /v /r" "rule del /v" "uid add 10001" "clear all" "module load alpha" "module unload --all"; do
+                # shellcheck disable=SC2086
+                nm_raw $s > /dev/full 2> "$W/nm.stderr"; rc=$?; [ "$rc" -eq 0 ] || cmd_bad="$cmd_bad nm $s: $(cmd_state)"
+            done
+            [ -z "$cmd_bad" ] && ok "nm on a full disk: an empty list and the commands that print nothing still end with 0" || bad "nm with nothing to print on a full disk:$cmd_bad"
+            # the boot script needs the exit code of the load also when nobody can take the messages
+            cmd_bad=
+            for s in "module load alpha" "module unload alpha" "module load --all"; do
+                : > "$W/nm.stderr"
+                # shellcheck disable=SC2086
+                nm_raw $s > "$W/nm.stdout" 2> /dev/full; rc=$?
+                [ "$rc" -eq 0 ] && cmd_sent | grep -q '/etc/alpha.conf' || cmd_bad="$cmd_bad nm $s: $(cmd_state)"
+            done
+            [ -z "$cmd_bad" ] && ok "nm module load/unload: messages that cannot be written do not fail the load" || bad "nm module load/unload with stderr on a full disk:$cmd_bad"
+        else skp "nm lists onto a full disk (no /dev/full)"
+        fi
+        cd "$cmd_pwd" || exit 1
+        cmd_bad=; export NM_FAKE_RULES=3
+        while IFS= read -r s; do
+            # shellcheck disable=SC2086
+            nm_raw $s > /dev/null 2> "$W/nm.stderr"; rc=$?; [ "$rc" -eq 0 ] && [ ! -s "$W/nm.stderr" ] || cmd_bad="$cmd_bad nm $s: $(cmd_state)"
+        done < "$W/lists"
+        [ -z "$cmd_bad" ] && ok "nm lists and version to /dev/null: exit 0, no message" || bad "nm lists to /dev/null:$cmd_bad"
+        nm_raw rule list >&- 2> "$W/nm.stderr"; rc=$?
+        [ "$rc" -eq 1 ] && ok "nm rule list with a closed standard output: exit 1" || bad "nm rule list with a closed standard output (rc=$rc)"
+        # a list of several writes: the disk is full after the first ones, or one write is lost and the later ones are not
+        export NM_FAKE_RULES=2000 NM_FAKE_PAGE=100
+        nm_cmd rule list; rc=$?; cp "$W/nm.stdout" "$W/list.full"
+        [ "$rc" -eq 0 ] && [ "$(wc -l < "$W/list.full")" -eq 2000 ] && ok "nm rule list: 2000 rules" || bad "nm rule list of 2000 rules (rc=$rc): $(wc -l < "$W/list.full") lines"
+        ( trap '' XFSZ; ulimit -f 16; nm_raw rule list > "$W/list.part" 2> "$W/nm.stderr" ); rc=$?
+        n=$(wc -c < "$W/list.part")
+        [ "$rc" -eq 1 ] && [ "$n" -gt 0 ] && [ "$n" -lt "$(wc -c < "$W/list.full")" ] && ok "nm rule list: a list cut off after its first part is exit 1" ||
+            bad "nm rule list cut off (rc=$rc): $n of $(wc -c < "$W/list.full") bytes written"
+        cmd_bad=
+        for i in 1 2 3; do
+            export NM_FAKE_OUT_FAIL="$i:28"; nm_cmd rule list; rc=$?; unset NM_FAKE_OUT_FAIL
+            [ "$rc" -eq 1 ] || { [ "$rc" -eq 0 ] && cmp -s "$W/nm.stdout" "$W/list.full"; } || cmd_bad="$cmd_bad write $i lost: rc=$rc, $(wc -c < "$W/nm.stdout") bytes;"
+        done
+        [ -z "$cmd_bad" ] && ok "nm rule list: a part lost in the middle is exit 1, although the rest was written" || bad "nm rule list with a lost part:$cmd_bad"
+        # the module list is written in several parts too, once there are enough modules
+        long=$(printf '%0250d' 7); set --; i=10; while [ "$i" -lt 30 ]; do set -- "$@" "$cm/m$i"; i=$((i + 1)); done
+        mkdir -p "$@"; for s in "$@"; do printf 'name=%s\n' "$long" > "$s/module.prop"; done
+        for s in "module list" "module list --json"; do
+            # shellcheck disable=SC2086
+            nm_cmd $s; r1=$?; cp "$W/nm.stdout" "$W/mods.full"; n=$(wc -c < "$W/mods.full")
+            # shellcheck disable=SC2086
+            export NM_FAKE_OUT_FAIL=1:28; nm_cmd $s; r2=$?; unset NM_FAKE_OUT_FAIL
+            [ "$r1" -eq 0 ] && [ "$n" -gt 5000 ] && { [ "$r2" -eq 1 ] || { [ "$r2" -eq 0 ] && cmp -s "$W/nm.stdout" "$W/mods.full"; }; } &&
+                ok "nm $s: a first part that is lost is exit 1, although the rest was written" ||
+                bad "nm $s with a lost first part: rc=$r1 with $n bytes, then rc=$r2 with $(wc -c < "$W/nm.stdout") bytes"
+        done
+        rm -rf "$@"; set --
+        # what is no loss: a write that a signal interrupts, one that takes a part only, a pipe that is full for a while
+        export NM_FAKE_OUT_FAIL=1:4; nm_cmd rule list; r1=$?; unset NM_FAKE_OUT_FAIL; cmp -s "$W/nm.stdout" "$W/list.full" || r1="$r1 differs"
+        export NM_FAKE_OUT_MAX=1000; nm_cmd rule list; r2=$?; unset NM_FAKE_OUT_MAX; cmp -s "$W/nm.stdout" "$W/list.full" || r2="$r2 differs"
+        [ "$r1$r2" = 00 ] && ok "nm rule list: an interrupted and a partial write are carried on, exit 0" || bad "nm rule list, interrupted write: $r1, partial writes: $r2"
+        for s in current older; do
+            if [ "$s" = older ]; then export NM_FAKE_ONE_PAGE=1; fi
+            { nm_raw rule list 2> "$W/nm.stderr"; echo $? > "$W/list.rc"; } | cat > "$W/list.part"; unset NM_FAKE_ONE_PAGE
+            [ "$(cat "$W/list.rc")" = 0 ] && cmp -s "$W/list.part" "$W/list.full" && [ ! -s "$W/nm.stderr" ] && ok "nm rule list through a pipe, $s driver: complete, exit 0" ||
+                bad "nm rule list through a pipe, $s driver (rc=$(cat "$W/list.rc")): $(wc -l < "$W/list.part") lines, $(cat "$W/nm.stderr")"
+        done
+        # a reader that ends early (the list is longer than any pipe buffer): no message, no hang; with SIGPIPE nm is killed
+        # by it (141), where the caller ignores it the write fails
+        export NM_FAKE_RULES=20000
+        { nm_raw rule list 2> "$W/nm.stderr"; echo $? > "$W/list.rc"; } | head -n 1 > "$W/list.part"; rc=$(cat "$W/list.rc")
+        case $rc in 141|1|0) [ ! -s "$W/nm.stderr" ] && [ "$(cat "$W/list.part")" = '/v0 -> /r0' ] ;; *) false ;; esac &&
+            ok "nm rule list | head -n 1: the first line, no message" || bad "nm rule list | head -n 1 (rc=$rc): $(cat "$W/list.part" "$W/nm.stderr")"
+        ( trap '' PIPE; { nm_raw rule list 2> "$W/nm.stderr"; echo $? > "$W/list.rc"; } | head -n 1 > "$W/list.part" ); rc=$(cat "$W/list.rc")
+        case $rc in 0|1) [ ! -s "$W/nm.stderr" ] && [ "$(cat "$W/list.part")" = '/v0 -> /r0' ] ;; *) false ;; esac &&
+            ok "nm rule list | head -n 1 with SIGPIPE ignored: the first line, no message" || bad "nm rule list | head -n 1, SIGPIPE ignored (rc=$rc): $(cat "$W/list.part" "$W/nm.stderr")"
+        # the same for every list and the version, short as they are: a reader that has gone (EPIPE) is no reason for a message
+        cmd_bad=; export NM_FAKE_RULES=3 NM_FAKE_OUT_FAIL=1:32
+        while IFS= read -r s; do
+            # shellcheck disable=SC2086
+            nm_cmd $s; rc=$?
+            case $rc in 0|1) [ ! -s "$W/nm.stderr" ] ;; *) false ;; esac || cmd_bad="$cmd_bad nm $s: $(cmd_state)"
+        done < "$W/lists"
+        unset NM_FAKE_OUT_FAIL
+        [ -z "$cmd_bad" ] && ok "nm lists and version for a reader that has gone: no message" || bad "nm lists for a reader that has gone:$cmd_bad"
+        unset NM_FAKE_RULES NM_FAKE_UIDS
+        # lists of one byte less than nm's output buffer, exactly as long, and one byte more
+        cmd_bad=; export NM_FAKE_RULE_FILE="$W/list.rules" NM_FAKE_PAGE=20
+        for n in 4095 4096 4097; do
+            i=0; while [ "$i" -lt 40 ]; do echo "0 0 0 0 0 /v$(printf '%091d' "$i") /r"; i=$((i + 1)); done > "$W/list.rules"
+            echo "0 0 0 0 0 /v$(printf "%0$((n - 4009))d" 0) /r" >> "$W/list.rules"
+            sed 's/^0 0 0 0 0 //; s/ / -> /' "$W/list.rules" > "$W/list.want"
+            nm_cmd rule list; rc=$?
+            [ "$rc" -eq 0 ] && [ "$(wc -c < "$W/list.want")" -eq "$n" ] && cmp -s "$W/nm.stdout" "$W/list.want" || cmd_bad="$cmd_bad $n: rc=$rc $(wc -c < "$W/nm.stdout") bytes;"
+        done
+        unset NM_FAKE_RULE_FILE NM_FAKE_PAGE
+        [ -z "$cmd_bad" ] && ok "nm rule list: complete just below, at and just above the size of the output buffer" || bad "nm rule list around the output buffer:$cmd_bad"
+
+        # nm module load/unload --all: every line in the kernel log is one record with its level
+        export NM_FAKE_ADD_FAIL=/etc/alpha.conf:22; nm_cmd module load --all; rc=$?; unset NM_FAKE_ADD_FAIL
+        printf '%s\n' '6|nomount: Injection started' '6|nomount: loading module alpha' '3|nomount: failed loading module alpha' '6|nomount: SKIPPED module beta' \
+            '6|nomount: loading module delta' '3|nomount: Injection completed with errors.' > "$W/kmsg.want"
+        [ "$rc" -eq 1 ] && cmp -s "$W/cmd.kmsg" "$W/kmsg.want" && ok "nm module load --all: each kernel log line is one record, a failed module is one with the error level" ||
+            bad "nm module load --all kernel log (rc=$rc): $(diff "$W/kmsg.want" "$W/cmd.kmsg")"
+        nm_cmd module unload --all; rc=$?
+        printf '%s\n' '6|nomount: Module unload started' '6|nomount: unloading module alpha' '6|nomount: SKIPPED module beta' \
+            '6|nomount: unloading module delta' '6|nomount: Module unload completed' > "$W/kmsg.want"
+        [ "$rc" -eq 0 ] && cmp -s "$W/cmd.kmsg" "$W/kmsg.want" && ok "nm module unload --all: each kernel log line is one record with its level" ||
+            bad "nm module unload --all kernel log (rc=$rc): $(diff "$W/kmsg.want" "$W/cmd.kmsg")"
+        # the longest name a folder can have still fits into one record, whole
+        long=$(printf '%0255d' 7)
+        if mkdir -p "$cm/$long/etc" 2>/dev/null; then
+            : > "$cm/$long/etc/long.conf"
+            export NM_FAKE_DEL_ERRNO=22; nm_cmd module unload --all --only="$long"; rc=$?; unset NM_FAKE_DEL_ERRNO
+            [ "$rc" -eq 1 ] && grep -qxF "6|nomount: unloading module $long" "$W/cmd.kmsg" && grep -qxF "3|nomount: failed unloading module $long" "$W/cmd.kmsg" &&
+                ok "nm module unload --all: the longest module name is whole in its kernel log record" ||
+                bad "nm module unload --all, longest module name (rc=$rc): $(cut -c 1-80 "$W/cmd.kmsg")"
+            rm -rf "${cm:?}/${long:?}"
+        else skp "nm module unload --all with the longest module name (the filesystem takes no name of 255 bytes)"
+        fi
+        # a kernel log that cannot be opened or written holds nothing up; one module alone writes no line of its own there
+        cmd_bad=
+        for s in closed 22 12; do
+            if [ "$s" = closed ]; then unset NM_FAKE_KMSG; else export NM_FAKE_KMSG="$W/cmd.kmsg" NM_FAKE_KMSG_ERRNO="$s"; fi
+            for a in load unload; do
+                [ "$a" = load ] && v=add || v=del
+                nm_cmd module "$a" --all; rc=$?
+                [ "$rc" -eq 0 ] && [ "$(cmd_sent)" = "$v /etc/alpha.conf $v /etc/delta.conf " ] && [ ! -s "$W/nm.stderr" ] || cmd_bad="$cmd_bad $a, log $s: $(cmd_state)"
+            done
+        done
+        export NM_FAKE_KMSG="$W/cmd.kmsg"; unset NM_FAKE_KMSG_ERRNO
+        [ -z "$cmd_bad" ] && ok "nm module load/unload --all: a kernel log that takes nothing does not stop or fail it" || bad "nm module load/unload --all without a kernel log:$cmd_bad"
+        nm_cmd module load "$cm/alpha"; rc=$?
+        [ "$rc" -eq 0 ] && [ ! -s "$W/cmd.kmsg" ] && ok "nm module load of one path: leaves the kernel log to its caller" || bad "nm module load of one path (rc=$rc) logs: $(cat "$W/cmd.kmsg")"
+        unset NM_FAKE_KMSG
+    else bad "nm.c build with stand-ins for its files"; cat "$W/cc.out"
+    fi
+
+    # --- nm: links, devices and vanished entries in a module. The stand-in driver shows what a taken rule injects under
+    # $lk/root (NM_FAKE_ROOT): an absolute link of a module to a file of the device points there. nm is built with the
+    # stand-ins for readdir and stat, so that an entry can vanish once its folder was read. Walks are counted by a plain
+    # file, which every walk sends once. Where the compiler can, a variable that nobody set holds a pattern, not what the
+    # stack held before: a decision over a stat that was never made is then wrong in every run and not only in some
+    echo 'int main(void) { return 0; }' > "$W/init.c"; init=-ftrivial-auto-var-init=pattern
+    "$CC" -Werror "$init" "$W/init.c" -o "$W/init" 2>/dev/null || init=
+    lk="$W/links"; mkdir -p "$lk/mods" "$lk/ext"; lk=$(cd -P "$lk" && pwd); lr="$lk/root"; ls -d /usr > /dev/null 2>&1 && usr=1 || usr=
+    # shellcheck disable=SC2086
+    if "$CC" -std=gnu11 -w $init -Dsyscall=nm_test_syscall -Dmain=nm_main "-DNM_MODULES_DIR=\"$lk/mods\"" -Dreaddir=nm_test_readdir \
+            '-Dstat(p,s)=nm_test_stat(p,s)' -c "$R/userspace/src/nm.c" -o "$lk/nm.o" 2>"$W/cc.out" &&
+       "$CC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$lk/nm.o" -o "$lk/nm" 2>>"$W/cc.out"; then
+        # lk_nm [NM_FAKE_X=<value> ...] <nm arguments>
+        lk_nm() {
+            : > "$W/drv.log"; rm -rf "$W/drv.log.gone"
+            ( export "NM_FAKE_LOG=$W/drv.log"
+              while case $1 in NM_FAKE_*=*) : ;; *) false ;; esac; do export "$1"; shift; done
+              # shellcheck disable=SC2086
+              exec $to "$lk/nm" "$@" ) > "$W/nm.stdout" 2> "$W/nm.stderr"
+        }
+        # lk_mod <name>: a new module and a device without rules
+        lk_mod() { m="$lk/mods/$1"; rm -rf "$m" "$lr" "$lk/got" "$lk/want"; mkdir -p "$m/etc" "$lr/etc"; printf 'name=%s\n' "$1" > "$m/module.prop"; }
+        lk_times() { grep -c "^path=$1\$" "$W/drv.log"; }
+        lk_paths() { grep '^path=' "$W/drv.log" | LC_ALL=C sort | tr '\n' ' '; }
+        # lk_sent <rule> ...: exactly these rules were sent, each at least once ("M" is the module)
+        lk_sent() {
+            grep '^rule ' "$W/drv.log" | sed "s|$m/|M/|g; s/^rule flags=//; s/ *\$//" | LC_ALL=C sort -u > "$lk/got"
+            printf '%s\n' "$@" | LC_ALL=C sort > "$lk/want"; cmp -s "$lk/got" "$lk/want"
+        }
+        lk_says() { [ "$(cat "$W/nm.stderr")" = "$1" ]; }
+        lk_bad() { bad "$1 (rc=$rc): $(diff "$lk/want" "$lk/got" 2>/dev/null) requests: $(grep -c '^cmd=[23] ' "$W/drv.log") $(cat "$W/nm.stderr")"; }
+
+        # a link to a character device that is no whiteout is a file like every other link: the link itself is the rule
+        for how in "current driver" "older driver" "filesystem without entry types"; do
+            t="nm module load ($how): a link to an empty device injects the link, the file is empty and not hidden"
+            if [ ! -c /dev/null ] || [ ! -c /dev/zero ]; then skp "$t (no /dev/null, /dev/zero)"; continue; fi
+            case $how in older*) o=NM_FAKE_ONE_PAGE=1 ;; file*) o=NM_FAKE_NO_TYPES=1 ;; *) o= ;; esac
+            lk_mod blank; : > "$m/etc/plain.conf"; ln -s /dev/null "$m/etc/blank.conf"; ln -s blank.conf "$m/etc/second.conf"; ln -s /dev/zero "$m/etc/zero.conf"
+            # shellcheck disable=SC2086
+            lk_nm $o "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+            lk_sent '0 /etc/blank.conf -> M/etc/blank.conf' '0 /etc/plain.conf -> M/etc/plain.conf' '0 /etc/second.conf -> M/etc/second.conf' \
+                '0 /etc/zero.conf -> M/etc/zero.conf' && [ "$rc" -eq 0 ] && lk_says nm_load_status=0 && [ "$(lk_times /etc/plain.conf)" -eq 1 ] &&
+                [ -c "$lr/etc/blank.conf" ] && [ ! -s "$lr/etc/blank.conf" ] && ok "$t" || lk_bad "$t"
+        done
+        t="nm module unload: a link to an empty device is deleted once, like the files beside it"
+        if [ -c /dev/null ]; then
+            lk_mod blank; : > "$m/etc/plain.conf"; ln -s /dev/null "$m/etc/blank.conf"
+            lk_nm module unload "$m" --targets=etc; rc=$?
+            [ "$rc" -eq 0 ] && [ "$(lk_paths)" = 'path=/etc/blank.conf path=/etc/plain.conf ' ] && lk_says nm_unload_status=0 && ok "$t" || lk_bad "$t: $(lk_paths)"
+        else skp "$t (no /dev/null)"; fi
+        # a character device 0/0 is a whiteout, and so is a link to one (Linux 5.8 and newer let every user make one)
+        t="nm module load, unload and list: a whiteout device and a link to one hide the file"
+        lk_mod white; : > "$m/etc/plain.conf"
+        if mknod "$m/etc/hide.conf" c 0 0 2>/dev/null; then
+            ln -s hide.conf "$m/etc/hide_link.conf"; r=0
+            for o in NM_FAKE_NO_TYPES=1 NM_FAKE_ONE_PAGE=1 NM_FAKE_PAGE=2; do
+                lk_nm "$o" "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+                lk_sent '0 /etc/plain.conf -> M/etc/plain.conf' '4 /etc/hide.conf ->' '4 /etc/hide_link.conf ->' && [ "$rc" -eq 0 ] &&
+                    lk_says nm_load_status=0 && [ "$(lk_times /etc/hide_link.conf)" -eq 1 ] || { r=1; break; }
+            done
+            [ "$r" -eq 0 ] && { lk_nm module unload "$m" --targets=etc; rc=$?
+                [ "$rc" -eq 0 ] && [ "$(lk_paths)" = 'path=/etc/hide.conf path=/etc/hide_link.conf path=/etc/plain.conf ' ] || r=1; }
+            printf '%s\n' "0 0 0 0 0 /etc/plain.conf $m/etc/plain.conf" '4 0 0 0 0 /etc/hide.conf -' '4 0 0 0 0 /etc/hide_link.conf -' > "$lk/rules"
+            [ "$r" -eq 0 ] && { lk_nm "NM_FAKE_RULE_FILE=$lk/rules" module list --only=white --targets=etc; rc=$?
+                [ "$rc" -eq 0 ] && [ "$(cat "$W/nm.stdout")" = 'white: white, files: 3' ] || r=1; }
+            [ "$r" -eq 0 ] && ok "$t" || lk_bad "$t: $(lk_paths) $(cat "$W/nm.stdout")"
+        else skp "$t (mknod of a 0/0 device refused)"; fi
+
+        # links that lead over other links of the module to a file it adds. A target is there once the driver took its
+        # rule, so each walk finds one more link of the chain; the load may walk once more to see that nothing is new
+        lk_chain() { lk_mod chain; echo x > "$m/etc/lib.so.1.2"; ln -s "$lr/etc/lib.so.1.2" "$m/etc/lib.so.1"; ln -s "$lr/etc/lib.so.1" "$m/etc/lib.so"; }
+        lk_chain_sent() { lk_sent '0 /etc/lib.so -> M/etc/lib.so' '0 /etc/lib.so.1 -> M/etc/lib.so.1' '0 /etc/lib.so.1.2 -> M/etc/lib.so.1.2'; }
+        t="nm module load: a link to a link to a file of the module is injected with both"
+        lk_chain; lk_nm "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+        lk_chain_sent && [ "$rc" -eq 0 ] && lk_says nm_load_status=0 && [ "$(cat "$lr/etc/lib.so" 2>/dev/null)" = x ] &&
+            [ "$(lk_times /etc/lib.so.1.2)" -le 4 ] && ok "$t" || lk_bad "$t"
+        # the chain runs along the order in which the folder is read, then against it: the links of the module point into
+        # $lk/next, which is filled once that order is known. The rule of the .replace folder goes before all of them
+        lk_order() {
+            lk_mod order; mkdir "$m/etc/d"; : > "$m/etc/d/.replace"; echo x > "$m/etc/d/base"; rm -rf "$lk/next"; mkdir "$lk/next"
+            for l in one two three four; do ln -s "$lk/next/$l" "$m/etc/d/$l"; done
+            before=; first=
+            for l in $(find "$m/etc/d" -type l); do
+                l=${l##*/}; : "${first:=$l}"
+                if [ "$1" = along ]; then [ -n "$before" ] && ln -s "$lr/etc/d/$l" "$lk/next/$before"
+                else ln -s "$lr/etc/d/${before:-base}" "$lk/next/$l"; fi
+                before=$l
+            done
+            [ "$1" != along ] || ln -s "$lr/etc/d/base" "$lk/next/$before"
+        }
+        for drv in current older; do
+            o=; [ "$drv" = older ] && o=NM_FAKE_ONE_PAGE=1
+            t="nm module load ($drv driver): a chain of links is injected along and against the order in the folder"; r=0
+            for way in along against; do
+                lk_order "$way"
+                # shellcheck disable=SC2086
+                lk_nm $o NM_FAKE_DUP=1 "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+                lk_sent '8 /etc/d -> M/etc/d' '0 /etc/d/base -> M/etc/d/base' '0 /etc/d/four -> M/etc/d/four' '0 /etc/d/one -> M/etc/d/one' \
+                    '0 /etc/d/three -> M/etc/d/three' '0 /etc/d/two -> M/etc/d/two' && [ "$rc" -eq 0 ] && lk_says nm_load_status=0 && [ "$(lk_times /etc/d/base)" -le 6 ] || { r=1; break; }
+            done
+            [ "$r" -eq 0 ] && ok "$t" || lk_bad "$t, $way"
+            # the first link of the chain is found last, and its walk sends the rules before it again (-EEXIST)
+            t="nm module load ($drv driver): the last found link of a chain is refused, the load fails"
+            lk_order along
+            # shellcheck disable=SC2086
+            lk_nm $o NM_FAKE_DUP=1 "NM_FAKE_ADD_FAIL=/etc/d/$first:22" "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+            [ "$rc" -eq 1 ] && [ "$(lk_times "/etc/d/$first")" -ge 1 ] && grep -q 'errno 22$' "$W/nm.stderr" && grep -q '^nm_load_status=1$' "$W/nm.stderr" &&
+                ok "$t" || lk_bad "$t: $(lk_paths)"
+        done
+        t="nm module load: a chain over two partitions beside a dead link is injected, the dead link ends no walk early and adds one at most"
+        if [ -n "$usr" ]; then
+            lk_mod wide; mkdir -p "$m/usr"; echo x > "$m/etc/x.conf"; ln -s "$lr/etc/none" "$m/etc/gone"
+            ln -s "$lr/etc/x.conf" "$m/usr/x4"; ln -s "$lr/usr/x4" "$m/etc/x3"; ln -s "$lr/etc/x3" "$m/usr/x2"; ln -s "$lr/usr/x2" "$m/etc/x1"
+            lk_nm "NM_FAKE_ROOT=$lr" module load "$m" "--targets=etc usr"; rc=$?
+            lk_sent '0 /etc/x.conf -> M/etc/x.conf' '0 /etc/x1 -> M/etc/x1' '0 /etc/x3 -> M/etc/x3' '0 /usr/x2 -> M/usr/x2' '0 /usr/x4 -> M/usr/x4' &&
+                [ "$rc" -eq 0 ] && lk_says nm_load_status=0 && [ "$(lk_times /etc/x.conf)" -le 6 ] && ok "$t" || lk_bad "$t"
+        else skp "$t (no /usr)"; fi
+        # the link to the folder leads to the device: its links to files the module keeps beside its partitions are dead there.
+        # So the walk that brings two links to life finds two dead ones more, and the last link of the chain is still to come
+        t="nm module load: a chain is injected although a link to a folder of the module shows new dead links on the way"
+        lk_chain; mkdir "$m/etc/dir" "$m/common"; : > "$m/etc/dir/b.conf"; ln -s "$lr/etc/dir" "$m/etc/linkdir"
+        for l in o1 o2; do : > "$m/common/$l"; ln -s "../../common/$l" "$m/etc/dir/$l"; done
+        lk_nm "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+        lk_sent '0 /etc/lib.so -> M/etc/lib.so' '0 /etc/lib.so.1 -> M/etc/lib.so.1' '0 /etc/lib.so.1.2 -> M/etc/lib.so.1.2' '0 /etc/dir/b.conf -> M/etc/dir/b.conf' \
+            '0 /etc/dir/o1 -> M/etc/dir/o1' '0 /etc/dir/o2 -> M/etc/dir/o2' '0 /etc/linkdir/b.conf -> M/etc/linkdir/b.conf' && [ "$rc" -eq 0 ] &&
+            lk_says nm_load_status=0 && [ "$(lk_times /etc/lib.so.1.2)" -le 4 ] && ok "$t" || lk_bad "$t"
+        # the walk that brings both links to life read the folder of the device before the file link was in it
+        for l in "" beside; do
+            t="nm module load: a file link in a folder that another link leads to is injected in both places${l:+, a dead link beside them}"
+            lk_mod tool; mkdir "$m/etc/tool-2.1"; echo x > "$m/etc/tool-2.1/lib.so.2"
+            ln -s "$lr/etc/tool-2.1/lib.so.2" "$m/etc/tool-2.1/lib.so"; ln -s "$lr/etc/tool-2.1" "$m/etc/tool"; [ -z "$l" ] || ln -s missing "$m/etc/dead"
+            lk_nm "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+            lk_sent '0 /etc/tool-2.1/lib.so -> M/etc/tool-2.1/lib.so' '0 /etc/tool-2.1/lib.so.2 -> M/etc/tool-2.1/lib.so.2' \
+                '0 /etc/tool/lib.so -> M/etc/tool/lib.so' '0 /etc/tool/lib.so.2 -> M/etc/tool/lib.so.2' && [ "$rc" -eq 0 ] &&
+                lk_says nm_load_status=0 && [ "$(lk_times /etc/tool-2.1/lib.so.2)" -le 4 ] && ok "$t" || lk_bad "$t"
+        done
+        # the second walk finds one rule more (lib.so.1) and one less (the link to the hidden file): as many as the first
+        t="nm module load: a chain is injected although the module hides a file that another link of it leads to"
+        lk_chain; echo stock > "$lr/etc/legacy"; ln -s "$lr/etc/legacy" "$m/etc/oldlink"
+        if mknod "$m/etc/legacy" c 0 0 2>/dev/null; then
+            lk_nm "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+            lk_sent '0 /etc/lib.so -> M/etc/lib.so' '0 /etc/lib.so.1 -> M/etc/lib.so.1' '0 /etc/lib.so.1.2 -> M/etc/lib.so.1.2' \
+                '0 /etc/oldlink -> M/etc/oldlink' '4 /etc/legacy ->' && [ "$rc" -eq 0 ] && lk_says nm_load_status=0 && ok "$t" || lk_bad "$t"
+        else skp "$t (mknod of a 0/0 device refused)"; fi
+        # the number of walks: one without a dead link, two with links that stay dead, at most three with links the first
+        # walk brings to life
+        for drv in current older; do
+            o=; [ "$drv" = older ] && o=NM_FAKE_ONE_PAGE=1
+            t="nm module load ($drv driver): one walk for a module whose links all lead somewhere"
+            lk_mod live; mkdir "$m/etc/dir"; : > "$m/etc/a.conf"; : > "$m/etc/dir/b.conf"; ln -s a.conf "$m/etc/link.conf"; ln -s link.conf "$m/etc/link2.conf"; ln -s dir "$m/etc/linkdir"
+            # shellcheck disable=SC2086
+            lk_nm $o "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+            [ "$rc" -eq 0 ] && [ "$(lk_paths)" = 'path=/etc/a.conf path=/etc/dir/b.conf path=/etc/link.conf path=/etc/link2.conf path=/etc/linkdir/b.conf ' ] &&
+                lk_says nm_load_status=0 && ok "$t" || lk_bad "$t: $(lk_paths)"
+            t="nm module load ($drv driver): three walks at most for links to a file and a folder that the module adds"
+            lk_mod late; mkdir "$m/etc/dir"; : > "$m/etc/a.conf"; : > "$m/etc/dir/b.conf"; ln -s "$lr/etc/a.conf" "$m/etc/link.conf"; ln -s "$lr/etc/dir" "$m/etc/linkdir"
+            # shellcheck disable=SC2086
+            lk_nm $o "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+            lk_sent '0 /etc/a.conf -> M/etc/a.conf' '0 /etc/dir/b.conf -> M/etc/dir/b.conf' '0 /etc/link.conf -> M/etc/link.conf' \
+                '0 /etc/linkdir/b.conf -> M/etc/linkdir/b.conf' && [ "$rc" -eq 0 ] && lk_says nm_load_status=0 && [ "$(lk_times /etc/a.conf)" -le 3 ] && ok "$t" || lk_bad "$t"
+            # missing beside it, missing on the device, below a file, and two that wait for each other
+            t="nm module load ($drv driver): links that stay dead are left out without a message after exactly two walks"
+            lk_mod dead; : > "$m/etc/a.conf"; ln -s missing "$m/etc/d1"; ln -s "$lr/etc/none" "$m/etc/d2"; ln -s a.conf/x "$m/etc/d3"
+            ln -s "$lr/etc/d5" "$m/etc/d4"; ln -s "$lr/etc/d4" "$m/etc/d5"
+            # shellcheck disable=SC2086
+            lk_nm $o "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+            lk_sent '0 /etc/a.conf -> M/etc/a.conf' && [ "$rc" -eq 0 ] && lk_says nm_load_status=0 && [ "$(lk_times /etc/a.conf)" -eq 2 ] && ok "$t" || lk_bad "$t"
+        done
+        t="nm module load: links in a circle are reported and left out, one walk"
+        lk_mod circle; mkdir "$m/etc/dir"; : > "$m/etc/a.conf"; ln -s c2 "$m/etc/c1"; ln -s c1 "$m/etc/c2"; ln -s ../../etc "$m/etc/dir/up"
+        lk_nm "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+        [ "$rc" -eq 0 ] && [ "$(lk_paths)" = 'path=/etc/a.conf ' ] && [ "$(LC_ALL=C sort "$W/nm.stderr")" = "nm: skipping symlink loop: $m/etc/c1
+nm: skipping symlink loop: $m/etc/c2
+nm: skipping symlink loop: $m/etc/dir/up
+nm_load_status=0" ] && ok "$t" || lk_bad "$t: $(lk_paths)"
+        # every walk finds the folder that the walk before made in it: such a load has to end all the same
+        t="nm module load: a link to the folder of the device that the rules land in, beside a dead link, does not keep the load going"
+        lk_mod inside; : > "$m/etc/a.conf"; ln -s missing "$m/etc/dead"; ln -s "$lr/etc" "$m/etc/self"
+        lk_nm "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+        [ "$rc" -eq 0 ] && grep -q '^nm_load_status=0$' "$W/nm.stderr" && [ -e "$lr/etc/a.conf" ] && ok "$t" || bad "$t (rc=$rc): $(lk_times /etc/a.conf) walks"
+        t="nm module load: a chain that is already loaded needs one walk and says once that its rules exist"
+        lk_chain; for l in lib.so lib.so.1 lib.so.1.2; do ln -s "$m/etc/$l" "$lr/etc/$l"; done
+        lk_nm NM_FAKE_ADD_ERRNO=17 "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+        lk_chain_sent && [ "$rc" -eq 0 ] && lk_says 'nm: module load: duplicate entry exists, continuing
+nm_load_status=0' && [ "$(lk_times /etc/lib.so.1.2)" -eq 1 ] && ok "$t" || lk_bad "$t"
+        t="nm module unload: a loaded chain of links is deleted in one walk"
+        lk_nm "NM_FAKE_ROOT=$lr" module unload "$m" --targets=etc; rc=$?
+        [ "$rc" -eq 0 ] && [ "$(lk_paths)" = 'path=/etc/lib.so path=/etc/lib.so.1 path=/etc/lib.so.1.2 ' ] && lk_says nm_unload_status=0 && ok "$t" || lk_bad "$t: $(lk_paths)"
+        # the driver is lost after the first batch and the request that asks for its page size
+        t="nm module load: a load cut off after its first walk fails, the next one completes the chain"
+        lk_chain; lk_nm NM_FAKE_GONE_AFTER=2 "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; r1=$?; n=$(ls "$lr/etc"); cp "$W/nm.stderr" "$lk/cut"
+        lk_nm "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+        [ "$r1" -eq 1 ] && [ "$n" = lib.so.1.2 ] && grep -q '^nm_load_status=1$' "$lk/cut" && lk_chain_sent && [ "$rc" -eq 0 ] && lk_says nm_load_status=0 &&
+            [ "$(cat "$lr/etc/lib.so" 2>/dev/null)" = x ] && ok "$t" || lk_bad "$t: first $r1, $n"
+
+        # the alias of a partition is skipped where the partition itself is walked, and followed where it is not
+        t="nm module load and unload: the link system/vendor to ../vendor is skipped beside the partition vendor, followed without it"
+        lk_mod part; mkdir -p "$m/system/etc" "$m/vendor/lib"; : > "$m/system/etc/s.conf"; : > "$m/vendor/lib/v.conf"; ln -s ../vendor "$m/system/vendor"; r=0
+        lk_nm "NM_FAKE_DIRS=/system /vendor" module load "$m" "--targets=system vendor"; rc=$?
+        lk_sent '0 /system/etc/s.conf -> M/system/etc/s.conf' '0 /vendor/lib/v.conf -> M/vendor/lib/v.conf' && [ "$rc" -eq 0 ] && lk_says nm_load_status=0 &&
+            [ "$(lk_paths)" = 'path=/system/etc/s.conf path=/vendor/lib/v.conf ' ] || r=1
+        [ "$r" -eq 0 ] && { lk_nm "NM_FAKE_DIRS=/system /vendor" module unload "$m" "--targets=system vendor"; rc=$?
+            [ "$rc" -eq 0 ] && [ "$(lk_paths)" = 'path=/system/etc/s.conf path=/vendor/lib/v.conf ' ] || r=1; }
+        [ "$r" -eq 0 ] && { lk_nm "NM_FAKE_DIRS=/system /vendor" module load "$m" --targets=system; rc=$?
+            lk_sent '0 /system/etc/s.conf -> M/system/etc/s.conf' '0 /vendor/lib/v.conf -> M/system/vendor/lib/v.conf' && [ "$rc" -eq 0 ] || r=1; }
+        [ "$r" -eq 0 ] && ok "$t" || lk_bad "$t: $(lk_paths)"
+
+        # nm module list over the rules a load of the same module sent; the driver names a backing by its folder without links
+        t="nm module list: counts every rule that the load of links, folders, hidden files and an empty device sent"
+        if [ -c /dev/null ]; then
+            lk_mod kinds; mkdir -p "$m/etc/dir" "$m/etc/hide" "$m/etc/rep"; : > "$m/etc/a.conf"; : > "$m/etc/dir/b.conf"; : > "$m/etc/hide/.remove"; : > "$m/etc/rep/.replace"
+            : > "$m/etc/rep/r.conf"; : > "$lk/ext/o.conf"; ln -s a.conf "$m/etc/link.conf"; ln -s dir "$m/etc/linkdir"; ln -s ../../../ext "$m/etc/outside"
+            ln -s /dev/null "$m/etc/blank.conf"; ln -s missing "$m/etc/dead"; ln -s c1 "$m/etc/c1"
+            lk_nm "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; r1=$?
+            grep '^rule ' "$W/drv.log" | LC_ALL=C sort -u | sed 's/^rule flags=//' | while read -r fl v _ b; do
+                [ -n "$b" ] && b="$(cd -P "${b%/*}" && pwd)/${b##*/}"; echo "$fl 0 0 0 0 $v ${b:--}"; done > "$lk/rules"
+            lk_nm "NM_FAKE_RULE_FILE=$lk/rules" module list --only=kinds --targets=etc; rc=$?
+            [ "$r1$rc" = 00 ] && [ "$(wc -l < "$lk/rules")" -eq 9 ] && [ "$(cat "$W/nm.stdout")" = 'kinds: kinds, files: 9' ] && ok "$t" ||
+                lk_bad "$t: load $r1, $(cat "$W/nm.stdout" "$lk/rules")"
+        else skp "$t (no /dev/null)"; fi
+
+        # an entry that vanishes after its folder was read and before it is opened costs only itself. [ -e drv.log.gone ]:
+        # it did vanish
+        lk_going() {
+            lk_mod "$1"; mkdir -p "$m/etc/sub/leaving" "$m/etc/top"; : > "$m/etc/a.conf"; : > "$m/etc/z.conf"; : > "$m/etc/sub/b.conf"; : > "$m/etc/sub/y.conf"
+            : > "$m/etc/top/c.conf"; : > "$m/etc/sub/leaving/inner.conf"; : > "$m/etc/sub/leaving.conf"; ln -s b.conf "$m/etc/sub/leaving.link"
+        }
+        lk_stayed='path=/etc/a.conf path=/etc/sub/b.conf path=/etc/sub/leaving.conf path=/etc/sub/leaving.link path=/etc/sub/y.conf path=/etc/top/c.conf path=/etc/z.conf '
+        for how in "" "older driver" "filesystem without entry types"; do
+            case $how in older*) o=NM_FAKE_ONE_PAGE=1 ;; file*) o=NM_FAKE_NO_TYPES=1 ;; *) o= ;; esac
+            t="nm module load${how:+ ($how)}: a folder that vanishes during the walk is left out, the rest is injected"
+            lk_going going
+            # shellcheck disable=SC2086
+            lk_nm $o "NM_FAKE_VANISH=$m/etc/sub/leaving" "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+            [ "$rc" -eq 0 ] && [ -e "$W/drv.log.gone" ] && [ "$(lk_paths)" = "$lk_stayed" ] && lk_says nm_load_status=0 && ok "$t" || lk_bad "$t: $(lk_paths)"
+        done
+        # the driver answers a rule whose backing is gone with ENOENT: a file that is gone fails no load, sent or not
+        for how in "" "filesystem without entry types"; do
+            o=; [ -n "$how" ] && o=NM_FAKE_NO_TYPES=1
+            t="nm module load${how:+ ($how)}: a file that vanishes during the walk is left out, the rest is injected"
+            lk_going going
+            # shellcheck disable=SC2086
+            lk_nm $o "NM_FAKE_VANISH=$m/etc/sub/leaving.conf" "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+            [ "$rc" -eq 0 ] && [ -e "$W/drv.log.gone" ] && grep -q '^nm_load_status=0$' "$W/nm.stderr" &&
+                [ "$(cd "$lr/etc" && find . -type l | LC_ALL=C sort | tr '\n' ' ')" = './a.conf ./sub/b.conf ./sub/leaving.link ./sub/leaving/inner.conf ./sub/y.conf ./top/c.conf ./z.conf ' ] &&
+                ok "$t" || lk_bad "$t: $(lk_paths)"
+        done
+        t="nm module load: a link that vanishes during the walk is left out, the rest is injected"
+        lk_going going; lk_nm "NM_FAKE_VANISH=$m/etc/sub/leaving.link" "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+        [ "$rc" -eq 0 ] && [ -L "$W/drv.log.gone" ] && lk_says nm_load_status=0 && [ ! -L "$lr/etc/sub/leaving.link" ] &&
+            [ "$(lk_paths | tr ' ' '\n' | LC_ALL=C sort -u | tr '\n' ' ')" = 'path=/etc/a.conf path=/etc/sub/b.conf path=/etc/sub/leaving.conf path=/etc/sub/leaving/inner.conf path=/etc/sub/y.conf path=/etc/top/c.conf path=/etc/z.conf ' ] &&
+            ok "$t" || lk_bad "$t: $(lk_paths)"
+        t="nm module load: a folder vanishes and the driver refuses another rule: the load fails with that rule's error"
+        lk_going going; lk_nm "NM_FAKE_VANISH=$m/etc/sub/leaving" NM_FAKE_ADD_FAIL=/etc/z.conf:22 "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+        [ "$rc" -eq 1 ] && [ -e "$W/drv.log.gone" ] && [ "$(lk_paths)" = "$lk_stayed" ] && lk_says 'nm: module load: errno 22
+nm_load_status=1' && ok "$t" || lk_bad "$t: $(lk_paths)"
+        # the vanished file is alone in the partition walked first: its rule is never behind the refused one
+        t="nm module load: a file vanishes and the driver refuses a later rule: the load fails with that rule's error"
+        if [ -n "$usr" ]; then
+            lk_mod mixed; mkdir "$m/usr"; : > "$m/etc/leaving.conf"; : > "$m/usr/z.conf"
+            lk_nm "NM_FAKE_VANISH=$m/etc/leaving.conf" NM_FAKE_ADD_FAIL=/usr/z.conf:22 "NM_FAKE_ROOT=$lr" module load "$m" "--targets=etc usr"; rc=$?
+            [ "$rc" -eq 1 ] && [ -e "$W/drv.log.gone" ] && [ "$(lk_times /usr/z.conf)" -ge 1 ] && grep -q '^nm: module load: errno 22$' "$W/nm.stderr" &&
+                grep -q '^nm_load_status=1$' "$W/nm.stderr" && ok "$t" || lk_bad "$t: $(lk_paths)"
+        else skp "$t (no /usr)"; fi
+        # the driver also answers ENOENT when it has no place for a rule: nothing vanished from the module then
+        for drv in current older; do
+            o=; [ "$drv" = older ] && o=NM_FAKE_ONE_PAGE=1
+            t="nm module load ($drv driver): a rule refused with ENOENT although its file is there fails the load"
+            lk_going there
+            # shellcheck disable=SC2086
+            lk_nm $o NM_FAKE_ADD_FAIL=/etc/sub/b.conf:2 "NM_FAKE_ROOT=$lr" module load "$m" --targets=etc; rc=$?
+            [ "$rc" -eq 1 ] && [ "$(lk_times /etc/sub/b.conf)" -ge 1 ] && grep -q '^nm: module load: errno 2$' "$W/nm.stderr" &&
+                grep -q '^nm_load_status=1$' "$W/nm.stderr" && ok "$t" || lk_bad "$t: $(lk_paths)"
+        done
+        t="nm module unload: a folder that vanishes during the walk is left out, the rest is deleted"
+        lk_going going; lk_nm "NM_FAKE_VANISH=$m/etc/sub/leaving" module unload "$m" --targets=etc; rc=$?
+        [ "$rc" -eq 0 ] && [ -e "$W/drv.log.gone" ] && [ "$(lk_paths)" = "$lk_stayed" ] && lk_says nm_unload_status=0 && ok "$t" || lk_bad "$t: $(lk_paths)"
+        rm -rf "$lk/mods"; lk_mod next; : > "$m/etc/n.conf"; lk_going going
+        t="nm module load --all: a folder that vanishes in one module fails neither the run nor the module"
+        lk_nm "NM_FAKE_VANISH=$m/etc/sub/leaving" "NM_FAKE_ROOT=$lr" module load --all --targets=etc; rc=$?
+        [ "$rc" -eq 0 ] && [ -e "$W/drv.log.gone" ] && [ ! -s "$W/nm.stderr" ] &&
+            [ "$(lk_paths)" = "$(printf '%s\npath=/etc/n.conf\n' "$(echo "$lk_stayed" | tr ' ' '\n')" | sed '/^$/d' | LC_ALL=C sort | tr '\n' ' ')" ] &&
+            ok "$t" || lk_bad "$t: $(lk_paths)"
+        # the list walks a module only for a rule whose backing lies outside every module
+        t="nm module list: a folder that vanishes during the walk costs no module of the list"
+        lk_going going; printf '%s\n' "0 0 0 0 0 /etc/a.conf $m/etc/a.conf" "0 0 0 0 0 /etc/n.conf $lk/mods/next/etc/n.conf" '0 0 0 0 0 /etc/other /elsewhere/other' > "$lk/rules"
+        lk_nm "NM_FAKE_VANISH=$m/etc/sub/leaving" "NM_FAKE_RULE_FILE=$lk/rules" module list --targets=etc; rc=$?
+        [ "$rc" -eq 0 ] && [ -e "$W/drv.log.gone" ] && [ ! -s "$W/nm.stderr" ] &&
+            [ "$(LC_ALL=C sort "$W/nm.stdout" | tr '\n' ';')" = 'going: going, files: 1;next: next, files: 1;' ] && ok "$t" || lk_bad "$t: $(cat "$W/nm.stdout")"
+        t="nm module load: a partition that vanishes while the one before it is walked is left out"
+        if [ -n "$usr" ]; then
+            lk_mod parts; mkdir "$m/usr"; : > "$m/etc/first.conf"; : > "$m/usr/u.conf"
+            lk_nm "NM_FAKE_VANISH=$m/usr" NM_FAKE_VANISH_AT=first.conf module load "$m" "--targets=etc usr"; rc=$?
+            [ "$rc" -eq 0 ] && [ -e "$W/drv.log.gone" ] && [ "$(lk_paths)" = 'path=/etc/first.conf ' ] && lk_says nm_load_status=0 && ok "$t" || lk_bad "$t: $(lk_paths)"
+        else skp "$t (no /usr)"; fi
+        # an error that does not mean "gone" fails the module
+        t="nm module load and unload: a folder without the right to read it, or a link into one, fails the module"
+        if [ "$(id -u)" != 0 ]; then
+            r=0
+            for kind in folder link; do
+                lk_mod closed; : > "$m/etc/a.conf"; mkdir "$m/shut"; : > "$m/shut/f"
+                if [ "$kind" = folder ]; then mv "$m/shut" "$m/etc/shut"; chmod 0 "$m/etc/shut"; else ln -s ../shut/f "$m/etc/l"; chmod 0 "$m/shut"; fi
+                for a in load unload; do
+                    lk_nm module "$a" "$m" --targets=etc; rc=$?
+                    [ "$rc" -eq 1 ] && lk_says "nm: module $a: errno 13
+nm_${a}_status=1" || { r=1; break 2; }
+                done
+                chmod 700 "$m/shut" "$m/etc/shut" 2>/dev/null
+            done
+            chmod 700 "$m/shut" "$m/etc/shut" 2>/dev/null
+            [ "$r" -eq 0 ] && ok "$t" || lk_bad "$t, $kind, $a"
+        else skp "$t (root reads every folder)"; fi
+        t="nm module load and unload: a module folder that does not exist and a file in its place are errors"; r=0
+        : > "$lk/mods/plain"
+        for a in load unload; do
+            for e in "absent 2" "plain 20"; do
+                lk_nm module "$a" "$lk/mods/${e% *}" --targets=etc; rc=$?
+                [ "$rc" -eq 1 ] && [ ! -s "$W/drv.log" ] && lk_says "nm: module $a: errno ${e#* }
+nm_${a}_status=1" || { r=1; break 2; }
+            done
+        done
+        [ "$r" -eq 0 ] && ok "$t" || lk_bad "$t, $a $e"
+    else bad "nm.c build with stand-ins for readdir and stat"; cat "$W/cc.out"
+    fi
 else
     if [ -n "$CC" ]; then bad "nm.c fake-driver build"; cat "$W/cc.out"; else skp "nm CLI fake-driver tests (no C compiler)"; fi
 fi

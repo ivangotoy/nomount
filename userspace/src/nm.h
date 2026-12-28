@@ -122,6 +122,7 @@ struct nm_args {
     const char *mod_path;
     const char *mod_targets;     /* space-separated, NULL = default */
     const char *mod_only;        /* comma-separated, NULL = all */
+    const char *mod_refused;     /* first word module load/unload does not take */
     const char *rule_mod;        /* rule list filter: mod id or path */
 };
 
@@ -170,6 +171,9 @@ struct nm_walk {
     size_t root_len;
     int has_injectable;
     int retry;
+    int dead;                    /* dead links in the module's own folders */
+    int sent;
+    unsigned long long set;      /* sum over the hashes of the sent paths: the same rules give the same sum */
     int per_rule;
     int error;
     const char *targets;
@@ -350,8 +354,10 @@ static noinline void parse_arguments(long argc, char **argv, struct nm_args *par
             else if (!strncmp(a, "--only=", 7)) parsed_args->mod_only = a + 7;
             else if (strcmp(a, "--json") == 0) parsed_args->is_json = 1;
             else if (strcmp(a, "--all") == 0) parsed_args->mod_all = 1;
-            else if (!parsed_args->mod_path) parsed_args->mod_path = a;
+            else if (!strncmp(a, "--", 2) || parsed_args->mod_path) { if (!parsed_args->mod_refused) parsed_args->mod_refused = a; }
+            else parsed_args->mod_path = a;
         }
+        if (parsed_args->mod_all && !parsed_args->mod_refused) parsed_args->mod_refused = parsed_args->mod_path;
     }
 
     /* Legacy Commands */
@@ -367,12 +373,16 @@ static noinline void parse_arguments(long argc, char **argv, struct nm_args *par
     else if (strcmp(c1, "--help") == 0 || strcmp(c1, "-h") == 0) { parsed_args->action = ACTION_HELP; }
 }
 
+/* a write to stdout failed: a list or the version that did not arrive in full is no success */
+static int nm_stdout_lost;
+
 static noinline void write_strn(int fd, const char *s, size_t len) {
     size_t off = 0;
     while (off < len) {
         ssize_t n = write(fd, s + off, len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (fd == STDOUT_FILENO) nm_stdout_lost = 1;
             break;
         }
         off += n;
@@ -693,6 +703,10 @@ static void nm_emit(struct nm_walk *ctx, unsigned flags) {
         rc = nm_collect_mapping(ctx, flags);
     } else {
         const char *real = ctx->payload->cmd == NM_CMD_ADD_RULE && !(flags & NM_FLAG_WHITEOUT) ? ctx->path : NULL;
+        unsigned long long hash = 14695981039346656037ULL;
+        for (const char *s = nm_vpath(ctx); *s; s++) hash = (hash ^ (unsigned char)*s) * 1099511628211ULL;
+        ctx->set += hash;
+        ctx->sent++;
         rc = nm_queue_rule(ctx->payload, &global_rule, flags, NULL, nm_vpath(ctx), real);
         if (!rc && ctx->per_rule) rc = nm_flush_rules(ctx->payload);
     }
@@ -810,6 +824,16 @@ static int nm_skip_partition_symlink(struct nm_walk *ctx)
     return nm_dir_exists(dev) > 0;
 }
 
+/* is the folder of ctx->path one of the module, and not one of the device that a link led to? */
+static noinline int nm_in_module(struct nm_walk *ctx)
+{
+    char real[PATH_MAX], *name = strrchr(ctx->path, '/');
+    *name = '\0';
+    int in = realpath(ctx->path, real) && nm_path_prefix(real, strlen(real), ctx->path, ctx->root_len);
+    *name = '/';
+    return in;
+}
+
 /* --- module traversal --- */
 
 static int nm_marker(int fd, const char *name) {
@@ -894,9 +918,12 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
             if (errno != ENOENT && errno != ENOTDIR) return -errno;
             /* The target may be a rule still queued in this batch. */
             ctx->retry = 1;
+            ctx->dead += nm_in_module(ctx);
             return 0;
         }
         type = st.st_mode >> 12;
+        /* Only a 0/0 device is a whiteout: a link to another one (/dev/null) is sent as the link, like one to a file. */
+        if (type == DT_CHR && st.st_rdev) type = DT_REG;
         if (type == DT_DIR && nm_skip_partition_symlink(ctx)) return 0;
         if (ctx->catalog && (rc = nm_collect_mapping(ctx, type == DT_DIR ? NM_FLAG_VIRTUAL_DIR : 0))) return rc;
     }
@@ -930,6 +957,8 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
             nm_warn_loop(ctx->path);
             rc = 0;
         }
+        /* It vanished after its folder was read. */
+        if (rc == -ENOENT) rc = 0;
         ctx->path[len] = '\0';
         if (rc) break;
     }
@@ -953,7 +982,7 @@ static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
         if (rc) return rc;
         rc = nm_walk_module(ctx, AT_FDCWD, ctx->path, DT_UNKNOWN, NULL);
         ctx->path[ctx->root_len] = '\0';
-        if (rc) return rc;
+        if (rc && rc != -ENOENT) return rc;
     }
     return rc;
 }
@@ -962,13 +991,18 @@ static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
 
 static void nm_kmsg(const char *prio, const char *msg, const char *arg)
 {
+    char buffer[PATH_MAX];
     int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
     if (fd < 0) return;
-    write_strn(fd, prio, strlen(prio));
-    write_strn(fd, "nomount: ", 9);
-    write_strn(fd, msg, strlen(msg));
-    if (arg) write_strn(fd, arg, strlen(arg));
-    write_strn(fd, "\n", 1);
+    struct nm_output out = { buffer, 0, fd };
+    list_print_str(&out, prio);
+    list_print_literal(&out, "nomount: ");
+    list_print_str(&out, msg);
+    if (arg) list_print_str(&out, arg);
+    /* the kernel makes one record of each write and refuses a longer one (976 bytes before 6.6, then 1024) */
+    if (out.used > 975) out.used = 975;
+    list_print_literal(&out, "\n");
+    list_flush(&out);
     close(fd);
 }
 
@@ -987,6 +1021,8 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
 {
     static const char note[] = "nm: module load: duplicate entry exists, continuing\n";
     struct nm_walk ctx = { .payload = payload };
+    int dead = INT_MAX, gone = INT_MAX, idle = 0;
+    unsigned long long set = 0;
     int rc = 0;
 
     if (!realpath(mod_path, ctx.path)) rc = -errno;
@@ -996,9 +1032,10 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
         for (int pass = 0; ; pass++) {
             int flush, queue, dup;
             payload->arg1 = payload->data_size = 0;
-            ctx.retry = 0;
+            ctx.retry = ctx.dead = ctx.sent = 0;
+            ctx.set = 0;
             ctx.error = 0;
-            /* An older (one-page) driver answers a request with the status of its first failed rule. On the second
+            /* An older (one-page) driver answers a request with the status of its first failed rule. On a later
              * pass the first rules are the ones already added (-EEXIST): one rule per request keeps a refused rule
              * from hiding behind them. */
             ctx.per_rule = pass && !nm_enable_multipage(payload);
@@ -1011,7 +1048,21 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             if (is_load && queue == -EEXIST) queue = 0;
             rc = queue ? queue : flush;
             if (!rc && dup && !pass) write_strn(STDERR_FILENO, note, sizeof(note) - 1);
-            if (rc || !is_load || !ctx.retry || pass) break;
+            /* The backing of a rule vanished: the next walk does not find it. If that one sends no rule less, the
+             * driver refused for another reason. */
+            if (is_load && rc == -ENOENT && ctx.sent < gone) {
+                gone = ctx.sent;
+                continue;
+            }
+            if (rc || !is_load || (!ctx.retry && dead == INT_MAX)) break;
+            /* Walk on while links come to life, also after the last one: a folder of the device can have been read
+             * before the walk put a link into it. New rules alone, found through a link to a folder of the device, are
+             * worth one more walk only: where the rules land in that folder, every walk finds new ones. */
+            if (ctx.dead < dead) {
+                dead = ctx.dead;
+                idle = 0;
+            } else if (ctx.set == set || idle++) break;
+            set = ctx.set;
         }
     } else if (!rc) rc = -ENOTDIR;
     return rc;
@@ -1021,6 +1072,12 @@ static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *ar
     const char *targets = args->mod_targets ? args->mod_targets : NM_DEFAULT_TARGETS;
     int rc = 0;
 
+    if (args->mod_refused) {
+        print_err_literal("nm: unknown option or one path too many: ");
+        write_strn(STDERR_FILENO, args->mod_refused, strlen(args->mod_refused));
+        print_err_literal(" (options are written --only=<a,b,...>, --targets=\"...\"; a path starting with -- is written ./--name)\n");
+        return 1;
+    }
     if (args->mod_all) {
         static const char *modules_dir = NM_MODULES_DIR;
         DIR *d = opendir(modules_dir);
@@ -1221,7 +1278,7 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
     list_flush(&out);
 skip_list:
     nm_catalog_free(&cat);
-    return rc ? nm_error("module list", rc) : 0;
+    return rc ? nm_error("module list", rc) : nm_stdout_lost;
 }
 
 #endif // #ifndef NM_H
