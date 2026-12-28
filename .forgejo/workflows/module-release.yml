@@ -71,11 +71,16 @@ jobs:
         with:
           entrypoint: bash
           args: ${{ github.workspace }}/pre/.forgejo/nomount-lkm.sh android16-6.12 ${{ github.workspace }}/pre/kernel/src ${{ github.workspace }}/lkm
-      - name: Kernel modules android17-6.18
-        uses: docker://ghcr.io/ylarod/ddk-min:android17-6.18@sha256:30c56ca15c394c795128f27facde2f14025382ec87fe071536b14b4660a15d27
+      - name: Kernel modules android17-6.18-kg5
+        uses: docker://ghcr.io/ylarod/ddk-min:android17-6.18-kg5@sha256:95a19d7fb75cf0af24c96cc1100a11d6df878810ae6cb3c9b6eadc13addd194e
         with:
           entrypoint: bash
-          args: ${{ github.workspace }}/pre/.forgejo/nomount-lkm.sh android17-6.18 ${{ github.workspace }}/pre/kernel/src ${{ github.workspace }}/lkm
+          args: ${{ github.workspace }}/pre/.forgejo/nomount-lkm.sh android17-6.18-kg5 ${{ github.workspace }}/pre/kernel/src ${{ github.workspace }}/lkm
+      - name: Kernel modules android17-6.18-kg6
+        uses: docker://ghcr.io/ylarod/ddk-min:android17-6.18-kg6@sha256:bb6a8a1a8fd92d52703b7abe3c1c03228ea14d265b7a3f8f73bc8cdc2d1f0740
+        with:
+          entrypoint: bash
+          args: ${{ github.workspace }}/pre/.forgejo/nomount-lkm.sh android17-6.18-kg6 ${{ github.workspace }}/pre/kernel/src ${{ github.workspace }}/lkm
       # the dispatched commit, also when main has moved since: the root half of the build and
       # the release step then use the same module-ci.sh and conf
       - name: Checkout (the dispatched commit)

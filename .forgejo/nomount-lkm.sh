@@ -49,7 +49,7 @@ KDIR_X64="/opt/ddk/kdir-x64/$kmi"
 (
     unset ARCH CROSS_COMPILE
     mkdir -p "$KDIR_X64"
-    cd "/opt/ddk/src/$kmi"
+    cd "/opt/ddk/src/${kmi%-kg*}"  # the kg5 and kg6 images both name their tree android17-6.18
     MODPOST=scripts/mod/modpost.c
     sed -i -E 's/^([[:space:]]*)check_exports\(mod\);/\1\/\/ check_exports(mod);/' "$MODPOST"
     sed -i -E 's/^([[:space:]]*)s->module = exp->module;/\1\/\/ s->module = exp->module;/' "$MODPOST"

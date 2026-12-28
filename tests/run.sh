@@ -533,7 +533,7 @@ case $1 in
 esac
 exit 1
 EOF2
-printf '#!/bin/sh\n[ "$1" = -r ] && echo 6.6.50-android15-8-g0000000\n' > "$K/uname"
+printf '#!/bin/sh\n[ "$1" = -r ] && echo "${UNAME_R:-6.6.50-android15-8-g0000000}"\n' > "$K/uname"
 chmod +x "$K/ksud" "$K/uname"
 inst() {
     I="$W/inst"; O="$W/old"; rm -rf "$I" "$W/root-bin"; mkdir -p "$I/bin" "$I/lkm"
@@ -678,6 +678,20 @@ PATH="$W/cpfail:$PATH" INST_KO=nomount-android14-6.6.ko MVFAIL='*/lkm/nomount-an
 if [ "$rc" -ne 0 ] && grep -q 'ABORT' "$W/inst.out" && grep -q 'Trying fallback: nomount-android14-6.6.ko' "$W/inst.out"; then
     ok "customize.sh: loop-matched ko not moved into place -> install fails"
 else bad "customize.sh failed mv of the loop-matched ko (rc=$rc)"; cat "$W/inst.out"; fi
+
+# android17-6.18 has two driver builds, kg5 and kg6: the installer takes the one of the running kernel and no other, and
+# the release workflow builds every driver name the installer can ask for, for both arches
+for k in 6.18.32-android17-5-g0:kg5 6.18.65-android17-6-g0:kg6; do
+    kg=${k##*:}; reset_state; old_module OLD; : > "$W/proc-modules"
+    UNAME_R=${k%:*} INST_KO=nomount-android17-6.18-$kg.ko NM_STUB_NO_DRIVER=1 KSUD_OK=nomount-android17-6.18-$kg.ko inst; rc=$?
+    if [ "$rc" -eq 0 ] && [ "$(cat "$I/lkm/nomount.ko")" = NEW ] && grep -q "Trying: nomount-android17-6.18-$kg.ko" "$W/inst.out"; then ok "customize.sh: ${k%:*} takes the $kg driver"
+    else bad "customize.sh on ${k%:*} (rc=$rc)"; cat "$W/inst.out"; fi
+    grep -q "nomount-lkm.sh android17-6.18-$kg " "$R/.forgejo/workflows/module-release.yml" && ok "module-release.yml builds the android17-6.18 $kg driver" ||
+        bad "module-release.yml builds no nomount-android17-6.18-$kg.ko, the installer asks for it"
+done
+kmis=$(grep -c 'nomount-lkm.sh android' "$R/.forgejo/workflows/module-release.yml")
+grep -q "wc -l)\" -eq $((kmis * 2)) \]" "$C" && ok "module-ci.conf expects the $((kmis * 2)) drivers of the $kmis kernel module steps" ||
+    bad "module-ci.conf does not expect $((kmis * 2)) drivers ($kmis kernel module steps, two arches)"
 
 reset_state; old_module OLD; : > "$W/proc-modules"; echo stale > "$D/nomount-fallback.ko"
 NM_STUB_NO_DRIVER=1 KSUD_OK=nomount-android15-6.6.ko inst; rc=$?
