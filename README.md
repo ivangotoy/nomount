@@ -120,8 +120,8 @@ The subsystem is controlled via the `nm` binary. The CLI uses a simple command s
 | --- | --- |
 | `nm rule add <vpath> <rpath>` | Inject `rpath` file/directory at `vpath`. An `rpath` on the same filesystem as the place it is injected into is refused (`EXDEV`): a rename between the two would deadlock. A rule of any kind for a name that a tmpfs or ramfs (such as `/dev`, `/linkerconfig` or `/mnt`) already has is refused (`EOPNOTSUPP`, errno 95), because that name exists only in memory and would be gone until the reboot; a new name there works. |
 | `nm rule add --whiteout <vpath>` | Hide the file/directory at `vpath` (whiteout). |
-| `nm rule add --opaque <vdir> <rdir>` | Hide the original contents of `vdir` and use `rdir` as the new base. |
-| `nm rule del <vpath>` | Remove a specific injection rule. |
+| `nm rule add --opaque <vdir> <rdir>` | Hide the original contents of `vdir`: the folder shows only what is injected into it, not the files of `rdir`. A plain `nm rule add <vdir> <rdir>` shows the files of `rdir`. |
+| `nm rule del [UID flags] <vpath>` | Remove the rule of `vpath` with exactly the given UID scope (`--uid`, `--uid-range`, `--uid-excluded` as in `add`, see below); without a UID flag, the rule for all UIDs. No fitting rule is no error: nothing is removed, exit code 0. |
 | `nm rule list [--json] [--mod=<id\|path>]` | Show currently active injection rules (optionally filtered by module, whose whiteouts are then not listed: a whiteout names no module, and neither are files reached through a link that leads out of the module's folder; `json` without the dashes works too). |
 | `nm rule clear` | Flush all rules immediately. |
 
@@ -194,7 +194,7 @@ Lines on stderr that scripts can match:
 | --- | --- |
 | `nm: no NoMount driver answered: errno <n>` | No driver took the request: the driver is not loaded, or `nm` does not run as root (`errno 19`). Printed once per run, for a one-page and a multipage request alike; the check whether the driver takes multipage requests prints nothing. |
 | `nm: the driver refused the request: errno <n>` | The driver answered with an error. For `nm rule add` and `nm rule del` it can follow a more exact line, like the EXDEV one below. |
-| `nm_load_status=<0\|1>`, `nm_unload_status=<0\|1>` | Result of `nm module load` / `nm module unload` for one module path. `nm_load_status=1` (exit code 1) also when the driver refused a rule of the second walk of a module with a dangling symlink, with an older one-page driver as with the current one. |
+| `nm_load_status=<0\|1>`, `nm_unload_status=<0\|1>` | Result of `nm module load` / `nm module unload` for one module path. `nm_load_status=1` (exit code 1) also when the driver refused a rule of a later walk of a module with a dangling symlink, with an older one-page driver as with the current one. |
 | `nm: a rule was refused: its backing is on the same filesystem as its target (EXDEV); the rest of the batch was still processed` | A rule's real path is on the filesystem it would be injected into. |
 | `nm: module load: duplicate entry exists, continuing` | `nm module load` found rules that already exist (a module loaded twice); it exits 0 unless the driver refused another rule of the module. An older one-page driver answers each request of the first walk with its first failed rule only, so a rule it refuses after a duplicate in the same request is not reported there. |
 | `nm: skipping symlink loop: <path>` | The module walk left out a symlink that points back into its own path. |

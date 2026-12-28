@@ -165,6 +165,10 @@ int main(int argc, char **argv) {
 
         case ACTION_RULE_CLEAR:
         case ACTION_UID_CLEAR: {
+            if (argc > args.data_start_idx) {
+                print_err_literal("nm: clear takes no further argument, nothing was cleared\n");
+                goto do_exit;
+            }
             payload->cmd = (args.action == ACTION_RULE_CLEAR) ? NM_CMD_CLEAR_RULES : NM_CMD_CLEAR_UIDS;
             exit_code = (nm_send_payload(payload, sizeof(struct nm_payload)) < 0);
             break;
@@ -322,8 +326,9 @@ int main(int argc, char **argv) {
                 "                                          Scope the rule to a UID set\n"
                 "                                          (default: applies to all UIDs;\n"
                 "                                          UID 0 alone is not a scope)\n"
-                "  nm rule del <virtual_path>              Delete a specific rule\n"
-                "  nm rule del [same UID options] <vpath>  Delete a rule matching the UID scope\n"
+                "  nm rule del <virtual_path>              Delete the rule for all UIDs (no UID options)\n"
+                "  nm rule del [same UID options] <vpath>  Delete the rule with exactly this UID scope\n"
+                "                                          (no fitting rule is no error)\n"
                 "  nm rule list [--json] [--mod=<id|path>] List active rules (optionally filtered by module)\n"
                 "  nm rule clear                           Clear all rules\n\n"
                 "Module Commands:\n"
@@ -359,7 +364,7 @@ int main(int argc, char **argv) {
 
 do_exit:
     if (exit_code && nm_driver_error) nm_error("the driver refused the request", nm_driver_error);
-    return exit_code;
+    return exit_code ? exit_code : nm_stdout_lost;
 uid_zero:
     /* the driver reads the range 0-0 as the rule for all UIDs */
     print_err_literal("nm: uid 0 alone cannot be a rule scope (0-0 is the rule for all UIDs: give no --uid for it)\n");
