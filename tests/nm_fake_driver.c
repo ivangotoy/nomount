@@ -311,8 +311,9 @@ long nm_test_syscall(long nr, ...)
     if (state_file("lock") && !lock && (!(lock = fopen(state_file("lock"), "a")) || flock(fileno(lock), LOCK_EX))) exit(99);
     switch (p->cmd) {
     case 1: /* NM_CMD_GET_VERSION */
-        memcpy(p->buffer, "23", 2);
-        p->data_size = 2;
+        /* NM_FAKE_VERSION: another version text; no NUL follows it, as in the driver */
+        p->data_size = strlen(getenv("NM_FAKE_VERSION") ? getenv("NM_FAKE_VERSION") : "23");
+        memcpy(p->buffer, getenv("NM_FAKE_VERSION") ? getenv("NM_FAKE_VERSION") : "23", p->data_size);
         break;
     case 2: /* NM_CMD_ADD_RULE */
         walk_rules(p, avail, f, 1, "NM_FAKE_ADD_ERRNO");

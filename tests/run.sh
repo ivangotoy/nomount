@@ -976,6 +976,20 @@ for race in KSUD_RACE LKM_RACE; do
 done
 rm -f "$M/lkm/nomount.ko"
 
+# a driver that names its build after the version ("22 (1165)"): only the leading number counts, just below and at the
+# version the installer asks for
+reset_state; old_module OLD; : > "$W/proc-modules"; export NM_STUB_VER='21 (1165)'
+inst; rc=$?
+if [ "$rc" -ne 0 ] && grep -qxF 'ABORT: ! Built-in driver v21 incompatible (v22 required)' "$W/inst.out"; then ok "customize.sh: a driver one version too old is refused, whatever its build number"
+else bad "customize.sh driver version 21 with a build number (rc=$rc)"; cat "$W/inst.out"; fi
+for v in '22 (1)' '24 (1165)'; do
+    reset_state; old_module OLD; : > "$W/proc-modules"; export NM_STUB_VER="$v"
+    inst; rc=$?
+    if [ "$rc" -eq 0 ] && ! grep -q 'ABORT\|incompatible' "$W/inst.out"; then ok "customize.sh: a driver that answers '$v' is taken"
+    else bad "customize.sh: driver version '$v' (rc=$rc)"; cat "$W/inst.out"; fi
+done
+unset NM_STUB_VER
+
 # --- the installer's root manager and its last words (customize.sh)
 unset KSUD_OK KSUD_EXISTS KSUD_RACE KSUD_KMI UNAME_R INST_ARCH INST_KO
 # which manager runs the installer: APatch exports APATCH=true and no KSU, KernelSU and its forks export KSU=true, and each
@@ -1566,6 +1580,111 @@ if have git && realpath --relative-to=/ / >/dev/null 2>&1; then
         { bad "setup.sh failed Kconfig rewrite (rc=$rc, tmp: $([ -e "$G/k/fs/Kconfig.tmp" ] && echo left))"; cat "$W/setup.out"; }
 else
     skp "kernel/setup.sh on an existing clone (git or GNU realpath missing)"
+fi
+
+# --- kernel/setup.sh in a kernel tree that holds something at fs/nomount already: a folder with a copy of the driver
+# (kernel/README.md, method 3), an empty one, a link. The real script; git takes a local bare repo for its address
+if have git && have cksum && realpath --relative-to=/ / >/dev/null 2>&1; then
+    X="$W/setup-dir"; mkdir -p "$X/up/kernel/src"
+    xgit() { GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$X/gitconfig" GIT_ALLOW_PROTOCOL=file git "$@"; }
+    xcommit() { echo "/* $1 */" > "$X/up/kernel/src/nomount.c"; xgit -C "$X/up" add -A && xgit -C "$X/up" commit -qm "$1"; }
+    printf '[url "file://%s/up.git"]\n\tinsteadOf = %s\n[advice]\n\tdetachedHead = false\n' "$X" "$(sed -n 's/^REPO_URL="\(.*\)"$/\1/p' "$R/kernel/setup.sh")" > "$X/gitconfig"
+    { xgit init -q "$X/up"; xgit -C "$X/up" checkout -q -b dev; } 2>/dev/null
+    echo 'config NOMOUNT' > "$X/up/kernel/src/Kconfig"
+    xcommit first; xgit -C "$X/up" tag v1.9; xcommit tagged; xgit -C "$X/up" tag v1.10; xcommit head
+    xgit clone -q --bare "$X/up" "$X/up.git" 2>/dev/null
+    x_first=$(xgit -C "$X/up" rev-parse v1.9)
+    # x_tree <folder of fs>: a new kernel tree; x_clone: with the clone of an earlier run, which stands at the first commit;
+    # x_copy: with a copied driver and the two lines a user adds by hand
+    x_tree() {
+        rm -rf "$X/k"; mkdir -p "$X/k/$1"; F="$X/k/$1"
+        printf 'obj-y += x/\n' > "$F/Makefile"; printf 'menu "a"\nendmenu\nmenu "b"\nconfig B\nendmenu\n' > "$F/Kconfig"
+    }
+    x_clone() { xgit clone -q "$X/up.git" "$X/k/NoMount" 2>/dev/null; xgit -C "$X/k/NoMount" checkout -q -B dev "$x_first" 2>/dev/null; xgit -C "$X/k/NoMount" branch -q -u origin/dev; }
+    x_lines() { printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> "$F/Makefile"; printf 'menu "a"\nendmenu\nmenu "b"\nconfig B\nsource "fs/nomount/Kconfig"\nendmenu\n' > "$F/Kconfig"; }
+    x_copy() { mkdir "$F/nomount"; echo '/* copied */' > "$F/nomount/nomount.c"; echo 'config NOMOUNT' > "$F/nomount/Kconfig"; x_lines; }
+    # everything in the kernel tree: folders, files with their content, links with their target, where the clone stands
+    x_state() {
+        (cd "$X/k" && find . -path ./NoMount/.git -prune -o -print | sort | while IFS= read -r p; do
+            if [ -L "$p" ]; then echo "$p -> $(readlink "$p")"; elif [ -d "$p" ]; then echo "$p/"; else echo "$p $(cksum < "$p")"; fi
+        done
+        [ ! -d NoMount ] || { xgit -C NoMount rev-parse HEAD; xgit -C NoMount symbolic-ref -q HEAD || echo detached; })
+    }
+    # x_run <shell> [argument ...]; the shell "sh-pipe" or "bash-pipe" reads the script from a pipe, as kernel/README.md says
+    x_run() {
+        x_sh=$1; shift
+        (cd "$X/k" && export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$X/gitconfig" GIT_ALLOW_PROTOCOL=file &&
+            case $x_sh in *-pipe) cat "$R/kernel/setup.sh" | "${x_sh%-pipe}" -s "$@" ;; *) "$x_sh" "$R/kernel/setup.sh" "$@" ;; esac) > "$X/out" 2>&1
+    }
+    x_show() { sed 's/^/     /' "$X/out"; [ ! -f "$X/before" ] || { x_state | diff "$X/before" - | sed 's/^/     /'; }; }
+    # a folder in the way. x_stops <name> <shell> [argument ...]: two rows, what the script says and what it leaves. The path
+    # it names leads there from the root of the kernel tree: common/fs/nomount where fs lies below common
+    x_stops() {
+        n=$1; shift; x_state > "$X/before"
+        x_run "$@"; rc=$?
+        [ "$rc" -ne 0 ] && ! grep -q 'Setup Done' "$X/out" && grep -qF "${F#"$X/k/"}/nomount" "$X/out" && grep -qiE 'remov|delet|(^|[^a-z])rm ' "$X/out" &&
+            ok "setup.sh, $n: ends with an error that names the folder and says to remove it" ||
+            { bad "setup.sh, $n: ends with an error that names the folder and says to remove it (rc=$rc)"; x_show; }
+        [ "$(x_state)" = "$(cat "$X/before")" ] && ok "setup.sh, $n: the kernel tree stays as it was" || { bad "setup.sh, $n: the kernel tree stays as it was"; x_show; }
+    }
+    x_tree fs; x_clone; x_copy; x_stops "copied driver in fs/nomount, clone of an earlier run" sh dev
+    x_tree fs; x_copy
+    if have bash; then x_stops "copied driver in fs/nomount, first run from a pipe" bash-pipe
+    else skp "setup.sh, copied driver in fs/nomount, first run from a pipe (bash missing)"; fi
+    x_tree common/fs; x_clone; x_copy; x_stops "copied driver in common/fs/nomount" sh v1.10
+    x_tree fs; mkdir "$F/nomount"; x_stops "empty folder fs/nomount" sh
+    # what an earlier setup run left there: its link inside the copied folder
+    x_tree fs; x_clone; x_copy; ln -s ../NoMount/kernel/src "$F/nomount/src"; x_stops "copied driver with the link of an earlier run inside" sh dev
+    rm -f "$X/before"
+
+    # x_done <folder of fs> <text of the driver>: the link, its relative target, each line once and in its place
+    x_done() {
+        case $1 in fs) t=../NoMount/kernel/src ;; *) t=../../NoMount/kernel/src ;; esac
+        [ "$rc" -eq 0 ] && grep -q 'NoMount Setup Done!' "$X/out" && [ "$(readlink "$F/nomount")" = "$t" ] && [ "$(cat "$F/nomount/nomount.c")" = "/* $2 */" ] &&
+            [ "$(cat "$F/Makefile")" = "$(printf 'obj-y += x/\n\nobj-$(CONFIG_NOMOUNT) += nomount/')" ] && [ ! -e "$F/Kconfig.tmp" ] &&
+            [ "$(cat "$F/Kconfig")" = "$(printf 'menu "a"\nendmenu\nmenu "b"\nconfig B\nsource "fs/nomount/Kconfig"\nendmenu')" ]
+    }
+    x_row() { if x_done "$2" "$3"; then ok "setup.sh: $1"; else bad "setup.sh: $1 (rc=$rc)"; x_show; fi; }
+    for s in sh sh-pipe bash bash-pipe; do
+        if have "${s%-pipe}"; then
+            x_tree fs; x_run "$s"; rc=$?; x_row "first run without an argument takes the newest tag ($s)" fs tagged
+            x_run "$s" dev; rc=$?; x_row "second run, with a branch: the link leads to its head, no line twice ($s)" fs head
+        else skp "setup.sh: first and second run ($s missing)"; fi
+    done
+    x_state > "$X/before"; x_run sh dev; rc=$?
+    x_done fs head && [ "$(x_state)" = "$(cat "$X/before")" ] && ok "setup.sh: a run on a tree that is set up changes nothing" || { bad "setup.sh: a run on a tree that is set up changes nothing (rc=$rc)"; x_show; }
+    rm -f "$X/before"
+    x_run sh "$x_first"; rc=$?; x_row "a chosen commit" fs first
+    x_tree common/fs; x_run sh v1.9; rc=$?; x_row "fs below common, a chosen tag" common/fs first
+    # an earlier run that was ended: after the clone; after the link; before fs/Kconfig
+    x_tree fs; x_clone; x_run sh; rc=$?; x_row "an earlier run ended after its clone" fs tagged
+    x_tree fs; x_clone; ln -s ../NoMount/kernel/src "$F/nomount"; x_run sh; rc=$?; x_row "an earlier run ended after its link" fs tagged
+    x_tree fs; x_clone; ln -s ../NoMount/kernel/src "$F/nomount"; printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> "$F/Makefile"
+    x_run sh; rc=$?; x_row "an earlier run ended before fs/Kconfig" fs tagged
+    # a link to another place is replaced, what it led to stays
+    x_tree fs; mkdir "$X/k/other"; echo '/* other */' > "$X/k/other/nomount.c"; ln -s ../other "$F/nomount"; x_run sh dev; rc=$?
+    x_done fs head && [ "$(ls "$X/k/other")" = nomount.c ] && [ "$(cat "$X/k/other/nomount.c")" = '/* other */' ] &&
+        ok "setup.sh: a link to another folder is replaced, that folder stays as it was" || { bad "setup.sh: a link to another folder is replaced, that folder stays as it was (rc=$rc)"; x_show; }
+    x_tree fs; ln -s ../gone "$F/nomount"; x_run sh dev; rc=$?; x_row "a link that leads nowhere is replaced" fs head
+    # the way out of the error: the folder is removed by hand, the lines are there
+    x_tree fs; x_copy; x_run sh dev; rm -rf "$F/nomount"; x_run sh dev; rc=$?; x_row "after the copied folder was removed the next run sets up" fs head
+    # the clean-up run
+    x_clean() { [ "$rc" -eq 0 ] && grep -q 'Cleanup complete' "$X/out" && ! grep -q nomount "$F/Makefile" "$F/Kconfig" && [ ! -e "$X/k/NoMount" ]; }
+    x_run sh --cleanup; rc=$?
+    x_clean && [ ! -L "$F/nomount" ] && [ ! -e "$F/nomount" ] && ok "setup.sh --cleanup: link, lines and clone are gone" || { bad "setup.sh --cleanup: link, lines and clone are gone (rc=$rc)"; x_show; }
+    x_run sh --cleanup; rc=$?
+    x_clean && ok "setup.sh --cleanup: a second one ends well" || { bad "setup.sh --cleanup: a second one ends well (rc=$rc)"; x_show; }
+    x_tree fs; x_clone; x_copy; x_run sh --cleanup; rc=$?
+    x_clean && [ "$(cat "$F/nomount/nomount.c")" = '/* copied */' ] && [ -f "$F/nomount/Kconfig" ] &&
+        ok "setup.sh --cleanup: works beside a copied driver and leaves that folder" || { bad "setup.sh --cleanup: works beside a copied driver and leaves that folder (rc=$rc)"; x_show; }
+    x_tree fs; x_copy; x_state > "$X/before"; x_run sh --help; rc=$?
+    [ "$rc" -eq 0 ] && grep -q '^Usage: ' "$X/out" && [ "$(x_state)" = "$(cat "$X/before")" ] && ok "setup.sh --help: the usage, nothing else" || { bad "setup.sh --help: the usage, nothing else (rc=$rc)"; x_show; }
+    rm -rf "$X/k"; mkdir "$X/k"; x_state > "$X/before"; x_run sh dev; rc=$?
+    [ "$rc" -eq 127 ] && grep -q '"fs/" directory not found' "$X/out" && [ "$(x_state)" = "$(cat "$X/before")" ] &&
+        ok "setup.sh: outside a kernel tree it ends with an error and fetches nothing" || { bad "setup.sh: outside a kernel tree it ends with an error and fetches nothing (rc=$rc)"; x_show; }
+else
+    skp "kernel/setup.sh with something at fs/nomount (git, cksum or GNU realpath missing)"
 fi
 
 # --- nm CLI against a fake driver (tests/nm_fake_driver.c logs every request)
@@ -2601,6 +2720,12 @@ nm_${a}_status=1" || { r=1; break 2; }
 else
     if [ -n "$CC" ]; then bad "nm.c fake-driver build"; cat "$W/cc.out"; else skp "nm CLI fake-driver tests (no C compiler)"; fi
 fi
+# the version of a driver that names its build: nm prints the text as the driver gives it
+if [ -x "$W/nm-fake" ]; then
+    NM_FAKE_VERSION='24 (1165)' nm_split version; rc=$?
+    [ "$rc" -eq 0 ] && [ "$(cat "$W/nm.stdout")" = '24 (1165)' ] && [ ! -s "$W/nm.stderr" ] && ok "nm version: a version with a build number is printed whole" ||
+        bad "nm version with a build number (rc=$rc): $(cat "$W/nm.stdout" "$W/nm.stderr")"
+else skp "nm version with a build number (nm not built)"; fi
 
 # --- driver readdir cursors: kernel/src/nomount_readdir.h in a host model of a hijacked directory stream
 if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror "$R/tests/readdir_model.c" -o "$W/readdir-model" 2>"$W/cc.out"; then
@@ -3053,6 +3178,219 @@ unpinned_uses() {
     [ "$_n" -gt 0 ] || { echo "no uses: lines found"; return 1; }
 }
 check "module-release.yml: every step image and action is pinned by digest or commit" unpinned_uses
+
+# --- the version text of the drivers: kernel/src/Makefile adds the number of commits it finds in the clone around it. The
+# steps of module-release.yml up to the last driver build run in order, on a local forge: a run step in bash, a docker step
+# as the runner starts its container (the entrypoint as one word, args split as a shell does, in the workspace, with the
+# variables and outputs of earlier steps) but with a PATH that has no git, or a git that refuses the folder of another owner.
+# The real nomount-lkm.sh runs whole, /opt/ddk lies in the test folder. make stands in for kbuild: it reads the real Makefile
+# as kbuild does (src, srctree, variables of the command line and the environment) and writes the version the real nomount.h
+# then has into nomount.ko. From 6.13 on kbuild runs in the module's folder and src is "./." there: the Makefile then looks
+# for a clone around the kernel, not around the module, so only a number that is handed over reaches such a driver.
+if have bash && have python3 && have git && have make && [ -n "$CC" ]; then
+    V="$W/driver-version"; mkdir -p "$V/bin" "$V/nogit" "$V/refuses" "$V/ddk" "$V/home" "$V/forge/owner"
+    vgit() { GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file git "$@"; }
+    # kb <folder with the Makefile> <src> <srctree> [VAR=value ...]: the version text of a driver built from there
+    cat > "$V/bin/kb" <<EOF
+#!/bin/sh
+dir=\$1 src=\$2 top=\$3; shift 3
+n=\$#; while [ "\$n" -gt 0 ]; do a=\$1; shift; case \$a in M=*|O=*) ;; [A-Za-z]*=*) set -- "\$@" "\$a" ;; esac; n=\$((n - 1)); done
+flags=\$(printf 'include %s/Makefile\n\$(info FLAGS \$(filter -D%%,\$(ccflags-y) \$(KCFLAGS) \$(CFLAGS_MODULE)))\nall: ;@:\n' "\$dir" |
+    '$(command -v make)' -s -f - "\$@" src="\$src" srctree="\$top" all) || exit 2
+eval "set -- \$(printf '%s\n' "\$flags" | sed -n 's/^FLAGS//p')"
+{ sed '/^#[[:space:]]*include[[:space:]]*</d' "\$dir/nomount.h"; echo 'VERSION_IS NOMOUNT_VERSION'; } |
+    '$CC' -E -P -I"\$dir" -DLINUX_VERSION_CODE=0 '-DKERNEL_VERSION(a,b,c)=1' '-DIS_ENABLED(x)=0' "\$@" -x c - |
+    sed -n 's/^VERSION_IS//p' | sed 's/"[[:space:]]*"//g; s/^[[:space:]]*"//; s/"[[:space:]]*\$//'
+EOF
+    cat > "$V/bin/make" <<EOF
+#!/bin/sh
+M= C=.
+p=; for a; do [ "\$p" = -C ] && C=\$a; p=\$a; case \$a in M=*) M=\${a#M=} ;; esac; done
+[ -n "\$M" ] || exit 0
+cd "\$C" && C=\$PWD && cd "\$M" && M=\$PWD || exit 2
+k=\${C##*/}; k=\${k%-kg*}; k=\${k##*-}
+if [ "\${k%%.*}" -gt 6 ] || { [ "\${k%%.*}" -eq 6 ] && [ "\${k#*.}" -ge 13 ]; }; then s=./.; else s=\$M; cd "\$C"; fi
+v=\$('$V/bin/kb' "\$M" "\$s" "\$C" "\$@") && [ -n "\$v" ] || exit 2
+echo "\$v" > "\$M/nomount.ko"; echo "\$v" > "\$M/nomount.o"
+EOF
+    printf '#!/bin/sh\nexit 0\n' > "$V/bin/llvm-strip"; cp "$V/bin/llvm-strip" "$V/bin/llvm-nm"
+    printf '#!/bin/sh\ncase "$1 $2" in "-F version") cat "$3" ;; esac\nexit 0\n' > "$V/bin/modinfo"; chmod +x "$V/bin/"*
+    # every command of this host but git
+    (IFS=:; for d in $PATH; do [ -d "$d" ] && ln -s "$d"/* "$V/nogit/" 2>/dev/null; done; rm -f "$V/nogit"/git "$V/nogit"/git-*)
+    printf '#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null exec "%s" "$@"\n' "$(command -v git)" > "$V/refuses/git"; chmod +x "$V/refuses/git"
+    for kmi in $(sed -n 's/^ *args: .*nomount-lkm\.sh \([^ ]*\) .*/\1/p' "$R/.forgejo/workflows/module-release.yml"); do
+        t="$V/ddk/src/${kmi%-kg*}/scripts"; mkdir -p "$t/mod" "$V/ddk/kdir/$kmi"; : > "$t/mod/modpost.c"; cp "$V/bin/llvm-strip" "$t/config"
+        printf '0x00000000\tdput\tvmlinux\tEXPORT_SYMBOL\t\n' > "$V/ddk/kdir/$kmi/Module.symvers"; : > "$V/ddk/kdir/$kmi/Makefile"
+    done
+    # the forge: the dispatched commit is a merge, main has moved on since. $V itself is a repository without an origin,
+    # where the Makefile's way up ends: one that holds the test folder is not taken
+    vgit init -q "$V" 2>/dev/null; vgit init -q "$V/seed" 2>/dev/null
+    cp -r "$R/kernel" "$R/.forgejo" "$V/seed/"; sed -i "s,/opt/ddk,$V/ddk,g" "$V/seed/.forgejo/nomount-lkm.sh"
+    (cd "$V/seed" && vgit checkout -q -b main && vgit add -A && vgit commit -qm one && vgit checkout -q -b side && vgit commit -q --allow-empty -m side &&
+        vgit checkout -q main && vgit commit -q --allow-empty -m two && vgit merge -q --no-ff -m merge side && vgit tag dispatched &&
+        vgit commit -q --allow-empty -m later && vgit clone -q --bare . "$V/forge/owner/nomount.git") > "$V/seed.log" 2>&1
+    base=$(vgit -C "$V/seed" rev-parse dispatched); bare=$(sed -n 's/^#define NOMOUNT_BASE_VERSION "\(.*\)"$/\1/p' "$R/kernel/src/nomount.h")
+    cat > "$V/steps.py" <<'PY'
+# steps.py <workflow> <job folder> <forge> <commit> <PATH of the containers> <their /opt/ddk> <their HOME> [<only this image>]
+import os, re, shlex, subprocess, sys
+wf, job, forge, commit, cpath, ddk, home = sys.argv[1:8]
+only = sys.argv[8] if len(sys.argv) > 8 else None
+
+def scalar(rest, lines, i, ind):
+    if rest[:1] in ("|", ">"):
+        body = []
+        while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > ind):
+            body.append(lines[i]); i += 1
+        cut = min([len(l) - len(l.lstrip()) for l in body if l.strip()] or [0])
+        body = [l[cut:] for l in body]
+        return ("\n" if rest[0] == "|" else " ").join(body).rstrip() + "\n", i
+    if rest[:1] in ("'", '"'):
+        return rest[1:rest.index(rest[0], 1)], i
+    return re.sub(r"\s+#.*$", "", rest), i
+
+lines, steps, i, sub = open(wf).read().split("\n"), [], 0, None
+while i < len(lines):
+    l = lines[i]; i += 1
+    if re.match(r"      - ", l):
+        steps.append({}); l = l.replace("- ", "  ", 1)
+    m = re.match(r"( *)([\w-]+):\s*(.*)$", l)
+    if not steps or not m:
+        continue
+    ind, key = len(m.group(1)), m.group(2)
+    if ind == 8 and not m.group(3):
+        sub = steps[-1].setdefault(key, {})
+        continue
+    if ind not in (8, 10):
+        continue
+    value, i = scalar(m.group(3), lines, i, ind)
+    (steps[-1] if ind == 8 else sub)[key] = value
+
+last = max(n for n, s in enumerate(steps) if s.get("uses", "").startswith("docker://"))
+github = {"workspace": job, "sha": commit, "server_url": "file://" + forge, "repository": "owner/nomount", "run_number": "7", "ref": "refs/heads/main", "ref_name": "main"}
+shared, outputs = {}, {}
+
+def keep(path, into):
+    text = open(path).read().split("\n"); n = 0
+    while n < len(text):
+        m = re.match(r"([\w-]+)(=|<<)(.*)$", text[n]); n += 1
+        if not m:
+            continue
+        if m.group(2) == "=":
+            into[m.group(1)] = m.group(3); continue
+        end = text.index(m.group(3), n); into[m.group(1)] = "\n".join(text[n:end]); n = end + 1
+
+for step in steps[:last + 1]:
+    env = dict(shared)
+    # the runner knows a step's own env: in its script only, not in the args of a docker step
+    def fill(text, known=shared):
+        def one(m):
+            e = m.group(1).split(".")
+            if e[0] == "github" and len(e) == 2 and e[1] in github: return github[e[1]]
+            if e[0] == "env" and len(e) == 2: return known.get(e[1], "")
+            if e[0] == "steps" and len(e) == 4 and e[2] == "outputs": return outputs.get(e[1], {}).get(e[3], "")
+            sys.exit("this test does not know the expression " + m.group(0))
+        return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", one, text)
+    env.update({k: fill(v) for k, v in step.get("env", {}).items()})
+    files = {"ENV": os.path.join(home, "env"), "OUTPUT": os.path.join(home, "output")}
+    for f in files.values(): open(f, "w").close()
+    for p in ("GITHUB_", "FORGEJO_"):
+        env.update({p + "WORKSPACE": job, p + "SHA": commit, p + "REPOSITORY": "owner/nomount", p + "SERVER_URL": "file://" + forge, p + "ENV": files["ENV"], p + "OUTPUT": files["OUTPUT"]})
+    if "run" in step:
+        env = {"PATH": os.environ["PATH"], "HOME": home, "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file", **env}
+        cmd = ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", fill(step["run"], env)]
+    elif step.get("uses", "").startswith("docker://"):
+        kmi = re.match(r"docker://[^@]*:([^:@]+)(@|$)", step["uses"]).group(1)
+        if only and kmi != only:
+            continue
+        env = {"PATH": cpath, "HOME": home, "KDIR": ddk + "/kdir/" + kmi, **env}
+        cmd = [e for e in [fill(step["with"].get("entrypoint", ""))] if e] + shlex.split(fill(step["with"]["args"]))
+    else:
+        continue
+    if subprocess.run(cmd, cwd=os.path.join(job, fill(step.get("working-directory", "."))), env=env, stdin=subprocess.DEVNULL).returncode:
+        sys.exit("step failed: " + step.get("name", "?"))
+    keep(files["ENV"], shared); keep(files["OUTPUT"], outputs.setdefault(step.get("id", ""), {}))
+PY
+    # v_job <name> <PATH of the containers> [<only this image>]
+    v_job() {
+        mkdir -p "$V/$1"
+        python3 -I "$V/steps.py" "$R/.forgejo/workflows/module-release.yml" "$V/$1" "$V/forge" "$base" "$2" "$V/ddk" "$V/home" ${3:+"$3"} > "$V/$1.log" 2>&1
+    }
+    # the version texts of the drivers in a folder, each once
+    v_texts() { cat "$1"/*.ko 2>/dev/null | sort -u; }
+    v_job job "$V/bin:$V/nogit"; rc=$?
+    # what a build inside the clone says: the Makefile itself, on the clone the drivers were built from
+    J="$V/job"; count=$(vgit -C "$V/seed" rev-list --count dispatched); want="$bare ($count)"
+    inside=$("$V/bin/kb" "$J/pre/kernel/src" "$J/pre/kernel/src" "$V/ddk" 2>&1)
+    if [ "$rc" -ne 0 ] || [ "$inside" != "$want" ]; then bad "module-release.yml: the driver steps do not run here (rc=$rc), a build inside the clone says '$inside', want '$want'"; tail -n 5 "$V/job.log"
+    else
+        ok "kernel/src/Makefile: a build inside the clone names the number of commits"
+        [ "$(v_texts "$J/lkm")" = "$want" ] && ok "release drivers: every one carries the version text of a build inside the clone, the images have no git" ||
+            bad "release drivers: every one carries the version text of a build inside the clone, the images have no git: want '$want', came '$(v_texts "$J/lkm" | tr '\n' ',')'"
+        v_job refused "$V/refuses:$V/bin:$V/nogit" android15-6.6; rc=$?
+        [ "$rc" -eq 0 ] && [ "$(v_texts "$V/refused/lkm")" = "$want" ] && ok "release drivers: the version text is the same when git refuses the folder of another owner" ||
+            { bad "release drivers: the version text is the same when git refuses the folder of another owner (rc=$rc): want '$want', came '$(v_texts "$V/refused/lkm" | tr '\n' ',')'"; tail -n 3 "$V/refused.log"; }
+        n=0 wrong=; for f in "$J"/lkm/*.ko; do n=$((n + 1)); grep -qE "^$bare( \([0-9]+\))?\$" "$f" && [ "$(wc -l < "$f")" -eq 1 ] || wrong="$wrong ${f##*/}: $(cat "$f")"; done
+        [ "$n" -gt 0 ] && [ -z "$wrong" ] && ok "release drivers: the version text starts with the version number, nothing but a number in brackets follows" ||
+            bad "release drivers: version text of another form ($n drivers):$wrong"
+
+        # build() takes these drivers when they are all there and from its own kernel/src, and stops otherwise
+        vgit clone -q "$V/forge/owner/nomount.git" "$J/src" 2>/dev/null; vgit -C "$J/src" checkout -q --detach "$base" 2>/dev/null
+        v_accepts() { (cd "$J/src" && HOME="$V/home" OUT="$V/home" bash -c 'set -euo pipefail; . .forgejo/module-ci.conf; fetch() { echo accepted; exit 0; }; build') > "$V/accepts" 2>&1; grep -qx accepted "$V/accepts"; }
+        v_accepts && [ "$(cat "$J/lkm/tree")" = "$(vgit -C "$V/seed" rev-parse dispatched:kernel/src)" ] &&
+            ok "module-ci.conf: build() takes the drivers the steps before it left" || bad "module-ci.conf: build() refuses the drivers the steps before it left: $(cat "$V/accepts")"
+        one=$(ls "$J"/lkm/*.ko | head -n 1); mv "$one" "$V/one"; v_accepts; less=$?; mv "$V/one" "$one"
+        cp "$one" "$J/lkm/nomount-more.ko"; v_accepts; more=$?; rm "$J/lkm/nomount-more.ko"
+        [ "$less$more" = 11 ] && ok "module-ci.conf: build() refuses one driver too few and one too many" || bad "module-ci.conf: build() with one driver too few ($less) or too many ($more), want 1 and 1"
+        (cd "$J/src" && echo '/* other */' >> kernel/src/nomount.c && vgit commit -qam other); v_accepts; rc=$?
+        [ "$rc" -eq 1 ] && grep -q 'built from another kernel/src' "$V/accepts" && ok "module-ci.conf: build() refuses drivers of another kernel/src" || bad "module-ci.conf: build() with drivers of another kernel/src (rc=$rc): $(cat "$V/accepts")"
+    fi
+
+    # nomount-lkm.sh by hand, with its three arguments: a source without a clone, no number given
+    cp -r "$R/kernel/src" "$V/plain"
+    # v_hand <kmi> <out dir> [<source> <PATH>]; v_both <kmi> <out dir> [<version text>]
+    v_hand() { env -i PATH="${4:-$V/bin:$V/nogit}" HOME="$V/home" KDIR="$V/ddk/kdir/$1" bash "$V/seed/.forgejo/nomount-lkm.sh" "$1" "${3:-$V/plain}" "$2" > "$V/hand-$1.log" 2>&1; }
+    v_both() { [ "$(cat "$2/nomount-$1.ko")" = "${3:-$bare}" ] && [ "$(cat "$2/nomount-$1-x86_64.ko")" = "${3:-$bare}" ]; }
+    # the folder still holds what a build that was ended left
+    H="$V/hand"; mkdir -p "$H/build-android15-6.6-arm64" "$H/build-android15-6.6-x86_64"; echo old | tee "$H/nomount-android15-6.6.ko" "$H/build-android15-6.6-arm64/nomount.ko" > "$H/build-android15-6.6-x86_64/nomount.ko"
+    v_hand android15-6.6 "$H"; rc=$?
+    [ "$rc" -eq 0 ] && v_both android15-6.6 "$H" && [ "$(ls "$H" | grep -c '\.ko$')" -eq 2 ] && [ -z "$(find "$H" -name 'build*')" ] &&
+        ok "nomount-lkm.sh: by hand, after a build that was ended: both drivers, the bare version" || { bad "nomount-lkm.sh by hand (rc=$rc): $(ls "$H" | tr '\n' ' ')"; tail -n 3 "$V/hand-android15-6.6.log"; }
+    # the out dir lies in a clone and git is there: the Makefile finds the number itself, "no number given" must not hide it
+    vgit clone -q "$V/forge/owner/nomount.git" "$V/clone" 2>/dev/null; H="$V/clone/out"
+    v_hand android15-6.6 "$H" "$V/clone/kernel/src" "$V/bin:$PATH"; rc=$?
+    [ "$rc" -eq 0 ] && v_both android15-6.6 "$H" "$bare ($((count + 1)))" && ok "nomount-lkm.sh: by hand into a folder of the clone: both drivers name the number of commits" ||
+        { bad "nomount-lkm.sh by hand into a folder of the clone (rc=$rc): want '$bare ($((count + 1)))', came '$(v_texts "$H" | tr '\n' ',')'"; tail -n 3 "$V/hand-android15-6.6.log"; }
+    # two images at once into one folder
+    H="$V/two"; v_hand android14-6.1 "$H" & v_hand android13-5.15 "$H"; rc=$?; wait $!; rc=$rc$?
+    [ "$rc" = 00 ] && v_both android14-6.1 "$H" && v_both android13-5.15 "$H" && ok "nomount-lkm.sh: two images at once build into one folder" ||
+        { bad "nomount-lkm.sh: two images at once (rc=$rc): $(ls "$H" 2>&1 | tr '\n' ' ')"; tail -n 3 "$V/hand-android14-6.1.log" "$V/hand-android13-5.15.log"; }
+
+    # the owners' own kernel builds: kernel/setup.sh's link in a kernel tree that is a repository of its own, with src and
+    # srctree as the kernel lines give them: <form>|<folder make runs in>|<src>|<srctree>; a module as before 6.13
+    N="$V/k"; mkdir -p "$N/fs" "$N/out"; vgit init -q "$N" 2>/dev/null; vgit -C "$N" remote add origin https://example.invalid/kernel.git
+    vgit -C "$N" commit -q --allow-empty -m kernel; vgit clone -q "$V/forge/owner/nomount.git" "$N/NoMount" 2>/dev/null; ln -s ../NoMount/kernel/src "$N/fs/nomount"
+    want="$bare ($((count + 1)))"; wrong=
+    for f in "built in|$N|fs/nomount|." "built in, src with a dot|$N|./fs/nomount|." "built in, O=out|$N/out|fs/nomount|.." "built in, O= elsewhere|$V/home|fs/nomount|$N" \
+             "built in, O= elsewhere, src from 6.10 on|$V/home|$N/fs/nomount|$N" "module|$N|$N/fs/nomount|." "module, a slash after the folder|$N/out|$N/fs/nomount/|$N"; do
+        IFS='|' read -r n d s t <<EOF
+$f
+EOF
+        got=$(cd "$d" && "$V/bin/kb" "$N/fs/nomount" "$s" "$t" 2>&1); [ "$got" = "$want" ] || wrong="$wrong $n: '$got';"
+    done
+    [ -z "$wrong" ] && ok "kernel/src/Makefile: a kernel with setup.sh's link names the number of commits of the NoMount clone, built in or as a module" ||
+        bad "kernel/src/Makefile: through setup.sh's link, want '$want':$wrong"
+    # no number to be found: the bare version, and the build goes on
+    v_bare() { [ "$rc" -eq 0 ] && [ "$got" = "$bare" ] && ok "kernel/src/Makefile: $1: the bare version" || bad "kernel/src/Makefile: $1 (rc=$rc): want '$bare', came '$got'"; }
+    got=$("$V/bin/kb" "$V/plain" "$V/plain" "$N" 2>&1); rc=$?; v_bare "a source outside a clone"
+    got=$(PATH="$V/bin:$V/nogit" "$V/bin/kb" "$N/fs/nomount" "$N/fs/nomount" "$N" 2>/dev/null); rc=$?; v_bare "a clone, no git installed"
+    rm "$N/fs/nomount"; cp -r "$R/kernel/src" "$N/fs/nomount"
+    got=$(cd "$N" && "$V/bin/kb" fs/nomount fs/nomount . 2>&1); rc=$?; v_bare "a source copied into a kernel's own repository"
+    vgit -C "$N/NoMount" remote set-url origin https://example.invalid/other.git
+    got=$("$V/bin/kb" "$N/NoMount/kernel/src" "$N/NoMount/kernel/src" "$N" 2>&1); rc=$?; v_bare "a clone of another name"
+else
+    skp "version text of the drivers (bash/python3/git/make/C compiler missing)"
+fi
 
 # this file: a check that cannot run says so. Every if block (here-documents left out) whose body runs ok or check
 # has an else or elif at its own indent, so a false test prints a skip or a failure instead of nothing
