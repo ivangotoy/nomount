@@ -11,36 +11,52 @@ Unlike traditional mount solutions like Magic Mount or OverlayFS that rely on mo
 <br>
 <table>
   <tr>
-    <td width="50%" align="center"><a href="assets/module_1.jpg"><img src="assets/module_1.jpg" width="100%" alt="Home Status"></a></td>
-    <td width="50%" align="center"><a href="assets/module_2.jpg"><img src="assets/module_2.jpg" width="100%" alt="Modules List"></a></td>
+    <td width="50%" align="center"><a href="assets/module_home_status_driver_active.png"><img src="assets/module_home_status_driver_active.png" width="100%" alt="Home status (driver active)"></a></td>
+    <td width="50%" align="center"><a href="assets/module_home_status_driver_unavailable.png"><img src="assets/module_home_status_driver_unavailable.png" width="100%" alt="Home status (driver unavailable)"></a></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>Home Status</b></sub></td>
+    <td align="center"><sub><b>Home Status (Driver Active)</b></sub></td>
+    <td align="center"><sub><b>Home Status (Driver Unavailable)</b></sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="assets/module_list_modules_1.png"><img src="assets/module_list_modules_1.png" width="100%" alt="Modules list"></a></td>
+    <td width="50%" align="center"><a href="assets/module_list_modules_2.png"><img src="assets/module_list_modules_2.png" width="100%" alt="Modules list showing external modules"></a></td>
+  </tr>
+  <tr>
     <td align="center"><sub><b>Modules List</b></sub></td>
+    <td align="center"><sub><b>Modules list showing external modules</b></sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><a href="assets/module_3.jpg"><img src="assets/module_3.jpg" width="100%" alt="Exclusions Empty"></a></td>
-    <td width="50%" align="center"><a href="assets/module_4.jpg"><img src="assets/module_4.jpg" width="100%" alt="Exclusions Active"></a></td>
+    <td width="50%" align="center"><a href="assets/module_exclusion_list_empty.png"><img src="assets/module_exclusion_list_empty.png" width="100%" alt="Exclusions list empty"></a></td>
+    <td width="50%" align="center"><a href="assets/module_exclusion_list_notempty.png"><img src="assets/module_exclusion_list_notempty.png" width="100%" alt="Exclusions list with entries"></a></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>Exclusions Empty</b></sub></td>
-    <td align="center"><sub><b>Exclusions Active</b></sub></td>
+    <td align="center"><sub><b>Exclusions (Empty)</b></sub></td>
+    <td align="center"><sub><b>Exclusions (Active)</b></sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><a href="assets/module_5.jpg"><img src="assets/module_5.jpg" width="100%" alt="App Selector"></a></td>
-    <td width="50%" align="center"><a href="assets/module_6.jpg"><img src="assets/module_6.jpg" width="100%" alt="Manual UID Entry"></a></td>
+    <td width="50%" align="center"><a href="assets/module_apps_selector.png"><img src="assets/module_apps_selector.png" width="100%" alt="App selector"></a></td>
+    <td width="50%" align="center"><a href="assets/module_custom_uid_dialog.png"><img src="assets/module_custom_uid_dialog.png" width="100%" alt="Manual UID entry dialog"></a></td>
   </tr>
   <tr>
     <td align="center"><sub><b>App Selector</b></sub></td>
-    <td align="center"><sub><b>Manual Entry</b></sub></td>
+    <td align="center"><sub><b>Manual UID Entry</b></sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><a href="assets/module_7.jpg"><img src="assets/module_7.jpg" width="100%" alt="Options"></a></td>
-    <td width="50%" align="center"><a href="assets/module_8.jpg"><img src="assets/module_8.jpg" width="100%" alt="Installation"></a></td>
+    <td width="50%" align="center"><a href="assets/module_options_materialyou.png"><img src="assets/module_options_materialyou.png" width="100%" alt="Settings with Material You"></a></td>
+    <td width="50%" align="center"><a href="assets/module_options_customcolor.png"><img src="assets/module_options_customcolor.png" width="100%" alt="Settings with custom color"></a></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>Options</b></sub></td>
-    <td align="center"><sub><b>Installation</b></sub></td>
+    <td align="center"><sub><b>Settings (Material You)</b></sub></td>
+    <td align="center"><sub><b>Settings (Custom Color)</b></sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="assets/module_custom_color_presets.png"><img src="assets/module_custom_color_presets.png" width="100%" alt="Custom color presets"></a></td>
+    <td width="50%" align="center"><a href="assets/module_custom_color_picker.png"><img src="assets/module_custom_color_picker.png" width="100%" alt="Custom color picker"></a></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Custom Color Presets</b></sub></td>
+    <td align="center"><sub><b>Custom Color Picker</b></sub></td>
   </tr>
 </table>
 </details>
@@ -106,8 +122,7 @@ The subsystem is controlled via the `nm` binary. The CLI uses a simple command s
 | `nm rule add --whiteout <vpath>` | Hide the file/directory at `vpath` (whiteout). |
 | `nm rule add --opaque <vdir> <rdir>` | Hide the original contents of `vdir` and use `rdir` as the new base. |
 | `nm rule del <vpath>` | Remove a specific injection rule. |
-| `nm rule list` | Show currently active injection rules. |
-| `nm rule list --json` | Show currently active injection rules in JSON format (`json` without the dashes works too). |
+| `nm rule list [--json] [--mod=<id\|path>]` | Show currently active injection rules (optionally filtered by module; `json` without the dashes works too). |
 | `nm rule clear` | Flush all rules immediately. |
 
 > **Rules whose target is on a writable mount are root-only configuration.** Module rules target the read-only system partitions. A rule for a path on a writable mount (for example under `/data`) is supported, but only root should set one up, and only for files nothing else renames or links: on a writable mount, a `RENAME_EXCHANGE` started from a directory NoMount does not manage, or a hardlink into such a directory, hands the redirected file to the filesystem underneath, which then works on a file that is not its own. Such a rule also ties two filesystems together: a write through the redirected file waits while its backing filesystem is frozen, so on kernels that freeze filesystems for suspend, a write in flight can hang the suspend.
@@ -216,10 +231,16 @@ nm rule add --uid 10123 /system/build.prop /data/local/tmp/my_build.prop
 
 > **Note:** Because NoMount operates entirely in RAM, manual rules or modifications created via the CLI are lost upon reboot. The metamodule handles the persistent injection of your installed modules automatically during the boot process.
 
+## Translations
+
+WebUI translations are managed on Crowdin. If you want to help improve or add a language, contribute here:
+
+- [Crowdin — NoMount](https://crowdin.com/project/nomount)
+
 ### Special Thanks
 
 * **[Kasumi](https://github.com/Anatdx/Kasumi)**: Inspiration during first versions of this project.
-* **[ZQZCC](https://github.com/ZQZCC)**: Great contributor to this project.
+* **[ZQZCC](https://github.com/ZQZCC), [nleloc](https://github.com/nleloc) and [sohan-f](https://github.com/sohan-f)**: Great contributors to this project.
 * **[backslashxx](https://github.com/backslashxx)**: Code optimization (binary side)
 * **[KernelSU](https://github.com/tiann/KernelSU)**: Root solution.
 * **All testers and contributors**: Thanks for testing this project and helping to make it stable!

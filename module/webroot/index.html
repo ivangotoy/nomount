@@ -17,7 +17,9 @@
 
         <div class="page-container">
             <div class="pull-to-refresh-indicator">
-                <md-icon>refresh</md-icon>
+                <svg class="ptr-shape" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+                    <path class="ptr-shape-path"></path>
+                </svg>
             </div>
             <div id="view-home" class="view-content active">
                 <div class="header-title">NoMount</div>
@@ -137,6 +139,19 @@
                         </label>
                     </div>
 
+                    <div class="segment-card setting-item" id="expressive-palette-card" style="border-end-start-radius: var(--nm-segment-outer-corner); border-end-end-radius: var(--nm-segment-outer-corner);">
+                        <div class="setting-text">
+                            <h3 data-i18n="expressive_palette">Use expressive palette</h3>
+                            <p data-i18n="expressive_palette_desc">Use vibrant colors. Turn off for a more neutral look.</p>
+                        </div>
+                        <label class="custom-switch" id="setting-expressive">
+                            <input type="checkbox" class="switch-input" aria-label="Use expressive palette">
+                            <span class="switch-track">
+                                <span class="switch-thumb"></span>
+                            </span>
+                        </label>
+                    </div>
+
                     <div class="segment-card setting-item" id="custom-color-card" style="display: none; cursor: pointer;">
                         <div class="setting-text">
                             <h3 data-i18n="custom_color">Custom Color</h3>
@@ -190,7 +205,7 @@
                 </div>
 
                 <div class="driver-dependent" id="driver-actions" style="display: flex; gap: 8px; flex-direction: row; flex-wrap: wrap;">
-                    <button class="custom-tonal-btn" id="btn-dump-now" style="flex: 1 1 100%; display: none;" data-i18n="dump_now">
+                    <button class="custom-tonal-btn" id="btn-dump-now" style="flex: 1 1 100%;" data-i18n="dump_now" aria-hidden="true">
                         Dump rules now
                     </button>
                     <button class="custom-tonal-btn error" id="btn-clear-rules-only" style="flex: 1; min-width: 140px; padding: 0 12px;" data-i18n="clear_rules">
@@ -281,7 +296,9 @@
                     <md-icon>edit</md-icon>
                 </button>
                 <div id="app-modal-refresh-indicator" class="pull-to-refresh-indicator">
-                    <md-icon>refresh</md-icon>
+                    <svg class="ptr-shape" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+                        <path class="ptr-shape-path"></path>
+                    </svg>
                 </div>
                 <div id="app-list-container" class="app-list">
                     <div class="loading-spinner" data-i18n="loading_apps">Loading apps...</div>
@@ -320,10 +337,6 @@
                 <div class="slider-group">
                     <label style="font-size: 12px; color: var(--md-sys-color-primary); font-weight: 600;">Saturation</label>
                     <input type="range" id="adv-slider-s" min="0" max="100" class="md-slider sat-slider">
-                </div>
-                <div class="slider-group">
-                    <label style="font-size: 12px; color: var(--md-sys-color-primary); font-weight: 600;">Lightness</label>
-                    <input type="range" id="adv-slider-l" min="15" max="85" class="md-slider light-slider">
                 </div>
             </div>
             <div class="md-dialog-actions">

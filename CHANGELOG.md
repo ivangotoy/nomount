@@ -1,61 +1,45 @@
-## NoMount v2.3.1 is here! 🎉
+## NoMount v2.4.0 is here! 🎉
 
-This release is all about making the metamodule as fast and as self-contained as possible. The heavy lifting that used to happen in shell (`find`, one `sh` per batch, `xargs`, `rule-paths.sh`) now lives inside `nm`. Module load, unload and listing are a single native pass, whiteouts / opaque dirs / `.replace` / `.remove` are resolved by the binary, and the WebUI reads everything through that same listing. The module list is now up to 100x faster and boot injection no longer spawns a shell per file.
+This release is a big one across the whole stack: kernel, userspace, module scripts, and WebUI!
 
-The kernel also got another hot-path and lifetime pass. The wire protocol is still v23, so there are no ABI changes: the new module works with the 2.3.0 driver and vice versa. Still, there are enough kernel fixes here that you should update both together.
+The wire protocol remains compatible (v24), including backward compatibility for older 4 KB payload callers, but this release includes important kernel fixes and loader/script changes, so updating the module and driver together is recommended.
 
 ### Small Changelog:
-> There are too many changes in this version, so this is sort of a summary of most important changes of this release :)
+> There are a lot of changes in this version, so this is a summary of the most important ones.
 
 - kernel/:
-  - Rule path hashes are computed once and reused, and the synthetic virtual-parent rule is now shared instead of allocated and copied per operation. This adds up during boot with thousands of rules.
-  - Revalidation reuses the directory leaf already bound to the inode instead of probing the hash table again, and `nm_child_matches` short-circuits empty names.
-  - Rule validation on add: empty names, `NAME_MAX` overflows, unknown flags, conflicting whiteout/opaque/virtual-dir flags and malformed UID ranges are rejected; trailing slashes are normalized.
-  - `.` and `..` path components are rejected and dot entries are skipped in readdir, so a rule can no longer be created for a name that the actor can never match.
-  - A rule whose backing path resolves to a virtual inode is rejected (#120), preventing loops. Renaming onto a virtual name, and renaming or hardlinking a virtual inode into a directory NoMount manages, are rejected with `-EPERM` (a hardlink into a directory it does not manage, or a `RENAME_EXCHANGE` started from one, is not).
-  - Invalid backing child dentries are dropped during revalidation, so a replaced or removed backing file no longer keeps serving a stale dentry.
-  - Virtual inode size is synced from the backing inode on open and write, so `stat`/`fstat` reports the real size after writes.
-  - Async direct I/O on virtual files is rejected with `-EOPNOTSUPP`, since the proxy don't handle it.
-  - Repeated mmaps no longer dirty the virtual inode `S_PRIVATE` flag (atomic clear), removing a cacheline write from the mmap hot path.
-  - Virtual directory entries now emit their real `d_type` (char, block, fifo, socket, symlink, ...), not just dir/reg, so `ls`, `find` and other readdir consumers see the right type.
-  - File handles now preserve the native `encode_fh` for real inodes, and refuse to encode virtual inodes (`-ESTALE`) instead of handing them to NFS/FUSE/overlay export paths (thanks @1385721 to report this bug).
-  - Superblock hooks are removed on `put_super` before the superblock can be freed, hook/unhook is unified, and fake xattr tables are freed after an RCU grace period. Fixes a class of UAFs on unmount.
-  - Hijacked callbacks fall back to the live `i_op`/`f_op` when the original pointer is being restored, closing a race during rule teardown.
-  - Leaf hash table grew from 64 to 1024 buckets, and the UID exclusion bloom filter from 256 to 1024 bits. Rule control lookups and `nomount_is_uid_blocked` collide far less on devices with many rules
-  - `setup.sh` without arguments now actually follows the newest `v*` tag (fetching tags first) instead of blindly pulling `dev`; an explicit tag or commit still works.
-  - `Kconfig` now `select`s `KEYS`. NoMount genuinely needs the keyring, and kernels built with `CONFIG_KEYS=n` no longer fail to compile.
+  - **Direct backing fast path for read-only files.** Read-only regular files can bypass the proxy backing file open when safe, with expanded native-file support (including read-only ext4/f2fs, tmpfs/ramfs/verity cases) and direct reads for encrypted backings once the key is available. `fsync` and splice-read are served through the shared mapping, `llseek` is delegated to the VFS/generic helpers, and common ioctls can be served without opening the backing file.
+  - **Lookup/revalidate/readdir performance pass.** Reduced hot-path overhead in lookup, revalidate, getattr, open/read/write iterators, and directory iteration: cached backing inode/superblock checks, fewer UID/RCU checks when UID filtering is idle, smaller child-array hashing fast path, cheaper virtual child emission, and skipping the readdir proxy when no child needs filtering.
+  - **VFS correctness and lifecycle fixes.** Unified `nm_dir_node`/`nm_leaf` into `nm_node`, proxied backing directory lookups, resolved virtual backing paths, rejected rename targets before rebind, rebound replaced backing rules, pinned native parents with full paths, validated backing children from pinned dentries, preserved symlink backings, and invalidated stale cached dentries when rules change.
+  - **Stability fixes.** Drained pending node RCU callbacks before unload (fixing rmmod panics on deep trees), skipped dentry invalidation/topology probes under pure virtual parents, avoided aborting rule adds when a parent path cannot be resolved, and others misc fixes.
+  - **Security/compat hardening.** Non-capable UIDs now get `-ENODEV` from key preparse, sysfs nodes are removed at load and restored on unload, salt hash is randomized at boot (`get_random_bytes()` fallback), and statx/backport compatibility was fixed for older kernels (including pre-4.11).
 
 - userspace/:
-  - **New `nm module load <mod_path> [--targets=...]` and `nm module unload <mod_path>`.** The whole module tree is walked in C, in one pass, replacing the old `find | sh rule-paths.sh | xargs` pipeline.
-    - All partitions are auto-detected (`system`, `system_ext`, `vendor`, `odm`, `product`, `apex`, `my_*`, ...), with `--targets` to override the list.
-    - `.replace` with content becomes an opaque rule, `.replace` alone or empty becomes a whiteout, `.remove` becomes a whiteout, character devices become whiteouts, and symlinks are resolved with loop detection.
-    - `trusted.overlay.opaque=y` is honored, and a failed xattr probe simply degrades to "not opaque" instead of aborting the module.
-    - Whiteouted directories skip their whole subtree on load, while unload still walks them to remove every rule underneath.
-    - Reports `nm_load_status` / `nm_unload_status` on stderr so the boot scripts and the WebUI can react.
-  - **New `nm module list --json [--only=a,b]`.** Lists `/data/adb/modules` natively, reads the real name from `module.prop`, the `disable` and `skip_mount` markers, and counts the live rules per module (whiteouts are attributed by virtual path). This is what makes the WebUI listing fast and correct.
-  - Rule batching was reworked into a single bounded pass, flushing pages as they fill. Per-rule errors no longer abort the rest of the batch, and invalid paths/UIDs are reported with an explicit message.
-  - UID and range parsing is overflow-safe and validated; paths are normalized (`//`, `.`/`..`, trailing slashes) before they reach the driver.
-  - `nm --try-lock` internal mode lets the module scripts take a `flock` through the binary, with no dependency on the `flock` utility.
+  - **Multipage key payload batching.** `nm` and the kernel now support multipage rule payloads (up to 1 MB for list/startup and 64 KB batched add/del), cutting round trips for large rule sets while keeping compatibility with older 4 KB payload callers.
+  - **Faster module scanning/loading.** Module load/unload got multiple fast paths: skip redundant partition symlink walks, reuse dir streams for opaque checks, fold overlay-marker detection into the walk, skip tree walks when rules map directly, retry dangling intra-module symlinks, and faster rule payload packing.
+  - **New module/rule CLI conveniences.** Added `nm module load/unload --all` (with `--only`/`--targets`) and `nm rule list --mod=<id|path>` (including JSON output) to filter/list rules by module.
 
 - module/:
-  - **Boot injection is now one `nm module load "$mod_path"` per module.** `rule-paths.sh` and `dump_rules.sh` are gone, along with the `find`/`xargs`/per-file shell forks. Whiteouts, opaque dirs, `.replace`/`.remove` and char devices are all handled by the binary.
-  - **Locks were reworked:** each stage takes a dedicated `.boot.flock` / `.lkm.flock` / `.inject.flock` through `nm --try-lock` (no `flock` binary), and the injection lock is held until the script exits. A killed stage can't leave a stale lock behind because the kernel releases the fd, and `metamount.sh` now aborts cleanly on `SIGINT`/`SIGTERM`.
-  - The installer prefers `ksud insmod` / `apd insmod` when the root manager supports it, falling back to `lkmloader`, with clearer error messages.
-  - `service.sh` logs failures when applying excluded UIDs and the isolated-UID flag instead of swallowing them.
-  - `boot-completed.sh` only clears the boot semaphore (and dumps the rules to logcat when rule dumping is on); the lock files are managed by the flock implementation.
+  - **Bootloop protector false-positive fix.** Unclean boots (power off mid-boot) and charging-only boots no longer trigger safe mode on the first offense. Charging boots are ignored for marker accounting, and the protector now allows a few unclean boots before disabling injection (while still catching real bootloops).
+  - **Android 17 (6.18) KMI selection.** Installer/LKM selection now distinguishes `android17-6.18` `kg5` vs `kg6` builds (using `ksud boot-info current-kmi` when available, with safe fallbacks/guards) to avoid loading the wrong LKM.
+  - **Script improving/cleanup.** Deduped preflight checks, tracked disable reasons (`manual|bootloop|lkm`), improved boot/LKM lock handling and fallback logging, and removed the disable flag when flashing a new module version.
 
 - webui/:
-  - **Module listing is a single `nm module list --json` call.** No shell loop, no `find`, no per-file `sh`, no JSON stitching in JS: module cards, file counts, whiteout/opaque attribution and statuses all come from one native listing. It is up to 100x faster and stays correct with `.replace`/`.remove`, whiteouts and opaque dirs.
-  - Loading and unloading a module from the WebUI is a single `nm module load` / `nm module unload` call, using the exact same walk as boot.
-  - **UI state is read with a single shell command:** UID list, exclusions, safe mode, dump-rules flag and isolated-UID state arrive in one `exec` separated by a marker, instead of one `exec` per value. This makes the webui open more fast.
-  - The app list is cached in `localStorage` with a 5-minute TTL and refreshed in the background. The first paint uses the cache, `pm list packages` runs in parallel for multiple users, and the selector re-renders in place when the refresh lands.
-  - Home stats and module cards are updated from the cached listing; toggling a module no longer re-lists every module.
-  - **Rule-to-module attribution moved into the binary.** The old JS walk over rules, modules and path parents is gone, so listing cost no longer explodes with the number of rules.
-  - Material You seed detection was fixed: it reads the live `--primary`, falls back to `cmd overlay lookup` accent tones, and caches the seed, so theme colors are stable and correct.
-  - Module ids and paths passed to the shell are quoted, closing an injection/whitespace bug.
-  - Removed redundant work from the render paths (cached `scrollTop`, no duplicate lookups), and a missing home cache no longer logs an error.
+  - **M3E UI polish pass.** Refined navigation, switches, buttons, dialogs, FAB, menus/selects, chips, and the app selector sheet with smoother Material 3 Expressive motion (including drag-to-dismiss for the app sheet and cleaner state transitions).
+  - **Pull-to-refresh indicator.** Added a real M3E shape-morph pull-to-refresh indicator with progress scrub/continue behavior and a minimum visible time so quick refreshes are still visible.
+  - **Faster and more reliable behavior.** Avoided redundant tab loads, deferred app scanning until needed, preferred `ksu.pm()` for UID/app scanning with fallbacks, kept tab/list state consistent, and others misc improvements
+  - **Driver-unavailable UX fix.** Driver-dependent UI (modules/exclusions/driver actions) is hidden before first paint when the driver is unavailable, preventing flicker and confusing controls.
+  - **External modules in module list.** Modules that inject rules externally (for example, via `nm` in `service.sh`) now appear in the WebUI with an `External` chip and in-session hot unload/load support (no persistent snapshot).
 
-and a lot of other misc changes :)
+- ci/docs:
+  - Release workflow now handles flat artifact layouts for immutable release publishing.
+  - README updated with refreshed screenshots, module CLI docs, and the Crowdin translation link.
+
+and a lot of other misc fixes and cleanups :)
+
+#### Thanks to everyone who tested, reported, and helped shape this release: @sohan-f, @ZQZCC, @nleloc and the testers in the Telegram group 🫂
+
+**Full Changelog**: https://github.com/maxsteeel/nomount/compare/v2.3.1...v2.4.0
 
 ### Fork fixes (this fork's releases only)
 - module/: with a NoMount LKM running and no `.ko` in the zip for this kernel, the installer keeps the running driver's `.ko`; before, the module had no driver at the next boot and disabled itself.
@@ -80,10 +64,6 @@ Since the previous fork release:
 Notes:
 - The `x86_64` `.ko` files are built against a generic `x86_64_defconfig` kernel tree without the KMI's `Module.symvers`: they carry no symbol versions, are best-effort and are not load-tested. The `arm64` `.ko` files are built against each KMI's own tree.
 - Kernel fixes reach a kernel with NoMount built in (`CONFIG_NOMOUNT=y`) only when that kernel is rebuilt from the new `kernel/src`; this zip updates the loadable `.ko`, `nm`, the scripts and the WebUI, not a built-in driver.
-
-#### Thanks to everyone who kept testing, contributing and reporting through this one: @ZQZCC, @sohan-f, and the testers on the Telegram group 🫂
-
-**Full Changelog**: https://github.com/maxsteeel/nomount/compare/v2.3.0-720...v2.3.1
 
 ### Fork fixes after v2.3.1-868
 - Also in this release: upstream's dev changes after v2.3.1-868. Installing an update clears a safe mode set in the WebUI; without a boot_id or a boot time the bootloop guard uses a fixed value instead of the current time; the rules dump reports a missing driver instead of dumping nothing.
@@ -188,3 +168,12 @@ Notes:
 - A boot whose injection has errors names each module that failed in the kernel log (`nomount: failed loading module <id>`) and says so in the module description: `[⚠️ Injection completed with errors (see dmesg)]`. The description kept the previous boot's text before. The other modules are still injected, and the next boot without errors puts the normal description back.
 - `nm module list` without `--json` prints one line per module (`<id>: <name>, files: <count>` and its state); it printed JSON with or without `--json`. `nm module list --json`, which the WebUI runs, prints the same JSON as before.
 - Also in this release: upstream's WebUI changes up to 3b1ba84. While no NoMount driver answers, the WebUI hides the tabs and controls that need one; each tab loads once while its data is valid and again after a failed load, and a list that recovers from an error keeps its layout. Upstream's module script changes of that range are not taken: the fork keeps its per-module boot loop, its locks and its boot status descriptions.
+
+### Fork fixes after v2.3.1-1116
+- Also in this release: upstream's v2.4.0 changes up to ad478af (the list at the top of this file), except the three below.
+- module/: not taken from upstream: the bootloop guard that lets unfinished boots pass before it acts. In this fork one boot that started NoMount and never completed still turns on Safe Mode, charging boots included. The disable reason file and the shared preflight function are not taken either; the fork keeps its per-module boot loop and its boot status descriptions.
+- kernel/: not taken from upstream: the copy of the SELinux label through `security_inode_getsecctx` and `security_inode_notifysecctx`. No GKI symbol list names these two functions. The label of a redirected file still comes from its backing file, through the xattr handlers.
+- kernel/: not taken from upstream: its directory listing cursor and the listing shortcut for directories that need no filtering; the fork's listing stays.
+- kernel/: `stat` of a redirected file on squashfs or erofs is answered from the virtual file and reports the immutable attribute, as a stock file there does.
+- module/: on android17-6.18 the installer picks the driver of the kernel's KMI generation, kg5 or kg6, and stops when it cannot tell which one the kernel is. The zip has a driver for each.
+- nm: `nm rule list --mod=<id|path>` lists the rules of one module.

@@ -33,3 +33,9 @@ endif
 ifeq ($(shell grep -qE 'static inline void vm_flags_clear[[:punct:]]struct vm_area_struct' $(srctree)/include/linux/mm.h 2>/dev/null && echo 1 || echo 0),1)
 ccflags-y += -DNM_HAS_VM_FLAGS_CLEAR
 endif
+
+# Some downstream kernels remove ->iterate from file_operations while
+# keeping an older LINUX_VERSION_CODE. Detect the field signature directly.
+ifeq ($(shell grep -w iterate $(srctree)/include/linux/fs.h 2>/dev/null | grep -q dir_context && echo 1 || echo 0),1)
+ccflags-y += -DNM_HAS_ITERATE
+endif

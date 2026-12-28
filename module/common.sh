@@ -9,7 +9,7 @@ LOCKER="$MODDIR/bin/nmlock"
 BOOT_SEMAPHORE="$NOMOUNT_DATA/.booting"
 DUMP_RULES_FLAG="$NOMOUNT_DATA/dump_rules"
 PROP_FILE="$MODDIR/module.prop"
-BASE_DESC="A metamodule that replaces OverlayFS/MagicMount with VFS path redirection."
+BASE_DESC="A kernel-level VFS path redirection metamodule for KernelSU and APatch."
 
 klog()      { echo "<6>nomount: $*" > /dev/kmsg; }
 klogwarn()  { echo "<4>nomount: $*" > /dev/kmsg; }

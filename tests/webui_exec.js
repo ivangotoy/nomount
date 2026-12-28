@@ -22,6 +22,8 @@ function exprs(line) {
 const CONST = /^(NM_BIN|MOD_DIR|NM_DATA|NM_STATE_SEP|FILES\.\w+|filter)$/;
 // the whole expression is one shellQuote()/shellNum() call (one level of inner parentheses), not one followed by more
 const SAFE = /^(shellQuote|shellNum)\((?:[^()]|\([^()]*\))*\)$|^\w+\.map\(shellNum\)\.join\(' '\)$/;
+// ruleAddCmd/ruleDelCmd join arguments they quoted one by one: run below with hostile paths
+const RULE_CMD = /^\s*return `\$\{NM_BIN\} rule (add|del) \$\{a\.join\(' '\)\}`;$/;
 let shellLiterals = 0, inShell = false;
 src.split('\n').forEach((line, n) => {
     // a command literal that goes on over more lines: those lines are checked as well
@@ -35,6 +37,7 @@ src.split('\n').forEach((line, n) => {
     if (/^\s*const (NM_BIN|MOD_DIR|NM_DATA|FILES) =/.test(line)) return;
     if (/^\s*const (modPath|skipFile|disableFile) = `/.test(line)) return; // paths, shellQuote()d where used
     shellLiterals++;
+    if (RULE_CMD.test(line)) return;
     for (const e of exprs(line)) {
         if (CONST.test(e) || SAFE.test(e) || /^isChecked \? 'on' : 'off'$/.test(e)) continue;
         fail(`unquoted shell interpolation \${${e}} at line ${n + 1}`);
@@ -65,6 +68,14 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
     await api.removeExclusion(bad, 'x', { remove() {}, style: {} });
     for (const c of cmds) if (c.includes('pwned')) fail(`shell command built from a non-numeric uid: ${c}`);
     cmds.length = 0;
+    const rules = new Function('NM_BIN', [pick(/const shellQuote = .*\n/), extract('ruleUidArgs'), extract('ruleAddCmd'), extract('ruleDelCmd'),
+        'return { ruleAddCmd, ruleDelCmd };'].join('\n'))('printf "%s\\n"');
+    const hostile = { virtual: "/v'; echo pwned; '$(echo pwned)", real: '/r `echo pwned` "x"', uid: 10123, uid_end: 10123, opaque: true };
+    for (const [cmd, want] of [[rules.ruleAddCmd(hostile), ['rule', 'add', '--opaque', '--uid', '10123', hostile.virtual, hostile.real]],
+        [rules.ruleDelCmd(hostile), ['rule', 'del', '--uid', '10123', hostile.virtual]]]) {
+        const got = require('child_process').spawnSync('sh', ['-c', cmd], { encoding: 'utf8' }).stdout;
+        if (got !== want.join('\n') + '\n') fail(`rule command arguments: ${JSON.stringify(got)}`);
+    }
     await api.addExclusion('10123', 'x', 'p');
     if (!cmds.includes('/nm uid add 10123')) fail(`numeric uid not passed through: ${JSON.stringify(cmds)}`);
 
@@ -76,11 +87,11 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         const bin = path.join(tmp, 'bin'), data = path.join(tmp, 'data');
         fs.mkdirSync(bin);
         fs.writeFileSync(path.join(bin, 'base64'), '#!/bin/sh\nprintf half\nexit 1\n', { mode: 0o755 });
-        const writers = new Function('exec', 'activeTheme', 'isMaterial', 'customColor', '_nmSeed', 'nmThemeDirty',
+        const writers = new Function('exec', 'activeTheme', 'isMaterial', 'customColor', 'useExpressivePalette', '_nmSeed', 'nmThemeDirty',
             [pick(/const NM_DATA = .*\n/), pick(/const FILES = .*\n/), pick(/const shellQuote = .*\n/),
              extract('writeExclusionsJson'), extract('syncThemeToDisk'), 'return { writeExclusionsJson, syncThemeToDisk };'].join('\n'));
         const written = [];
-        const w = writers(async (c) => { written.push(c); return { errno: 0 }; }, 'dark', true, '#000000', null, false);
+        const w = writers(async (c) => { written.push(c); return { errno: 0 }; }, 'dark', true, '#000000', true, null, false);
         await w.writeExclusionsJson([{ uid: '10123' }]);
         await w.syncThemeToDisk();
         if (written.length !== 2) fail(`writers built ${written.length} commands`);

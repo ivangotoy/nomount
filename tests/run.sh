@@ -141,7 +141,7 @@ awk '/switch \(payload->cmd\)/,/^    }$/' "$K_SRC" | grep -A1 'default:' | grep 
 # --- driver: needs_proxy_count is bookkeeping only (static check). Upstream's readdir skips the pass-through when it
 # is 0; the fork does not take that skip (it would note no real positions, list hidden entries and end the real phase
 # on a getdents without room). Any reader of it needs the fork's readdir check first: then change this case.
-grep -n 'needs_proxy_count' "$R"/kernel/src/*.c "$R"/kernel/src/*.h | grep -v 'u8 needs_proxy_count;' |
+grep -n 'needs_proxy_count' "$R"/kernel/src/*.c "$R"/kernel/src/*.h | grep -v 'int needs_proxy_count;' |
     grep -vE 'WRITE_ONCE\((node|parent)->needs_proxy_count, (0|(node|parent)->needs_proxy_count [+-] 1)\);' > "$W/proxy-readers"
 grep -q 'needs_proxy_count' "$R/kernel/src/nomount.h" && [ ! -s "$W/proxy-readers" ] && ok "driver: needs_proxy_count is only written, never read" ||
     bad "driver: needs_proxy_count read (needs the readdir check): $(cat "$W/proxy-readers")"
@@ -441,7 +441,7 @@ run_script post-fs-data.sh; run_script metamount.sh; rc1=$?
 unset NM_STUB_NO_DRIVER; : > "$L"
 run_script post-fs-data.sh; run_script metamount.sh; rc2=$?
 if [ "$rc1" -eq 1 ] && [ "$rc2" -eq 0 ] && [ "$(grep '^module' "$L")" = "module load $W/modules/alpha" ] && [ ! -e "$D/disable" ] &&
-   grep -q '^description=A metamodule' "$M/module.prop"; then ok "post-fs-data.sh + metamount.sh: a boot without the driver does not block the next boot's injection"
+   grep -q '^description=A kernel-level VFS' "$M/module.prop"; then ok "post-fs-data.sh + metamount.sh: a boot without the driver does not block the next boot's injection"
 else bad "boot without driver, then with it (rc1=$rc1 rc2=$rc2)"; cat "$W/script.out" "$L"; fi
 unset NOMOUNT_MODULES_DIR
 
@@ -456,7 +456,7 @@ touch "$W/modules/beta/disable" "$W/modules/gamma/skip_mount" "$W/modules/delta/
 sed -i 's/^description=.*/description=[old status] x/' "$M/module.prop"
 run_script metamount.sh; rc=$?
 if [ "$rc" -eq 0 ] && [ "$(grep '^module' "$L")" = "module load $W/modules/alpha" ] &&
-   grep -q '^description=A metamodule' "$M/module.prop"; then ok "metamount.sh: loads enabled modules only, resets description"
+   grep -q '^description=A kernel-level VFS' "$M/module.prop"; then ok "metamount.sh: loads enabled modules only, resets description"
 else bad "metamount.sh (rc=$rc)"; cat "$W/script.out" "$L"; fi
 
 reset_state; export NM_STUB_RC=1
@@ -1176,12 +1176,12 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
         e2e_boot; rc=$?
         grep '^rule ' "$W/drv.log" | sed "s|$ed|E|g" | LC_ALL=C sort > "$W/e2e.got"
         printf '%s\n' 'rule flags=0 /etc/x.conf -> E/alpha/etc/x.conf' 'rule flags=4 /etc/rm -> ' > "$W/e2e.want"
-        [ "$rc" -eq 0 ] && cmp -s "$W/e2e.got" "$W/e2e.want" && grep -q '^nm_load_status=0$' "$W/e2e.out" && grep -q '^description=A metamodule' "$em/module.prop" &&
+        [ "$rc" -eq 0 ] && cmp -s "$W/e2e.got" "$W/e2e.want" && grep -q '^nm_load_status=0$' "$W/e2e.out" && grep -q '^description=A kernel-level VFS' "$em/module.prop" &&
             ok "metamount.sh + nm: a boot injects the enabled module's rules, skips the disabled and skip_mount ones" ||
             bad "metamount.sh + nm boot (rc=$rc): $(diff "$W/e2e.want" "$W/e2e.got") $(cat "$W/e2e.out")"
         NM_FAKE_ADD_ERRNO=22 e2e_boot; rc=$?
         [ "$rc" -eq 1 ] && grep -q '^nm_load_status=1$' "$W/e2e.out" && grep -q '^<3>nomount: failed loading module alpha$' "$W/e2e.kmsg" &&
-            grep -qxF 'description=[⚠️ Injection completed with errors (see dmesg)] \nA metamodule that replaces OverlayFS/MagicMount with VFS path redirection.' "$em/module.prop" &&
+            grep -qxF 'description=[⚠️ Injection completed with errors (see dmesg)] \nA kernel-level VFS path redirection metamodule for KernelSU and APatch.' "$em/module.prop" &&
             ok "metamount.sh + nm: a rule the driver refuses fails the boot's injection: the kernel log names the module, the description says so" ||
             bad "metamount.sh + nm refused rule (rc=$rc): $(grep '^description=' "$em/module.prop") $(cat "$W/e2e.kmsg" "$W/e2e.out")"
         # the injection waits for the lock another boot script (or the WebUI) holds: an nm --try-lock holder keeps
