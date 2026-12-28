@@ -1082,26 +1082,35 @@ function ruleDelCmd(r) {
 async function getExternalRules(modId) {
     const { errno, stdout, stderr } = await exec(`${NM_BIN} rule list --json --mod=${shellQuote(modId)}`);
     if (errno) throw new Error(stderr || 'Failed to read module rules');
-    return JSON.parse(stdout);
+    const modPath = `${MOD_DIR}/${modId}`;
+    // an nm without --mod lists every rule; the driver ends the path of a replaced file with " (deleted)"
+    return JSON.parse(stdout).filter(r => r.real).map(r => ({ ...r, real: r.real.replace(/ \(deleted\)$/, '') }))
+        .filter(r => `${r.real}/`.startsWith(`${modPath}/`));
 }
 
 async function unloadExternalModule(modId) {
     const rules = await getExternalRules(modId);
     if (!rules.length) throw new Error('No active rules found for this module');
-    externalSnapshots.set(modId, rules);
+    // by its del command, so a rule is in it once; what an unload that failed half way removed stays in it
+    const saved = externalSnapshots.get(modId) || new Map();
     for (const r of rules) {
         const { errno, stderr } = await exec(ruleDelCmd(r));
         if (errno) throw new Error(stderr || `Failed to remove rule: ${r.virtual}`);
+        externalSnapshots.set(modId, saved.set(ruleDelCmd(r), r));
     }
 }
 
 async function loadExternalModule(modId) {
     const rules = externalSnapshots.get(modId);
-    if (!rules || !rules.length) throw new Error('No saved rules for this module (reload lost the snapshot)');
-    for (const r of rules) {
+    if (!rules) throw new Error('No saved rules for this module (reload lost the snapshot)');
+    const { errno: safeMode } = await exec(`[ ! -f ${FILES.disable} ]`);
+    if (safeMode) throw new Error('Safe Mode is on');
+    for (const [key, r] of rules) {
         const { errno, stderr } = await exec(ruleAddCmd(r));
         if (errno) throw new Error(stderr || `Failed to add rule: ${r.virtual}`);
+        rules.delete(key);
     }
+    externalSnapshots.delete(modId);
 }
 
 async function loadModule(modId) {
@@ -1754,7 +1763,7 @@ function initOptionsUI() {
         };
 
         const initAdvancedPicker = () => {
-            const { h, s, l } = hexToHSL(customColor);
+            let { h, s, l } = hexToHSL(customColor);
             const hInp = document.getElementById('adv-slider-h'),
                   sInp = document.getElementById('adv-slider-s');
             const preview = document.getElementById('adv-color-preview');
@@ -1791,6 +1800,7 @@ function initOptionsUI() {
                         const newHsl = hexToHSL(parsedHex);
                         hInp.value = newHsl.h;
                         sInp.value = newHsl.s;
+                        l = newHsl.l;
                         preview.style.backgroundColor = parsedHex;
                         customColor = parsedHex;
                         applyAppearance();

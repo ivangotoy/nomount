@@ -360,6 +360,92 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         } catch (e) { fail(`readThemePrimary: ${e.message}`); }
     }
 
+    // hot action of external modules, against an nm in memory: del and add change its rules, failOn fails one command
+    {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nm-webui-')), disable = path.join(root, 'disable');
+        const A = '/data/adb/modules/alpha', B = '/data/adb/modules/beta';
+        const rule = (n, real, more) => ({ virtual: `/system/${n}`, real, ...more });
+        const hot = (rules) => {
+            const nm = { rules, failOn: null };
+            const names = ['shellQuote', 'ruleUidArgs', 'ruleAddCmd', 'ruleDelCmd', 'getExternalRules', 'unloadExternalModule', 'loadExternalModule'];
+            const fns = new Function('exec', 'NM_BIN', 'MOD_DIR', 'FILES', [pick(/const shellQuote = .*\n/), pick(/const externalSnapshots = .*\n/),
+                ...names.slice(1).map((n) => extract(n)), `return { ${names.join(', ')} };`].join('\n'))(async (c) => {
+                if (!c.startsWith('/nm ')) return { errno: spawnSync('sh', ['-c', c]).status, stdout: '', stderr: '' };
+                if (nm.failOn && nm.failOn(c)) return { errno: 1, stdout: '', stderr: 'nm failed' };
+                if (c.startsWith('/nm rule list ')) return { errno: 0, stdout: JSON.stringify(nm.rules), stderr: '' };
+                if (c.startsWith('/nm rule del ')) nm.rules = nm.rules.filter((r) => fns.ruleDelCmd(r) !== c);
+                else nm.rules = nm.rules.concat(nm.all.find((r) => fns.ruleAddCmd(r) === c) || { added: c });
+                return { errno: 0, stdout: '', stderr: '' };
+            }, '/nm', '/data/adb/modules', { disable });
+            nm.all = rules;
+            nm.try = async (name) => { try { await fns[name]('alpha'); return ''; } catch (e) { return e.message || 'error'; } };
+            nm.list = () => nm.rules.map((r) => r.added || `${r.virtual}${r.uid ? `@${r.uid}` : ''}`).sort().join(' ');
+            return nm;
+        };
+        try {
+            // an nm that does not know --mod lists every rule: only those of the module go
+            let nm = hot([rule('a', `${A}/a`), rule('b', `${B}/b`), rule('c', `${A}2/c`), { virtual: '/system/w', whiteout: true }, { virtual: '/system/d', virtual_dir: true }]);
+            let err = await nm.try('unloadExternalModule');
+            if (err || nm.list() !== '/system/b /system/c /system/d /system/w') fail(`external unload, foreign rules: left ${nm.list()} (${err})`);
+            // a module directory that is a symlink: nm lists the rules by the resolved path, the unload refuses with a message
+            nm = hot([rule('b', `${B}/b`)]);
+            err = await nm.try('unloadExternalModule');
+            if (!err || nm.list() !== '/system/b') fail(`external unload, symlinked module directory: left ${nm.list()} (${err})`);
+
+            // Safe Mode: a load is refused with a message and adds nothing; without the file it adds the rules
+            nm = hot([rule('a', `${A}/a`)]);
+            await nm.try('unloadExternalModule');
+            fs.writeFileSync(disable, '');
+            err = await nm.try('loadExternalModule');
+            if (!err || nm.list()) fail(`external load, Safe Mode on: added ${nm.list()} (${err})`);
+            fs.rmSync(disable);
+            err = await nm.try('loadExternalModule');
+            if (err || nm.list() !== '/system/a') fail(`external load, Safe Mode off again: rules ${nm.list()} (${err})`);
+
+            // an unload that fails half way and is tried again, then a load that does the same: every rule is back, once
+            const three = [rule('a', `${A}/a`), rule('b', `${A}/b`, { uid: 10123, uid_end: 10123 }), rule('b', `${A}/b2`, { uid: 10456, uid_end: 10456 })];
+            const all = '/system/a /system/b@10123 /system/b@10456';
+            nm = hot(three);
+            nm.failOn = (c) => c.startsWith('/nm rule del ') && c.includes('10123');
+            if (!await nm.try('unloadExternalModule')) fail('external unload, half way: the failure is not reported');
+            nm.failOn = null;
+            await nm.try('unloadExternalModule');
+            nm.failOn = (c) => c.startsWith('/nm rule add ') && c.includes('10123');
+            await nm.try('loadExternalModule');
+            nm.failOn = null;
+            await nm.try('loadExternalModule');
+            if (nm.list() !== all) fail(`external unload, half way and again: load restored ${nm.list()}, want ${all}`);
+            // a rule that was loaded again has left the snapshot: gone since, it does not come back with the next load
+            nm.rules = nm.rules.slice(1);
+            const left = nm.list();
+            await nm.try('unloadExternalModule');
+            await nm.try('loadExternalModule');
+            if (nm.list() !== left) fail(`external snapshot after a load: next load restored ${nm.list()}, want ${left}`);
+
+            // a replaced backing file is listed with " (deleted)": the load adds the path of the file that is there now
+            nm = hot([rule('a', `${A}/a (deleted)`)]);
+            await nm.try('unloadExternalModule');
+            await nm.try('loadExternalModule');
+            if (nm.list() !== `/nm rule add '/system/a' '${A}/a'`) fail(`external snapshot, replaced backing file: ${nm.list()}`);
+        } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    }
+
+    // colour picker: a typed colour sets the lightness the sliders use
+    {
+        const els = {}, elem = () => ({ style: {}, classList: { add() {}, remove() {} }, closest: () => null, replaceChildren() {}, appendChild() {} });
+        const doc = { createElement: elem, querySelector: (q) => (q === '#setting-material input' ? els.mat ||= elem() : null),
+            getElementById: (id) => (/color|adv/.test(id) ? els[id] ||= elem() : null) };
+        const picked = new Function('document', 'localStorage', 'applyAppearance', 'renderThemePicker', 'nmPush', 'nmDialogClosers', 'FILES',
+            "let optionsInitialized, isMaterial = false, useExpressivePalette = true, customColor = '#ff0000';\n" + extract('hexToHSL') + '\n' +
+            pick(/const hslToHex = [\s\S]*?\n};\n/) + extract('initOptionsUI') + '\ninitOptionsUI();\nreturn () => customColor;')(
+            doc, { setItem() {} }, () => {}, () => {}, () => {}, {}, {});
+        els['btn-adv-color-open'].onclick();
+        els['adv-hex-input'].oninput({ target: { value: '800000' } });
+        els['adv-slider-h'].value = 120;
+        els['adv-slider-h'].oninput();
+        if (picked() !== '#008000') fail(`colour picker, #800000 typed and hue moved to 120: ${picked()}, want #008000`);
+    }
+
     // the start-up locale: a saved choice is used as saved (ar-dz included), else the browser language
     const lm = src.match(/await setAppLocale\((.+), false\);/);
     if (!lm) fail('start-up setAppLocale call not found');
