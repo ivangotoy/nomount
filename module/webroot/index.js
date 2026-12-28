@@ -171,6 +171,9 @@ const shellNum = (v) => { const s = String(v).trim(); if (!/^\d+$/.test(s)) thro
 // a uid as the kernel lists it (no leading zeros); canonicalUid is null for what nm refuses (not digits, above 4294967295)
 const uidKey = (v) => String(v).trim().replace(/^0+(?=\d)/, '');
 const canonicalUid = (v) => { const s = uidKey(v); return /^\d{1,10}$/.test(s) && Number(s) <= 4294967295 ? s : null; };
+const uidUser = (uid) => String(Math.floor(Number(uid) / 100000));
+// apps can share a uid: a mark in the picker belongs to one package of one user
+const appKey = (uid, pkg) => `${uidUser(uid)} ${pkg}`;
 const APP_ICON_FALLBACK = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iIzgwODA4MCI+PHBhdGggZD0iTTEyIDJDNi40OCAyIDIgNi40OCAyIDEyczQuNDggMTAgMTAgMTAgMTAtNC40OCAxMC0xMFMxNy41MiAyIDEyIDJ6bTAgMThjLTQuNDEgMC04LTMuNTktOC04czMuNTktOCA4LTggOCAzLjU5IDggOC0zLjU5IDgtOCA4eiIvPjwvc3ZnPg==";
 const viewLoadState = { 'view-home': false, 'view-modules': false, 'view-exclusions': false, 'view-options': false };
 
@@ -1174,7 +1177,8 @@ function buildExclusionCard(uid, app) {
             el('img', { class: 'app-icon-img', src: `ksu://icon/${pkg}` }),
             el('div', { class: 'setting-text' },
                 el('h3', {}, label, userId !== 0 ? [' ', el('span', { class: 'system-chip' }, `User ${userId}`)] : null),
-                el('p', {}, pkg)
+                el('p', {}, pkg),
+                label === `UID: ${uid}` ? null : el('div', { class: 'uid-label' }, `UID: ${uid}`)
             )
         ),
         el('md-icon-button', { class: 'btn-delete', 'aria-label': 'Remove exclusion' }, deleteIcon)
@@ -1244,12 +1248,15 @@ async function loadExclusions() {
 
 // uses pm to resolve app UID
 async function getRealUidEntries() {
-    // entries: packageName -> [{ uid, userId }, ...]
-    const entries = new Map();
-
     const { stdout: usersOut } = await exec('pm list users 2>/dev/null');
     let userIds = [...usersOut.matchAll(/UserInfo\{(\d+):/g)].map(m => m[1]);
     if (userIds.length === 0) userIds = ['0'];
+    return getUidEntriesOf(userIds);
+}
+
+async function getUidEntriesOf(userIds) {
+    // entries: packageName -> [{ uid, userId }, ...]
+    const entries = new Map();
 
     const results = await Promise.all(userIds.map(userId =>
         exec(`pm list packages -U --user ${shellNum(userId)} 2>/dev/null`)));
@@ -1264,6 +1271,16 @@ async function getRealUidEntries() {
         }
     });
     return entries;
+}
+
+// a reinstall gives an app a new uid, and the stored list and that of the manager may still have the old one:
+// pm is asked when the app is added, the listed uid stays if it does not know the app
+async function withCurrentUids(apps) {
+    const entries = await getUidEntriesOf([...new Set(apps.map(app => uidUser(app.uid)))]);
+    return apps.map(app => {
+        const current = entries.get(app.pkg)?.find(e => e.userId === uidUser(app.uid));
+        return { ...app, uid: uidKey(current ? current.uid : app.uid) };
+    });
 }
 
 const NM_APPS_CACHE_TTL = 300000;
@@ -1526,7 +1543,7 @@ async function openAppSelector() {
     await delay(0);
     try {
         await ensureAppsCache();
-        renderFilteredApps('');
+        renderFilteredApps(searchInput.value);
         bindHandlers();
     } catch (e) { 
         renderTextState(container, 'error-message', `${translate('load_failed') || 'Failed'}`); 
@@ -1578,7 +1595,7 @@ function renderNextAppBatch() {
             app.isClone ? el('span', { class: 'system-chip' }, `User ${app.userId}`) : null
         );
         frag.appendChild(el('div', {
-            class: `app-item segment-card${selectedAppsMap.has(app.uid) ? ' selected' : ''}`,
+            class: `app-item segment-card${selectedAppsMap.has(appKey(app.uid, app.packageName)) ? ' selected' : ''}`,
             dataset: { uid: String(app.uid), label: app.appLabel, pkg: app.packageName },
         },
             el('img', { class: 'app-icon-img', src: `ksu://icon/${app.packageName}`, loading: 'lazy', decoding: 'async', fetchpriority: 'low' }),
@@ -1607,6 +1624,8 @@ async function removeExclusion(uid, name, domItem) {
         const listContainer = document.getElementById('exclusions-list');
         if (listContainer.children.length === 0)
             renderEmptyState(listContainer, '(._.)', translate('no_exclusions_yet'));
+        // an add that finished meanwhile may have drawn the list with this uid again
+        await loadExclusions();
     } catch {
         showToast(translate('error_unblocking'));
         domItem.style.opacity = '1';
@@ -1614,26 +1633,39 @@ async function removeExclusion(uid, name, domItem) {
     }
 }
 
+// nm also exits 1 for a uid that is excluded already: after a failure the list of the driver tells
+async function blockUids(uids) {
+    const { errno } = await exec(`${NM_BIN} uid add ${uids.map(shellNum).join(' ')}`);
+    if (errno === 0) return true;
+    const { stdout } = await exec(`${NM_BIN} uid list`);
+    try {
+        const listed = JSON.parse(stdout).map(String);
+        return uids.every(uid => listed.includes(uid));
+    } catch { return false; }
+}
+
 async function addExclusion(uid, label, pkg) {
-    const uidStr = canonicalUid(uid);
+    let uidStr = canonicalUid(uid);
     if (!uidStr) return showToast(translate('error_blocking'));
 
     try {
-        const { alreadySaved, blockResult } = await withExclusionList(async () => {
+        const { alreadySaved, blocked } = await withExclusionList(async () => {
             const currentData = await readExclusionsJson();
+            // a uid typed by hand has no package
+            if (pkg !== 'System/Manual') [{ uid: uidStr }] = await withCurrentUids([{ uid: uidStr, pkg }]);
             const alreadySaved = currentData.some(app => uidKey(app.uid) === uidStr);
-            const blockResult = await exec(`${NM_BIN} uid add ${shellNum(uidStr)}`);
+            const blocked = await blockUids([uidStr]);
             if (!alreadySaved) {
                 currentData.push({ uid: uidStr, label: label, pkg: pkg });
                 const persistResult = await writeExclusionsJson(currentData);
                 if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to save exclusion metadata');
             }
-            return { alreadySaved, blockResult };
+            return { alreadySaved, blocked };
         });
 
-        if (alreadySaved) showToast(translate('blocked_already'));
-        else if (blockResult.errno !== 0) showToast(translate('blocked_saved'));
-        else showToast(translate('blocked', { name: label }));
+        if (!blocked) showToast(translate('blocked_saved'));
+        else if (alreadySaved) showToast(translate('blocked_already'));
+        else showToast(translate('blocked', { name: label === `UID: ${uidStr}` ? label : `${label} (UID: ${uidStr})` }));
     } catch { showToast(translate('error_blocking')); }
 
     await loadExclusions();
@@ -2392,13 +2424,14 @@ function initDelegationAndAttach() {
     };
 
     const toggleAppSelection = (item) => {
-        const uid = item.dataset.uid;
-        if (selectedAppsMap.has(uid)) {
-            selectedAppsMap.delete(uid);
+        const { uid, label, pkg } = item.dataset;
+        const key = appKey(uid, pkg);
+        if (selectedAppsMap.has(key)) {
+            selectedAppsMap.delete(key);
             item.classList.remove('selected');
             if (selectedAppsMap.size === 0) exitMultiSelectMode();
         } else {
-            selectedAppsMap.set(uid, { uid, label: item.dataset.label, pkg: item.dataset.pkg });
+            selectedAppsMap.set(key, { uid, label, pkg });
             item.classList.add('selected');
         }
     };
@@ -2450,20 +2483,20 @@ function initDelegationAndAttach() {
             closeAppSelector();
             if (appsToSave.size > 0) {
                 try {
-                    const blockResult = await withExclusionList(async () => {
+                    const blocked = await withExclusionList(async () => {
                         const currentData = await readExclusionsJson();
                         const existingUids = new Set(currentData.map(a => uidKey(a.uid)));
-                        let uidsBash = [];
-                        appsToSave.forEach((app, uid) => {
-                            if (!existingUids.has(uid)) currentData.push(app);
-                            uidsBash.push(uid);
-                        });
+                        const uidsBash = new Set();
+                        for (const app of await withCurrentUids([...appsToSave.values()])) {
+                            if (!existingUids.has(app.uid) && !uidsBash.has(app.uid)) currentData.push(app);
+                            uidsBash.add(app.uid);
+                        }
 
                         const persistResult = await writeExclusionsJson(currentData);
                         if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to save exclusion metadata');
-                        return await exec(`${NM_BIN} uid add ${uidsBash.map(shellNum).join(' ')}`);
+                        return await blockUids([...uidsBash]);
                     });
-                    showToast(blockResult.errno !== 0 ? translate('blocked_saved') : `${appsToSave.size} apps added`);
+                    showToast(!blocked ? translate('blocked_saved') : `${appsToSave.size} apps added`);
                 } catch { showToast(translate('error_blocking') || 'Error'); }
                 await loadExclusions();
             }
