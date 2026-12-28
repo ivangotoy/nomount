@@ -63,8 +63,8 @@ int main(int argc, char **argv) {
                 }
             }
             else if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "json") == 0) { args.is_json = 1; }
-            else if (!strncmp(argv[i], "--mod=", 6)) { args.rule_mod = argv[i] + 6; }
-            else if (strcmp(argv[i], "--mod") == 0) { if (i + 1 < argc) args.rule_mod = argv[++i]; }
+            else if (args.action == ACTION_RULE_LIST && !strncmp(argv[i], "--mod=", 6)) { args.rule_mod = argv[i] + 6; }
+            else if (args.action == ACTION_RULE_LIST && strcmp(argv[i], "--mod") == 0) { if (i + 1 < argc) args.rule_mod = argv[++i]; }
             else if (strcmp(argv[i], "--whiteout") == 0) { args.is_whiteout = 1; }
             else if (strcmp(argv[i], "--opaque") == 0) { args.is_opaque = 1; }
             else if (!strncmp(argv[i], "--", 2) && (args.action == ACTION_RULE_ADD || args.action == ACTION_RULE_DEL)) {
@@ -191,7 +191,7 @@ int main(int argc, char **argv) {
                 const char *mp = args.rule_mod;
                 if (!strchr(mp, '/')) {
                     if (nm_path_join(mod_path_buf, sizeof(mod_path_buf), "/data/adb/modules", mp) != 0) {
-                        print_literal("nm: invalid module name\n");
+                        print_err_literal("nm: invalid module name\n");
                         exit_code = 1;
                         goto do_exit;
                     }

@@ -121,7 +121,8 @@ load_ko_for_kernel() {
     fi
   fi
 
-  for mod in "$MODPATH"/lkm/nomount*-${kver}${kmi_suffix}${arch_sfx}.ko; do
+  # shipped drivers of the generation (unknown: of each one), then one without a generation in its name (kernel/README.md)
+  for mod in "$MODPATH"/lkm/nomount*-${kver}${kmi_suffix:--kg[56]}${arch_sfx}.ko "$MODPATH"/lkm/nomount*-${kver}${arch_sfx}.ko; do
     [ -f "$mod" ] || continue
     [ "$mod" = "$exact" ] && continue
     found=1
@@ -144,21 +145,10 @@ ARCH_SFX=""
 [ "$ARCH_BIN" = "x86_64" ] && ARCH_SFX="-x86_64"
 KMI_SUFFIX=""
 
-if [ "$KVER" = "6.18" ] && [ "$AKVER" = "android17" ]; then
+if [ "$KVER" = "6.18" ]; then
   KMI_GEN=$(detect_android17_6_18_kmi) || KMI_GEN=""
   if [ -n "$KMI_GEN" ]; then
     KMI_SUFFIX="-kg${KMI_GEN}"
-  else
-    ui_print " "
-    ui_print "***************************************************"
-    ui_print "* [!] android17-6.18 KMI generation unknown        *"
-    ui_print "***************************************************"
-    ui_print "* Could not determine KMI generation (kg5/kg6).    *"
-    ui_print "* Refusing to load a potentially incompatible LKM  *"
-    ui_print "* to avoid bootloop.                               *"
-    ui_print "***************************************************"
-    ui_print " "
-    abort "! Unknown android17-6.18 KMI generation"
   fi
 fi
 
@@ -192,6 +182,20 @@ if [ "$API_RESPONDS" = true ]; then
   else
     BUILTIN=true
   fi
+fi
+
+# android17-6.18 of an unknown generation: refuse only where a driver file is needed
+if [ "$BUILTIN" = false ] && [ "$KVER" = "6.18" ] && [ "$AKVER" = "android17" ] && [ -z "$KMI_SUFFIX" ]; then
+  ui_print " "
+  ui_print "***************************************************"
+  ui_print "* [!] android17-6.18 KMI generation unknown        *"
+  ui_print "***************************************************"
+  ui_print "* Could not determine KMI generation (kg5/kg6).    *"
+  ui_print "* Refusing to load a potentially incompatible LKM  *"
+  ui_print "* to avoid bootloop.                               *"
+  ui_print "***************************************************"
+  ui_print " "
+  abort "! Unknown android17-6.18 KMI generation"
 fi
 
 if [ "$BUILTIN" = true ]; then
@@ -302,9 +306,9 @@ if [ "$NM_CURRENT_VER" -lt "$NM_REQUIRED_VER" ]; then
     abort "! Built-in driver v${NM_CURRENT_VER} incompatible (v${NM_REQUIRED_VER} required)"
   elif [ "$STAGED_FOR_REBOOT" = true ]; then
     ui_print "  [!] Current driver: v${NM_CURRENT_VER}; this module requires v${NM_REQUIRED_VER}+"
-    ui_print "  [!] A v${NM_REQUIRED_VER} driver is staged for the next boot."
+    ui_print "  [!] A newer driver is staged for the next boot."
     ui_print "  [!] Do NOT use 'nm rule' or 'nm uid' until you reboot:"
-    ui_print "      the v${NM_REQUIRED_VER} CLI cannot talk to the v${NM_CURRENT_VER} driver."
+    ui_print "      the new CLI cannot talk to the v${NM_CURRENT_VER} driver."
   else
     ui_print " "
     ui_print "***************************************************"

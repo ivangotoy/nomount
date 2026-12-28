@@ -530,6 +530,7 @@ case $1 in
         if [ -n "${KSUD_OK:-}" ]; then case $2 in *"$KSUD_OK"*) touch "$NM_STUB_LOG.loaded"; exit 0 ;; esac; fi
         [ -n "${KSUD_EXISTS:-}" ] && { echo "insmod: File exists"; exit 1; }
         echo "insmod: Invalid module format"; exit 1 ;;
+    boot-info) [ -n "${KSUD_KMI:-}" ] && { echo "$KSUD_KMI"; exit 0; } ;;
 esac
 exit 1
 EOF2
@@ -537,9 +538,9 @@ printf '#!/bin/sh\n[ "$1" = -r ] && echo "${UNAME_R:-6.6.50-android15-8-g0000000
 chmod +x "$K/ksud" "$K/uname"
 inst() {
     I="$W/inst"; O="$W/old"; rm -rf "$I" "$W/root-bin"; mkdir -p "$I/bin" "$I/lkm"
-    cp "$M/bin/nm" "$I/bin/nm-arm64"; cp "$M/lkm/lkmloader" "$I/bin/lkmloader-arm64"; cp "$R/module/common.sh" "$I/"
-    echo NEW > "$I/lkm/${INST_KO:-nomount-android15-6.6.ko}"
-    PATH="$K:$PATH" MODPATH="$I" ARCH=arm64 KSU=true NOMOUNT_OLD_MODPATH="$O" NOMOUNT_PROC_MODULES="$W/proc-modules" \
+    cp "$M/bin/nm" "$I/bin/nm-${INST_ARCH:-arm64}"; cp "$M/lkm/lkmloader" "$I/bin/lkmloader-${INST_ARCH:-arm64}"; cp "$R/module/common.sh" "$I/"
+    for ko in ${INST_KO:-nomount-android15-6.6.ko}; do echo NEW > "$I/lkm/$ko"; done
+    PATH="$K:$PATH" MODPATH="$I" ARCH=${INST_ARCH:-arm64} KSU=true NOMOUNT_OLD_MODPATH="$O" NOMOUNT_PROC_MODULES="$W/proc-modules" \
         NOMOUNT_ROOT_BIN_DIR="$W/root-bin" sh -c 'ui_print() { echo "$*"; }; set_perm() { :; }; abort() { echo "ABORT: $*"; exit 1; }; . "$1"' \
         sh "$R/module/customize.sh" > "$W/inst.out" 2>&1
 }
@@ -565,7 +566,8 @@ if [ "$rc" -ne 0 ] && grep -qxF 'ABORT: ! Built-in driver v21 incompatible (v22 
 else bad "customize.sh built-in driver v21 (rc=$rc)"; cat "$W/inst.out"; fi
 reset_state; old_module OLD; echo 'nomount 65536 0 - Live 0x0' > "$W/proc-modules"; export NM_STUB_VER=21 KSUD_EXISTS=1
 inst; rc=$?; unset NM_STUB_VER KSUD_EXISTS
-if [ "$rc" -eq 0 ] && grep -qF '[!] Current driver: v21; this module requires v22+' "$W/inst.out" && grep -qF 'A v22 driver is staged for the next boot.' "$W/inst.out" &&
+if [ "$rc" -eq 0 ] && grep -qF '[!] Current driver: v21; this module requires v22+' "$W/inst.out" && grep -qF 'A newer driver is staged for the next boot.' "$W/inst.out" &&
+   grep -qF 'the new CLI cannot talk to the v21 driver.' "$W/inst.out" &&
    ! grep -q '^ABORT' "$W/inst.out" && [ "$(cat "$I/lkm/nomount.ko")" = NEW ]; then
     ok "customize.sh: a running driver older than v22 with the new ko staged: install goes on with a warning"
 else bad "customize.sh running driver v21, new ko staged (rc=$rc)"; cat "$W/inst.out"; fi
@@ -692,6 +694,34 @@ done
 kmis=$(grep -c 'nomount-lkm.sh android' "$R/.forgejo/workflows/module-release.yml")
 grep -q "wc -l)\" -eq $((kmis * 2)) \]" "$C" && ok "module-ci.conf expects the $((kmis * 2)) drivers of the $kmis kernel module steps" ||
     bad "module-ci.conf does not expect $((kmis * 2)) drivers ($kmis kernel module steps, two arches)"
+# an android17-6.18 kernel of an unknown generation: refused where a driver file is needed, not with NoMount built in
+reset_state; old_module OLD; : > "$W/proc-modules"
+UNAME_R=6.18.50-android17-g0 INST_KO=nomount-android17-6.18-kg5.ko inst; rc=$?
+if [ "$rc" -eq 0 ] && grep -q 'built into the kernel' "$W/inst.out" && ! grep -q insmod "$L"; then ok "customize.sh: NoMount built in, unknown KMI generation -> installed"
+else bad "customize.sh built-in, unknown KMI generation (rc=$rc)"; cat "$W/inst.out"; fi
+for nodrv in "" 1; do
+    reset_state; old_module OLD; : > "$W/proc-modules"
+    [ -n "$nodrv" ] || echo 'nomount 65536 0 - Live 0x0' > "$W/proc-modules"
+    UNAME_R=6.18.50-android17-g0 INST_KO=nomount-android17-6.18-kg5.ko NM_STUB_NO_DRIVER=$nodrv KSUD_OK=.ko inst; rc=$?
+    if [ "$rc" -ne 0 ] && grep -qxF 'ABORT: ! Unknown android17-6.18 KMI generation' "$W/inst.out" && ! grep -q insmod "$L"; then
+        ok "customize.sh: ${nodrv:+no }running driver, unknown KMI generation -> refused, nothing loaded"
+    else bad "customize.sh ${nodrv:+no }running driver, unknown KMI generation (rc=$rc)"; cat "$W/inst.out"; fi
+done
+# which drivers are tried on 6.18, in this order, the last one loads: <uname -r>|<ksud's KMI>|<arch>|<drivers>. A name
+# without android17 gets the generation the same way (unknown: both); a self-built driver without -kgN comes last
+kg5=nomount-android17-6.18-kg5 kg6=nomount-android17-6.18-kg6
+for c in "6.18.32-custom||arm64|$kg5.ko" "6.18.65-custom||arm64|$kg6.ko" "6.18.32-custom|android17-6.18-kg6|arm64|$kg6.ko" \
+    "6.18.50-custom||arm64|$kg5.ko $kg6.ko" "6.18.50-custom||x86_64|$kg5-x86_64.ko $kg6-x86_64.ko" "6.18.50-custom||arm64|$kg5.ko $kg6.ko nomount-6.18.ko" \
+    "6.18.32-android17-5-g0||arm64|$kg5.ko nomount-6.18.ko" "6.18.65-android17-6-g0||arm64|$kg6.ko nomount-android17-6.18.ko" \
+    "6.18.32-android17-5-g0||x86_64|$kg5-x86_64.ko nomount-6.18-x86_64.ko"; do
+    want=${c##*|}; c=${c%|*}; arch=${c##*|}; c=${c%|*}; own=${want##* }
+    case $own in *-kg*) own= ;; esac
+    reset_state; old_module OLD; : > "$W/proc-modules"
+    UNAME_R=${c%|*} KSUD_KMI=${c#*|} INST_ARCH=$arch INST_KO="$kg5.ko $kg6.ko $kg5-x86_64.ko $kg6-x86_64.ko $own" NM_STUB_NO_DRIVER=1 KSUD_OK=${want##* } inst; rc=$?
+    got=$(sed -n 's/^ *\[\*\] Trying[^:]*: //p' "$W/inst.out" | tr '\n' ' ')
+    if [ "$rc" -eq 0 ] && [ "$got" = "$want " ] && [ "$(cat "$I/lkm/nomount.ko")" = NEW ]; then ok "customize.sh: $c $arch tries $want"
+    else bad "customize.sh on $c $arch (rc=$rc) tried: $got, want: $want"; cat "$W/inst.out"; fi
+done
 
 reset_state; old_module OLD; : > "$W/proc-modules"; echo stale > "$D/nomount-fallback.ko"
 NM_STUB_NO_DRIVER=1 KSUD_OK=nomount-android15-6.6.ko inst; rc=$?
@@ -900,6 +930,19 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main 
         [ "$rc" -eq 1 ] && [ ! -s "$W/drv.log" ] && grep -q 'unknown option' "$W/nm.stderr" && ok "nm rule $a --whiteot: unknown option refused, nothing sent" ||
             bad "nm rule $a --whiteot (rc=$rc) sent: $(cat "$W/drv.log") stderr: $(cat "$W/nm.stderr")"
     done
+    # --mod belongs to rule list alone: add and del refuse it as any other unknown option
+    for a in "add --mod=x /a /b" "add --mod x /a /b" "del --mod=x /a" "del --mod x /a"; do
+        # shellcheck disable=SC2086
+        nm_split rule $a; rc=$?
+        [ "$rc" -eq 1 ] && [ ! -s "$W/drv.log" ] && grep -q 'unknown option' "$W/nm.stderr" && ok "nm rule $a: unknown option refused, nothing sent" ||
+            bad "nm rule $a (rc=$rc) sent: $(cat "$W/drv.log") stderr: $(cat "$W/nm.stderr")"
+    done
+    export NM_FAKE_RULES=3; nm_split rule list --mod=/r1; r1=$?; o1=$(cat "$W/nm.stdout"); nm_split rule list --mod /r1; r2=$?; unset NM_FAKE_RULES
+    [ "$r1$r2" = 00 ] && [ "$o1" = '/v1 -> /r1' ] && [ "$(cat "$W/nm.stdout")" = "$o1" ] && ok "nm rule list --mod: the rules of one module" ||
+        bad "nm rule list --mod (rc $r1 $r2): $o1 / $(cat "$W/nm.stdout")"
+    nm_split rule list --mod="$(printf '%05000d' 0)"; rc=$?
+    [ "$rc" -eq 1 ] && [ ! -s "$W/nm.stdout" ] && [ "$(cat "$W/nm.stderr")" = 'nm: invalid module name' ] && ok "nm rule list --mod: an invalid module name is reported on stderr" ||
+        bad "nm rule list --mod, invalid name (rc=$rc) stdout: $(cat "$W/nm.stdout") stderr: $(cat "$W/nm.stderr")"
     nm_split rule add --whiteout /a; rc=$?; r1=$rc; nm_split rule add --opaque /a /b; rc=$?; r2=$rc
     nm_split rule list --json; rc=$?; r3=$rc; nm_split rule list json; r4=$?
     [ "$r1$r2$r3$r4" = 0000 ] && ok "nm: --whiteout, --opaque, --json, json accepted" || bad "nm known options (rc $r1 $r2 $r3 $r4)"
