@@ -35,7 +35,17 @@
  *     leaves the isolated-uid block as it is. Requests take turns.
  *   NM_FAKE_CLEAR_SLOW=1 (with NM_FAKE_STATE): a clear of the rules takes effect when <dir>/go is there, else after
  *     2 seconds; <dir>/clearing is there until then
+
+ *   NM_FAKE_ROOT=<dir>: <dir> shows what the rules inject: an add makes <dir><vpath> a link to its backing (a
+ *     whiteout removes it), a del removes it, and an add whose backing is gone answers -ENOENT, as the driver does.
+ *     A backing that is itself a link is shown as that link: a relative one is followed from <dir><vpath>
+ * An nm built with -Dreaddir=nm_test_readdir "-Dstat(p,s)=nm_test_stat(p,s)" also takes:
+ *   NM_FAKE_NO_TYPES=1: a filesystem that names no entry types (readdir answers DT_UNKNOWN)
+ *   NM_FAKE_VANISH=<path>: moved to $NM_FAKE_LOG.gone as soon as readdir returned an entry of its name
+ *     (of the name NM_FAKE_VANISH_AT, if set): gone between the reading of its folder and its opening
+ *   NM_FAKE_DIRS="<path> ...": folders the device has and the host has not
  */
+#include <dirent.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -43,6 +53,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <unistd.h>
+
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define FAKE_MAGIC 0x4E4F4D4F554E54ULL
@@ -128,6 +141,45 @@ static char *state_words(const char *name)
     return words;
 }
 
+struct dirent *nm_test_readdir(DIR *d)
+{
+    struct dirent *e = readdir(d);
+    const char *gone = getenv("NM_FAKE_VANISH"), *at = getenv("NM_FAKE_VANISH_AT");
+    char to[4096];
+    if (!e) return NULL;
+    if (getenv("NM_FAKE_NO_TYPES")) e->d_type = DT_UNKNOWN;
+    if (gone && !strcmp(e->d_name, at ? at : strrchr(gone, '/') + 1)) {
+        int saved = errno;
+        snprintf(to, sizeof(to), "%s.gone", getenv("NM_FAKE_LOG"));
+        rename(gone, to);
+        errno = saved;
+    }
+    return e;
+}
+
+int nm_test_stat(const char *path, struct stat *st)
+{
+    const char *dirs = getenv("NM_FAKE_DIRS"), *p = dirs;
+    size_t n = strlen(path);
+    while (p && (p = strstr(p, path))) {
+        if ((p == dirs || p[-1] == ' ') && (!p[n] || p[n] == ' ')) return stat("/", st);
+        p++;
+    }
+    return stat(path, st);
+}
+
+/* what a rule leaves under NM_FAKE_ROOT: a link to its backing (or the link that the backing is), a folder for an opaque one, nothing without a backing */
+static void show_rule(const char *root, const char *v, const char *backing, int opaque)
+{
+    char path[4096], text[4096];
+    ssize_t n = backing ? readlink(backing, text, sizeof(text) - 1) : -1;
+    if (n > 0) { text[n] = 0; backing = text; }
+    snprintf(path, sizeof(path), "%s%s", root, v);
+    for (char *s = path + strlen(root) + 1; backing && (s = strchr(s, '/')); *s++ = '/') { *s = 0; mkdir(path, 0755); }
+    remove(path);
+    if (backing && (opaque ? mkdir(path, 0755) : symlink(backing, path))) perror(path);
+}
+
 /* add (r_len present) or del records from arg1 to data_size, as the driver walks them */
 static void walk_rules(struct fake_payload *p, unsigned int avail, FILE *f, int add, const char *errno_env)
 {
@@ -169,6 +221,17 @@ static void walk_rules(struct fake_payload *p, unsigned int avail, FILE *f, int 
                     if (strlen(seen[k]) == v_len && !memcmp(seen[k], p->buffer + pos + hdr, v_len)) break;
                 if (k < nseen) err = -EEXIST;
                 else if (nseen < 256 && v_len < 512) { memcpy(seen[nseen], p->buffer + pos + hdr, v_len); seen[nseen++][v_len] = 0; }
+            }
+            const char *root = getenv("NM_FAKE_ROOT");
+            if (root) {
+                char v[2048], r[2048];
+                struct stat st;
+                unsigned int flags;
+                memcpy(&flags, p->buffer + pos, sizeof(flags));
+                snprintf(v, sizeof(v), "%.*s", (int)v_len, p->buffer + pos + hdr);
+                snprintf(r, sizeof(r), "%.*s", (int)r_len, p->buffer + pos + hdr + v_len);
+                if (r_len && lstat(r, &st)) err = -errno;
+                if (!err) show_rule(root, v, r_len ? r : NULL, add && (flags & 8));
             }
             /* an older driver keeps the batch's first error; the current one lets a real error replace -EEXIST */
             if (err && (!p->status || (!getenv("NM_FAKE_ONE_PAGE") && p->status == -EEXIST && err != -EEXIST)))
