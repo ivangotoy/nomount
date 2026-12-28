@@ -48,11 +48,11 @@ done
 
 if [ "$status" -eq 0 ]; then
     klog "Injection completed"
-    sed -i "s|^description=.*|description=$BASE_DESC|" "$PROP_FILE"
+    set_desc "$BASE_DESC"
 else
     klogerr "Injection completed with errors."
     # the boot goes on (the other modules are injected): only the description says so, until a boot without errors
-    sed -i "s|^description=.*|description=[⚠️ Injection completed with errors (see dmesg)] \\\\n$BASE_DESC|" "$PROP_FILE"
+    set_desc "[⚠️ Injection completed with errors (see dmesg)] \\\\n$BASE_DESC"
 fi
 
 exit "$status"
