@@ -1974,6 +1974,16 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$W" "$R/tests/d
 elif [ -n "$CC" ]; then bad "driver model build"; cat "$W/cc.out"
 else skp "driver model (no C compiler)"; fi
 
+# --- the whole driver in a model of the kernel's file system layer (tests/driver/README.md): each tests/driver/*.c is a
+# program that prints its cases (<name> <text>) and runs the one it is given; a new file needs no change here
+for f in "$R"/tests/driver/*.c; do
+    prog=${f##*/}; prog=${prog%.c}
+    if [ -z "$CC" ]; then skp "driver $prog (no C compiler)"; continue; fi
+    if ! CC=$CC sh "$R/tests/driver/cc.sh" "$f" "$W/driver-$prog" > "$W/cc.out" 2>&1; then bad "driver $prog build"; sed 's/^/     /' "$W/cc.out"; continue; fi
+    if ! "$W/driver-$prog" > "$W/cases" 2>&1 || [ ! -s "$W/cases" ]; then bad "driver $prog names no cases"; sed 's/^/     /' "$W/cases"; continue; fi
+    while read -r c text; do check "driver $prog: $text" "$W/driver-$prog" "$c" < /dev/null; done < "$W/cases"
+done
+
 # --- release cleanup (module-ci.sh release): delete only a release the forge still reports as a draft.
 # The publish PATCH may be applied by the forge while its reply is lost; deleting on "PUBLISHED != 1"
 # alone then removes a published release. Real: log/die/jget/api/cleanup and the publish statements
