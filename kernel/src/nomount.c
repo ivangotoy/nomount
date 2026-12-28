@@ -285,7 +285,7 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
     if (unlikely(!(r_inode = READ_ONCE(info->r_inode)) || !r_inode->i_nlink || !(d = READ_ONCE(info->r_path.dentry))))
         return false;
     if (likely(d == READ_ONCE(rule->r_path.dentry)))
-        return nm_inode_flags_match(inode, r_inode);
+        return nm_inode_matches_attrs(inode, r_inode);
     if (unlikely(!(rd = READ_ONCE(rule->r_path.dentry)) || d->d_parent != rd->d_parent ||
               d->d_name.len != rd->d_name.len || memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len)))
         return false;
@@ -1092,6 +1092,7 @@ static loff_t nm_llseek(struct file *file, loff_t offset, int whence)
     return ret;
 }
 
+/* the VFS answers FIONREAD and bounds copy_file_range by the virtual inode's size: each read brings it up to date */
 static ssize_t nm_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
     struct file *file = iocb->ki_filp;
@@ -1101,7 +1102,11 @@ static ssize_t nm_read_iter(struct kiocb *iocb, struct iov_iter *to)
     if (!real_file) {
         struct file *tmp;
 
-        if (likely(!(iocb->ki_flags & IOCB_DIRECT))) return generic_file_read_iter(iocb, to);
+        if (likely(!(iocb->ki_flags & IOCB_DIRECT))) {
+            ret = generic_file_read_iter(iocb, to);
+            if (ret >= 0) nm_sync_inode_size(file_inode(file), file->f_mapping->host);
+            return ret;
+        }
         /* O_DIRECT set by fcntl after the open: the backing filesystem's direct read, on a backing file opened for the call */
         if (!is_sync_kiocb(iocb)) return -EOPNOTSUPP;
         tmp = nm_open_backing_file(file);
@@ -1112,6 +1117,7 @@ static ssize_t nm_read_iter(struct kiocb *iocb, struct iov_iter *to)
             ret = tmp->f_op->read_iter(iocb, to);
             iocb->ki_filp = file;
         }
+        if (ret >= 0) nm_sync_inode_size(file_inode(file), file_inode(tmp));
         fput(tmp);
         return ret;
     }
@@ -1122,6 +1128,7 @@ static ssize_t nm_read_iter(struct kiocb *iocb, struct iov_iter *to)
     iocb->ki_filp = real_file;
     ret = read_iter(iocb, to);
     iocb->ki_filp = file;
+    if (ret >= 0) nm_sync_inode_size(file_inode(file), file_inode(real_file));
 
     return ret;
 }
@@ -1296,16 +1303,20 @@ static ssize_t nm_splice_read(struct file *in, loff_t *ppos, struct pipe_inode_i
                               size_t len, unsigned int flags)
 {
     struct file *real_file = in->private_data;
+    ssize_t ret;
 
     if (!real_file) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
-        return filemap_splice_read(in, ppos, pipe, len, flags);
+        ret = filemap_splice_read(in, ppos, pipe, len, flags);
 #else
-        return generic_file_splice_read(in, ppos, pipe, len, flags);
+        ret = generic_file_splice_read(in, ppos, pipe, len, flags);
 #endif
+    } else {
+        if (!real_file->f_op->splice_read) return -EINVAL;
+        ret = real_file->f_op->splice_read(real_file, ppos, pipe, len, flags);
     }
-    if (!real_file->f_op->splice_read) return -EINVAL;
-    return real_file->f_op->splice_read(real_file, ppos, pipe, len, flags);
+    if (ret >= 0) nm_sync_inode_size(file_inode(in), real_file ? file_inode(real_file) : in->f_mapping->host);
+    return ret;
 }
 
 static ssize_t nm_splice_write(struct pipe_inode_info *pipe, struct file *out,
@@ -1320,6 +1331,7 @@ static ssize_t nm_splice_write(struct pipe_inode_info *pipe, struct file *out,
     if (held) file_start_write(real_file);
     ret = real_file->f_op->splice_write(pipe, real_file, ppos, len, flags);
     if (held) file_end_write(real_file);
+    if (ret > 0) nm_sync_inode_size(file_inode(out), file_inode(real_file));
     return ret;
 }
 
@@ -1405,6 +1417,17 @@ static int nm_fiemap(struct inode *inode, struct fiemap_extent_info *fieinfo, u6
     return r_inode->i_op->fiemap(r_inode, fieinfo, start, len);
 }
 
+/* a dir with nothing but whiteouts has no dates of its own: those of the dir above */
+static void nm_fill_node_dates(struct nm_node *node, struct kstat *stat)
+{
+    rcu_guard();
+    while (node && !smp_load_acquire(&node->has_dates)) node = READ_ONCE(node->parent);
+    if (!node) return;
+    stat->atime = node->atime;
+    stat->mtime = node->mtime;
+    stat->ctime = node->ctime;
+}
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0) && !defined(NM_HAS_GETATTR_REQUEST_MASK)
 static int nm_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
 #else
@@ -1422,28 +1445,32 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
     int res = 0;
 
     if (unlikely(!info)) return -EIO;
-    if (unlikely(!info->r_path.dentry))
+    if (unlikely(!info->r_path.dentry)) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
         generic_fillattr(IDMAP_CALL request_mask, v_inode, stat);
 #else
         generic_fillattr(IDMAP_CALL v_inode, stat);
 #endif
-    else
+        nm_fill_node_dates(info->node, stat);
+    } else
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0) && !defined(NM_HAS_GETATTR_REQUEST_MASK)
         res = vfs_getattr_nosec(&info->r_path, stat);
 #else
-        res = vfs_getattr_nosec(&info->r_path, stat, request_mask, query_flags);
+        /* statx copies a field to the caller whatever the mask says: what is cut from the mask below is not asked for */
+        res = vfs_getattr_nosec(&info->r_path, stat, nm_is_immutable_fs(v_inode->i_sb) ? request_mask & STATX_BASIC_STATS : request_mask, query_flags);
 #endif
 
     if (likely(res == 0)) {
         stat->ino = v_inode->i_ino;
         stat->dev = v_inode->i_sb->s_dev;
         stat->mode = nm_visible_mode(stat->mode);
+        if (S_ISREG(v_inode->i_mode) && info->r_inode) nm_sync_inode_size(v_inode, info->r_inode);
 #ifdef STATX_ATTR_IMMUTABLE
         /* nothing the backing filesystem adds, but what a stock erofs file reports; squashfs has no getattr of its own */
         if (nm_is_immutable_fs(v_inode->i_sb)) {
             bool erofs = v_inode->i_sb->s_magic != SQUASHFS_MAGIC;
             stat->result_mask &= STATX_BASIC_STATS;
+            stat->btime.tv_sec = stat->btime.tv_nsec = 0; /* f2fs fills it unasked */
             stat->attributes = attributes | (erofs ? STATX_ATTR_IMMUTABLE : 0);
             stat->attributes_mask = attributes_mask | (erofs ? STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED : 0);
         }
@@ -2325,6 +2352,24 @@ static struct nm_node *nm_find_node(const char *path, u16 len, u32 hash)
     return NULL;
 }
 
+/* a dir without a backing shows the dates of the real dir its first rule comes from, a stock dir its own: copied once, so
+ * they stay when the inode is made again and nothing holds the real dir */
+static void nm_set_node_dates(struct nm_node *node, const struct path *real)
+{
+    struct kstat stat;
+
+    if (node->has_dates || !real->dentry) return;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0) && !defined(NM_HAS_GETATTR_REQUEST_MASK)
+    if (vfs_getattr_nosec(real, &stat)) return;
+#else
+    if (vfs_getattr_nosec(real, &stat, STATX_BASIC_STATS, 0)) return;
+#endif
+    node->atime = stat.atime;
+    node->mtime = stat.mtime;
+    node->ctime = stat.ctime;
+    smp_store_release(&node->has_dates, true);
+}
+
 static void nm_resolve_anchor_locked(struct nm_node *node)
 {
     struct path anchor;
@@ -2338,6 +2383,7 @@ static void nm_resolve_anchor_locked(struct nm_node *node)
     }
 
     node->v_ino = inode->i_ino;
+    nm_set_node_dates(node, &anchor);
     if (!nm_inode_is_virtual(inode)) node->flags |= NM_NODE_HAS_ANCHOR;
     d_drop(anchor.dentry);
     path_put(&anchor);
@@ -2658,9 +2704,20 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
 }
 
 /** Virtual topology generation **/
+/* from the real dir behind a virtual one to the one above it, as long as both paths have the same names */
+static void nm_real_dir_up(struct path *real, const char *name, int name_len)
+{
+    struct dentry *up = dget_parent(real->dentry);
+    unsigned int hash;
+
+    if (nm_backing_name_matches(real->dentry, up, &(struct qstr)QSTR_INIT(name, name_len), &hash)) swap(real->dentry, up);
+    dput(up);
+}
+
 static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid)
 {
     struct nm_node *anc, *child = target, *parent;
+    struct path real = rcu_dereference_protected(target->rules, lockdep_is_held(&nm_mutex))->rules[0].r_path;
     struct hlist_node *h_tmp;
     int len = target->path_len, err = 0, vbase_len = 0;
     int slash = 0, p_len = 0;
@@ -2678,6 +2735,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
         plen = p_len;
     }
 
+    if (real.dentry) real.dentry = dget_parent(real.dentry);
     while (len > 1) {
         slash = len - 1;
         while (slash > 0 && target->path[slash] != '/') slash--;
@@ -2685,6 +2743,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
         const char *name = target->path + slash + 1;
         int name_len = len - slash - 1;
         u32 hash = nm_name_hash(target->path, p_len);
+        if (real.dentry && child != target) nm_real_dir_up(&real, name, name_len);
 
         if ((parent = nm_find_node(target->path, p_len, hash))) {
             struct nm_rule_array *prules = rcu_dereference_protected(parent->rules, lockdep_is_held(&nm_mutex));
@@ -2713,6 +2772,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
                 break;
             }
 
+            nm_set_node_dates(parent, &real);
             if (!(err = nm_inject_child_locked(parent, child, name, name_len)) && have_anchor)
                 nm_drop_child_dentry(anchor.dentry, name, name_len);
             if (have_anchor) path_put(&anchor);
@@ -2752,6 +2812,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
                     } else {
                         anchor->v_ino = inode->i_ino;
                         anchor->flags = NM_NODE_HAS_ANCHOR;
+                        nm_set_node_dates(anchor, &path);
                         anchor_fresh = true;
                     }
                 }
@@ -2776,6 +2837,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
         parent = nm_alloc_node(target->path, p_len, hash);
         if (IS_ERR(parent)) { err = PTR_ERR(parent); break; }
         RCU_INIT_POINTER(parent->rules, &nm_virtual_parent_rules);
+        nm_set_node_dates(parent, &real);
 
         hlist_add_head(&parent->ht_node, &pending);
         err = nm_inject_child_locked(parent, child, name, name_len);
@@ -2793,6 +2855,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
             nm_retire_node_locked(parent);
         }
     }
+    dput(real.dentry);
     return err;
 }
 

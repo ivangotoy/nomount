@@ -157,8 +157,10 @@ struct nm_node {
     u16 name_hash;
     u8 flags;
     u8 stock_dtype;
+    bool has_dates;
     int needs_proxy_count;
     atomic_t refs;
+    typeof(((struct kstat *)0)->mtime) atime, mtime, ctime; /* what stat of the dir shows while it has no backing: see nm_set_node_dates */
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
     char path[];
 };
