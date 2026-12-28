@@ -1103,6 +1103,33 @@ esac
                 await rest(p, 'ext');
                 is('Safe Mode off again', rulesNow(), 'a b c d');
             });
+            await row('Hot Load of an external module that Safe Mode refused does not go on when Safe Mode ends meanwhile', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd']);
+                const p = await openPage();
+                await p.hot('ext');
+                put(safe);
+                let adds = 0;
+                p.before = (c) => { if (/\brule add\b/.test(c) && ++adds === 2) fs.rmSync(safe); };
+                await p.hot('ext');
+                p.before = null;
+                is('rules, message, rules tried', `${rulesNow()}|${says(p, /Safe Mode is on/i)}|${adds}`, '|said|1');
+                fs.rmSync(safe, { force: true });
+                await rest(p, 'ext');
+                is('Safe Mode off again', rulesNow(), 'a b c d');
+            });
+            await row('Hot Load of an external module: a list that is refreshed meanwhile shows the files of the end', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('refuse', '/system/etc/a 12');
+                let drawn;
+                p.before = (c) => { if (/\brule add\b/.test(c) && c.includes('/system/etc/c')) { p.before = null; drawn = p.refresh(); } };
+                await p.hot('ext');
+                await drawn;
+                is('refreshed', !!drawn, true);
+                is('rules', rulesNow(), 'b c d');
+                is('card', p.look('ext'), 'Active, 3 files, Hot Unload');
+            });
         } finally { fs.rmSync(root, { recursive: true, force: true }); }
 
         // a text of the page is in every language; two older ones are only in English so far

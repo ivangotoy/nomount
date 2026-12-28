@@ -1112,6 +1112,8 @@ async function loadExternalModule(modId) {
         const { errno, stderr } = await exec(`if [ -f ${FILES.disable} ]; then echo 'Safe Mode is on' >&2; false; else ${ruleAddCmd(r)}; fi`);
         if (errno) firstError ||= new Error(stderr || `Failed to add rule: ${r.virtual}`);
         else rules.delete(key);
+        // it refuses them all, and none may follow when it ends meanwhile
+        if (/^Safe Mode is on/.test(stderr)) break;
     }
     if (firstError) throw firstError;
     externalSnapshots.delete(modId);
@@ -2260,6 +2262,8 @@ function initDelegationAndAttach() {
 
     const updateModuleCardDOM = async (card, modId) => {
         const mod = (await readModules([modId])).find(m => m.modId === modId);
+        // a refresh meanwhile has drawn a new card
+        card = [...document.getElementById('modules-list').querySelectorAll('.module-card')].find(c => c.dataset.moduleId === modId) ?? card;
         const newFileCount = mod?.fileCount ?? 0;
         const statusKey = mod?.statusKey ?? 'status_inactive';
         const nowLoaded = newFileCount > 0;
