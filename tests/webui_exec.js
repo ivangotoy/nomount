@@ -243,10 +243,10 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         const listeners = {}, steps = [], toastsMod = [];
         const node = (id) => ({ addEventListener: (type, fn) => { listeners[`${id}:${type}`] = (listeners[`${id}:${type}`] || []).concat(fn); } });
         const doc = { getElementById: node, querySelectorAll: () => [] };
-        new Function('document', 'window', 'exec', 'shellQuote', 'MOD_DIR', 'showToast', 'loadModule', 'unloadModule', 'attachPullToRefresh', 'openAppSelector',
+        new Function('document', 'window', 'exec', 'shellQuote', 'MOD_DIR', 'FILES', 'showToast', 'loadModule', 'unloadModule', 'attachPullToRefresh', 'openAppSelector',
             extract('initDelegationAndAttach') + '\nreturn initDelegationAndAttach;')(
             doc, {}, async (c) => { const k = c.split(' ')[0]; steps.push(k); return { errno: failOn.includes(k) ? 1 : 0, stdout: '', stderr: k }; },
-            (v) => `'${v}'`, '/m', (t) => toastsMod.push(t),
+            (v) => `'${v}'`, '/m', { disable: '/d' }, (t) => toastsMod.push(t),
             async () => { steps.push('load'); if (failOn.includes('load')) throw new Error('load failed'); },
             async () => { steps.push('unload'); if (failOn.includes('unload')) throw new Error('unload failed'); }, () => {}, () => {})();
         const handler = (listeners['modules-list:change'] || [])[0];
@@ -456,6 +456,661 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
             await nm.try('loadExternalModule');
             if (nm.list() !== `/nm rule add '/system/a' '${A}/a'`) fail(`external snapshot, replaced backing file: ${nm.list()}`);
         } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    }
+
+    // the module cards, as a person uses them: the whole page over a small DOM, ksu.exec with a real sh, and an nm that
+    // keeps its rules in a file and answers as the real one does. Checked is what a tap leaves behind: rules, markers,
+    // messages and what the card shows. ksu.exec works as in the managers: the command goes to the input of a running
+    // shell with a line behind it that prints its status, so a command that ends the shell itself (exit) has errno 1
+    // whatever it said; stdout and stderr come without the last newline, in a later turn
+    {
+        const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'nm-webui-')));
+        const mods = `${root}/adb/modules`, data = `${root}/adb/nomount`, state = `${root}/state`, safe = `${data}/disable`;
+        // nm: "refuse" and "keep" hold "<virtual path> <errno>" of the rules the driver does not add or delete (the other
+        // rules of a request are done, the first error is its status); "cut" ends nm without a status line once that many
+        // rules are done; "late" is the errno of an unload that fails after its rules are gone; "gone": no driver;
+        // "listless": only the module list fails. A rule is known by its path and uid range, a missing file is refused
+        // with errno 2, a delete of an unknown rule is no error; errno 7 is a path that is too long: rule add and rule del
+        // then end with status 3 and without a word
+        const NM = `#!/bin/sh
+S='${state}'; M='${mods}'; R=$S/rules; T='	'
+printf '%s\\n' "$*" >> "$S/calls"
+gone() { [ -f "$S/gone" ] && echo 'nm: no NoMount driver answered: errno 19' >&2; }
+errno_of() { while read -r p e; do [ "$p" = "$2" ] && { echo "$e"; return; }; done < "$S/$1"; }
+drop() { while IFS="$T" read -r v u r; do [ "$v$T$u" = "$1$T$2" ] || printf '%s\\t%s\\t%s\\n' "$v" "$u" "$r"; done < "$R" > "$R.new"; mv "$R.new" "$R"; }
+add() { e=$(errno_of refuse "$1"); [ -n "$e" ] || [ -e "$3" ] || e=2; [ -z "$e" ] || return "$e"; drop "$1" "$2"; printf '%s\\t%s\\t%s\\n' "$1" "$2" "$3" >> "$R"; }
+del() { e=$(errno_of keep "$1"); [ -z "$e" ] || return "$e"; drop "$1" "$2"; }
+case "$1 $2" in
+"module load"|"module unload")
+    rc=0; n=0; cut=$(cat "$S/cut")
+    if gone; then rc=19
+    elif [ ! -d "$3" ]; then rc=2
+    else for f in "$3"/system/etc/*; do
+        [ -f "$f" ] || continue
+        [ "$n" != "$cut" ] || kill -9 $$
+        n=$((n + 1)); v=/system/etc/\${f##*/}
+        if [ "$2" = load ]; then add "$v" - "$f"; else del "$v" -; fi
+        e=$?; [ "$rc" -ne 0 ] || rc=$e
+    done; fi
+    [ "$n" != "$cut" ] || kill -9 $$
+    [ "$2" = load ] || [ "$rc" -ne 0 ] || rc=$(cat "$S/late")
+    [ "$rc" -eq 0 ] || echo "nm: module $2: errno $rc" >&2
+    [ "$rc" -eq 0 ] || rc=1
+    echo "nm_$2_status=$rc" >&2; exit "$rc" ;;
+"module list")
+    only=; for a in "$@"; do case $a in --only=*) only=\${a#--only=} ;; esac; done
+    if gone; then echo 'nm: module list: errno 19' >&2; exit 1; fi
+    if [ -f "$S/listless" ]; then echo 'nm: module list: errno 5' >&2; exit 1; fi
+    printf '{\\n  "mods": ['; sep=
+    for d in "$M"/*/; do
+        d=\${d%/}; id=\${d##*/}
+        [ "$id" != nomount ] && [ -f "$d/module.prop" ] || continue
+        [ -z "$only" ] || [ "$only" = "$id" ] || continue
+        n=0; while IFS="$T" read -r v u r; do case $r in "$d"/*) n=$((n + 1)) ;; esac; done < "$R"
+        dis=false; [ ! -e "$d/disable" ] || dis=true
+        skip=false; [ ! -e "$d/skip_mount" ] || skip=true
+        inj=false; [ ! -d "$d/system" ] || inj=true
+        printf '%s\\n    {"modId": "%s", "realName": "%s", "disable": %s, "skipMount": %s, "hasInjectable": %s, "fileCount": %s}' "$sep" "$id" "$id" $dis $skip $inj $n
+        sep=,
+    done
+    printf '\\n  ]\\n}\\n' ;;
+"rule list")
+    root=; for a in "$@"; do case $a in --mod=*) root=$M/\${a#--mod=} ;; esac; done
+    if gone; then echo '['; exit 1; fi
+    echo '['; sep=
+    while IFS="$T" read -r v u r; do
+        case $r in "$root"/*) ;; *) continue ;; esac
+        printf '%s  {"virtual": "%s", "real": "%s"' "$sep" "$v" "$r"; [ "$u" = - ] || printf ', "uid": %s, "uid_end": %s' "\${u%-*}" "\${u#*-}"
+        printf '}'; sep=',
+'
+    done < "$R"
+    printf '\\n]\\n' ;;
+"rule add"|"rule del")
+    what=$2; shift 2; u=-
+    case $1 in --uid) u=$2-$2; shift 2 ;; --uid-range) u=$2; shift 2 ;; esac
+    if gone; then exit 1; fi
+    if [ "$what" = add ]; then add "$1" "$u" "$2"; else del "$1" "$u"; fi
+    e=$?; [ "$e" -ne 7 ] || exit 3
+    [ "$e" -eq 0 ] || { echo "nm: the driver refused the request: errno $e" >&2; exit 1; } ;;
+*) echo "nm: not known here: $*" >&2; exit 1 ;;
+esac
+`;
+        class Node { constructor() { this.childNodes = []; this.parent = null; } }
+        class Text extends Node { constructor(t) { super(); this.textContent = t; } }
+        class El extends Node {
+            constructor(tag) { super(); Object.assign(this, { tag, attrs: {}, dataset: {}, style: { setProperty() {}, removeProperty() {} }, className: '', on: {}, checked: false, disabled: false, innerHTML: '' }); }
+            get classList() {
+                const list = () => this.className.split(/\s+/).filter(Boolean);
+                const api = { contains: (c) => list().includes(c), add: (...c) => { this.className = [...new Set([...list(), ...c])].join(' '); },
+                    remove: (...c) => { this.className = list().filter((x) => !c.includes(x)).join(' '); },
+                    toggle: (c, want = !api.contains(c)) => { want ? api.add(c) : api.remove(c); return want; } };
+                return api;
+            }
+            get textContent() { return this.childNodes.map((c) => c.textContent).join(''); }
+            set textContent(v) { this.childNodes = [new Text(String(v))]; }
+            setAttribute(k, v) { this.attrs[k] = String(v); }
+            getAttribute(k) { return this.attrs[k] ?? null; }
+            appendChild(c) { for (const x of c.tag === '#fragment' ? c.childNodes.slice() : [c]) { x.parent = this; this.childNodes.push(x); } return c; }
+            replaceChildren(...c) { this.childNodes = []; c.forEach((x) => this.appendChild(x)); }
+            matches(s) { return s.split('.').every((p, i) => (i ? this.classList.contains(p) : !p || p === this.tag)); }
+            closest(s) { for (let e = this; e; e = e.parent) if (e.matches(s)) return e; return null; }
+            querySelectorAll(s) { return this.childNodes.filter((c) => c instanceof El).flatMap((c) => [...(c.matches(s) ? [c] : []), ...c.querySelectorAll(s)]); }
+            querySelector(s) { return this.querySelectorAll(s)[0] || null; }
+            addEventListener(type, f) { (this.on[type] ||= []).push(f); }
+            fire(type) {
+                const ev = { type, target: this, preventDefault() {}, stopPropagation() {} }, runs = [];
+                for (let e = this; e; e = e.parent) for (const f of e.on[type] || []) runs.push(f(ev));
+                return Promise.all(runs);
+            }
+        }
+        const pageSrc = src.split('/data/adb').join(`${root}/adb`) + '\nreturn { setAppLocale, setDriverAvailable, initDelegationAndAttach, loadModules };';
+        // before(cmd): what else happens on the device right before a command of the page runs
+        const openPage = async () => {
+            const ids = {}, store = {}, window = { addEventListener() {} };
+            const p = { toasts: [], before: null, running: 0 };
+            const document = { documentElement: new El('html'), body: new El('body'), getElementById: (i) => ids[i] ||= new El('div'), createElement: (t) => new El(t),
+                createTextNode: (t) => new Text(t), createDocumentFragment: () => new El('#fragment'), querySelector: () => null, querySelectorAll: () => [], addEventListener() {} };
+            const ksu = { toast: (m) => { p.toasts.push(String(m)); }, exec(cmd, opt, cb) {
+                if (p.before) p.before(cmd);
+                p.running++;
+                const end = '-end-of-command-', r = spawnSync('sh', [], { encoding: 'utf8', cwd: root,
+                    input: `${cmd}\n__RET=$?;echo ${end};echo ${end} >&2;echo $__RET;unset __RET\n` });
+                const [out, code] = r.stdout.split(end), text = (s) => s.split(end)[0].replace(/\n$/, '');
+                setImmediate(() => { p.running--; window[cb](code === undefined ? 1 : parseInt(code, 10), text(out), text(r.stderr)); });
+            } };
+            const env = { document, window, ksu, Node, HTMLElement: class {}, HTMLImageElement: class {}, customElements: { define() {} },
+                localStorage: { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); } }, history: { replaceState() {}, pushState() {}, back() {}, go() {} },
+                matchMedia: () => ({ matches: false, addEventListener() {} }), getComputedStyle: () => ({ getPropertyValue: () => '' }), navigator: { language: 'en' },
+                requestAnimationFrame: (f) => setImmediate(f), cancelAnimationFrame() {}, IntersectionObserver: class { observe() {} disconnect() {} },
+                fetch: async (u) => ({ ok: true, json: async () => JSON.parse(fs.readFileSync(path.join(path.dirname(process.argv[2]), u), 'utf8')) }) };
+            const app = new Function(...Object.keys(env), pageSrc)(...Object.values(env));
+            const card = (id) => ids['modules-list'].querySelectorAll('.module-card').find((c) => c.dataset.moduleId === id);
+            const settle = async (work) => { await work; for (let quiet = 0; quiet < 5; quiet++) { await new Promise((r) => setImmediate(r)); if (p.running) quiet = -1; } };
+            p.hot = (id) => settle(card(id).querySelector('.btn-hot-action').fire('click'));
+            p.skip = (id) => settle(card(id).querySelector('.btn-skip-action').fire('click'));
+            p.flip = (id) => { const s = card(id).querySelector('.switch-input'); s.checked = !s.checked; return settle(s.fire('change')); };
+            p.refresh = () => settle(app.loadModules());
+            // "<status>, <files>, <hot button>, <switch>", and what a busy card would still show
+            p.look = (id) => {
+                const c = card(id);
+                if (!c) return 'no card';
+                const chip = c.querySelector('.files-chip'), hot = c.querySelector('.btn-hot-action'), sw = c.querySelector('.switch-input');
+                return [c.querySelector('.status-chip').textContent, chip.style.display === 'none' ? 'no files' : c.querySelector('.files-count-text').textContent,
+                    hot.textContent, ...(sw ? [sw.checked ? 'on' : 'off'] : []), ...(hot.disabled || (sw && sw.closest('.custom-switch').dataset.busy) ? ['busy'] : [])].join(', ');
+            };
+            await app.setAppLocale('en', false);
+            app.initDelegationAndAttach();
+            app.setDriverAvailable(true);
+            await p.refresh();
+            return p;
+        };
+        const put = (f, text = '') => fs.writeFileSync(f, text), there = (f) => fs.lstatSync(f, { throwIfNoEntry: false }) !== undefined;
+        const set = (name, text) => put(`${state}/${name}`, text ? `${text}\n` : '');
+        // a module with files of its own under system/etc, marked with the files of `marks`
+        const mod = (id, files, ...marks) => {
+            fs.mkdirSync(`${mods}/${id}/system/etc`, { recursive: true });
+            put(`${mods}/${id}/module.prop`, `id=${id}\n`);
+            for (const f of files) put(`${mods}/${id}/system/etc/${f}`);
+            for (const m of marks) put(`${mods}/${id}/${m}`);
+        };
+        // a module without a partition folder, whose own script added its rules: "<name>" or "<name>@<uid>"
+        const external = (id, files) => {
+            fs.mkdirSync(`${mods}/${id}/files`, { recursive: true });
+            put(`${mods}/${id}/module.prop`, `id=${id}\n`);
+            for (const f of files) {
+                const [name, uid] = f.split('@');
+                put(`${mods}/${id}/files/${f}`);
+                fs.appendFileSync(`${state}/rules`, `/system/etc/${name}\t${uid ? `${uid}-${uid}` : '-'}\t${mods}/${id}/files/${f}\n`);
+            }
+        };
+        const marked = (id, m = 'disable') => there(`${mods}/${id}/${m}`);
+        const rulesNow = () => fs.readFileSync(`${state}/rules`, 'utf8').split('\n').filter(Boolean).map((l) => l.split('\t'))
+            .map(([v, u]) => v.replace('/system/etc/', '') + (u === '-' ? '' : `@${u.split('-')[0]}`)).sort().join(' ');
+        const calls = () => fs.readFileSync(`${state}/calls`, 'utf8').split('\n').filter(Boolean).map((l) => l.split(`${mods}/`).join(''));
+        const row = async (name, run) => {
+            fs.rmSync(`${root}/adb`, { recursive: true, force: true });
+            fs.rmSync(state, { recursive: true, force: true });
+            for (const d of [`${mods}/nomount/bin`, data, state]) fs.mkdirSync(d, { recursive: true });
+            for (const f of ['rules', 'calls', 'refuse', 'keep', 'cut']) set(f);
+            set('late', '0');
+            fs.writeFileSync(`${mods}/nomount/bin/nm`, NM, { mode: 0o755 });
+            const wrong = [];
+            const is = (what, got, want) => { if (got !== want) wrong.push(`${what}: ${JSON.stringify(got)}, want ${JSON.stringify(want)}`); };
+            try { await run(is); } catch (e) { wrong.push(e.stack); }
+            if (wrong.length) fail(`module card, ${name}: ${wrong.join('; ')}`);
+        };
+        const quiet = (p) => p.toasts.join(' | '), says = (p, re) => (re.test(p.toasts[0] || '') ? 'said' : `messages ${JSON.stringify(p.toasts)}`);
+        const loadCmd = (c) => /\bmodule load\b/.test(c);
+        try {
+            // Safe Mode: nothing is injected by a tap, the button says why; the switch is about the boots after Safe Mode
+            await row('Hot Load while Safe Mode is on injects nothing and says why', async (is) => {
+                mod('alpha', ['a', 'b']);
+                const p = await openPage();
+                put(safe);
+                await p.hot('alpha');
+                is('rules', rulesNow(), '');
+                is('message', says(p, /Safe Mode is on/i), 'said');
+                is('card', p.look('alpha'), 'Inactive, no files, Hot Load, on');
+                is('disable marker', marked('alpha'), false);
+                fs.rmSync(safe);
+                await p.hot('alpha');
+                is('rules after Safe Mode', rulesNow(), 'a b');
+                is('card after Safe Mode', p.look('alpha'), 'Active, 2 files, Hot Unload, on');
+            });
+            await row('Hot Load of a disabled module while Safe Mode is on injects nothing', async (is) => {
+                mod('alpha', ['a'], 'disable');
+                put(safe);
+                const p = await openPage();
+                await p.hot('alpha');
+                is('rules', rulesNow(), '');
+                is('card', p.look('alpha'), 'Disabled, no files, Hot Load, off');
+                is('disable marker', marked('alpha'), true);
+            });
+            await row('Safe Mode turned on right before the load command of Hot Load', async (is) => {
+                mod('alpha', ['a']);
+                const p = await openPage();
+                p.before = (c) => { if (loadCmd(c)) put(safe); };
+                await p.hot('alpha');
+                is('rules', rulesNow(), '');
+                is('message', says(p, /Safe Mode is on/i), 'said');
+            });
+            await row('switched on while Safe Mode is on: enabled for later, nothing injected, no error', async (is) => {
+                mod('alpha', ['a', 'b'], 'disable');
+                put(safe);
+                const p = await openPage();
+                await p.flip('alpha');
+                is('rules', rulesNow(), '');
+                is('disable marker', marked('alpha'), false);
+                is('card', p.look('alpha'), 'Inactive, no files, Hot Load, on');
+                is('error', p.toasts.some((t) => /^Error/.test(t)), false);
+                is('Safe Mode', there(safe), true);
+            });
+            await row('Safe Mode turned on right before the load command of the switch', async (is) => {
+                mod('alpha', ['a'], 'disable');
+                const p = await openPage();
+                p.before = (c) => { if (loadCmd(c)) put(safe); };
+                await p.flip('alpha');
+                is('rules', rulesNow(), there(safe) ? '' : 'a');
+                is('disable marker', marked('alpha'), false);
+                is('switch', p.look('alpha').split(', ')[3], 'on');
+            });
+
+            // skip_mount: the switch does what the next boot does with the module, and that boot leaves it out
+            await row('a skipped module switched on is enabled and not injected', async (is) => {
+                mod('alpha', ['a', 'b'], 'disable', 'skip_mount');
+                const p = await openPage();
+                await p.flip('alpha');
+                is('rules', rulesNow(), '');
+                is('disable marker', marked('alpha'), false);
+                is('skip_mount', marked('alpha', 'skip_mount'), true);
+                is('card', p.look('alpha'), 'Skipped, no files, Hot Load, on');
+                is('messages', quiet(p), '');
+            });
+            await row('a skipped module that was hot loaded, switched off and on: its files stay out', async (is) => {
+                mod('alpha', ['a'], 'skip_mount');
+                const p = await openPage();
+                await p.hot('alpha');
+                await p.flip('alpha');
+                is('rules after off', rulesNow(), '');
+                await p.flip('alpha');
+                is('rules after on', rulesNow(), '');
+                is('card', p.look('alpha'), 'Skipped, no files, Hot Load, on');
+                is('messages', quiet(p), '');
+            });
+            await row('a skipped module switched on while Safe Mode is on is enabled and not injected', async (is) => {
+                mod('alpha', ['a'], 'disable', 'skip_mount');
+                put(safe);
+                const p = await openPage();
+                await p.flip('alpha');
+                is('rules', rulesNow(), '');
+                is('disable marker', marked('alpha'), false);
+                is('card', p.look('alpha'), 'Skipped, no files, Hot Load, on');
+            });
+            await row('a module skipped after the page was opened, by its button or by another program, is not injected by the switch', async (is) => {
+                mod('alpha', ['a']);
+                mod('beta', ['b']);
+                const p = await openPage();
+                await p.skip('alpha');
+                put(`${mods}/beta/skip_mount`);
+                for (const id of ['alpha', 'beta']) {
+                    await p.flip(id);
+                    await p.flip(id);
+                }
+                is('rules', rulesNow(), '');
+                is('disable markers', `${marked('alpha')} ${marked('beta')}`, 'false false');
+                is('cards', `${p.look('alpha')}; ${p.look('beta')}`, 'Skipped, no files, Hot Load, on; Skipped, no files, Hot Load, on');
+                is('messages', quiet(p), '');
+            });
+
+            // a load or unload that failed, or worked in part: the error, and a card with what is injected now
+            await row('Hot Load that the driver refuses in part shows the injected files', async (is) => {
+                mod('alpha', ['a', 'b', 'c']);
+                set('refuse', '/system/etc/b 20');
+                const p = await openPage();
+                await p.hot('alpha');
+                is('rules', rulesNow(), 'a c');
+                is('message', says(p, /errno 20\b/), 'said');
+                is('card', p.look('alpha'), 'Active, 2 files, Hot Unload, on');
+                await p.hot('alpha');
+                is('rules after the next tap', rulesNow(), '');
+            });
+            await row('Hot Load that ends without a status shows the injected files', async (is) => {
+                mod('alpha', ['a', 'b', 'c']);
+                set('cut', '1');
+                const p = await openPage();
+                await p.hot('alpha');
+                is('rules', rulesNow(), 'a');
+                is('messages', p.toasts.length, 1);
+                is('card', p.look('alpha'), 'Active, 1 files, Hot Unload, on');
+            });
+            await row('switched on with a load refused in part: disabled again, the card shows the injected files', async (is) => {
+                mod('alpha', ['a', 'b', 'c'], 'disable');
+                set('refuse', '/system/etc/a 20');
+                const p = await openPage();
+                await p.flip('alpha');
+                is('rules', rulesNow(), 'b c');
+                is('disable marker', marked('alpha'), true);
+                is('message', says(p, /errno 20\b/), 'said');
+                is('card', p.look('alpha'), 'Loaded, 2 files, Hot Unload, off');
+            });
+            await row('Hot Unload that fails in part shows the files that are left', async (is) => {
+                mod('alpha', ['a', 'b', 'c']);
+                const p = await openPage();
+                await p.hot('alpha');
+                set('keep', '/system/etc/b 5');
+                await p.hot('alpha');
+                is('rules', rulesNow(), 'b');
+                is('message', says(p, /errno 5\b/), 'said');
+                is('card', p.look('alpha'), 'Active, 1 files, Hot Unload, on');
+            });
+            await row('Hot Unload that fails after the last file went shows none', async (is) => {
+                mod('alpha', ['a', 'b']);
+                const p = await openPage();
+                await p.hot('alpha');
+                set('late', '5');
+                await p.hot('alpha');
+                is('rules', rulesNow(), '');
+                is('message', says(p, /errno 5\b/), 'said');
+                is('card', p.look('alpha'), 'Inactive, no files, Hot Load, on');
+            });
+            await row('switched off with an unload that fails in part: enabled again, the card shows the files that are left', async (is) => {
+                mod('alpha', ['a', 'b', 'c']);
+                const p = await openPage();
+                await p.hot('alpha');
+                set('keep', '/system/etc/b 5');
+                await p.flip('alpha');
+                is('rules', rulesNow(), 'b');
+                is('disable marker', marked('alpha'), false);
+                is('message', says(p, /errno 5\b/), 'said');
+                is('card', p.look('alpha'), 'Active, 1 files, Hot Unload, on');
+            });
+            await row('Hot Unload of an external module that fails in part shows the files that are left', async (is) => {
+                external('ext', ['a', 'b', 'c']);
+                set('keep', '/system/etc/b 5');
+                const p = await openPage();
+                await p.hot('ext');
+                is('message', says(p, /errno 5\b/), 'said');
+                is('card', p.look('ext'), `Active, ${rulesNow().split(' ').length} files, Hot Unload`);
+            });
+
+            await row('Hot Load of an external module that the driver refuses in part shows the injected files', async (is) => {
+                external('ext', ['a', 'b']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('refuse', '/system/etc/b 20');
+                await p.hot('ext');
+                is('rules', rulesNow(), 'a');
+                is('message', says(p, /errno 20\b/), 'said');
+                is('card', p.look('ext'), 'Active, 1 files, Hot Unload');
+            });
+
+            // Hot Load of an external module tries every saved rule; what is refused stays saved. `rest` is what a person
+            // does next, whatever the button says after a refresh of the list: all out, then all in
+            const rest = async (p, id) => {
+                await p.refresh();
+                if (/Hot Unload/.test(p.look(id))) await p.hot(id);
+                await p.hot(id);
+            };
+            for (const [which, gone, left] of [['first', 'a', 'b@10123 b@10456 c'], ['middle', 'b@10123', 'a b@10456 c']])
+                await row(`Hot Load of an external module whose ${which} file is missing brings the others back`, async (is) => {
+                    external('ext', ['a', 'b@10123', 'b@10456', 'c']);
+                    const p = await openPage();
+                    await p.hot('ext');
+                    is('rules after Hot Unload', rulesNow(), '');
+                    fs.rmSync(`${mods}/ext/files/${gone}`);
+                    await p.hot('ext');
+                    is('rules', rulesNow(), left);
+                    is('message', says(p, /errno 2\b/), 'said');
+                    put(`${mods}/ext/files/${gone}`);
+                    await rest(p, 'ext');
+                    is('rules with the file back', rulesNow(), 'a b@10123 b@10456 c');
+                });
+            await row('Hot Load of an external module with two refused rules shows the first error', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('refuse', '/system/etc/b 20\n/system/etc/c 12');
+                await p.hot('ext');
+                is('rules', rulesNow(), 'a d');
+                is('message', says(p, /errno 20\b/), 'said');
+                set('refuse');
+                await rest(p, 'ext');
+                is('rules once nothing is refused', rulesNow(), 'a b c d');
+            });
+            await row('Hot Load of an external module with a rule that is refused without a word: an error, and the rule stays saved', async (is) => {
+                external('ext', ['a', 'b', 'c']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('refuse', '/system/etc/b 7');
+                await p.hot('ext');
+                is('rules', rulesNow(), 'a c');
+                is('messages', p.toasts.length, 1);
+                set('refuse');
+                await rest(p, 'ext');
+                is('rules once nothing is refused', rulesNow(), 'a b c');
+            });
+
+            // --- what stays as it is
+            for (const [name, marks, off, on] of [
+                ['an enabled module', [], 'Inactive, no files, Hot Load, on', 'Active, 2 files, Hot Unload, on'],
+                ['a disabled module', ['disable'], 'Disabled, no files, Hot Load, off', 'Loaded, 2 files, Hot Unload, off'],
+                ['a skipped module', ['skip_mount'], 'Skipped, no files, Hot Load, on', 'Loaded, 2 files, Hot Unload, on']])
+                await row(`Hot Load and Hot Unload of ${name}`, async (is) => {
+                    mod('alpha', ['a', 'b'], ...marks);
+                    mod('beta', ['z']);
+                    const p = await openPage();
+                    is('card before', p.look('alpha'), off);
+                    set('calls');
+                    await p.hot('alpha');
+                    is('rules', rulesNow(), 'a b');
+                    is('card loaded', p.look('alpha'), on);
+                    await p.hot('alpha');
+                    is('rules after unload', rulesNow(), '');
+                    is('card unloaded', p.look('alpha'), off);
+                    is('nm commands', calls().join('; '), 'module load alpha; module list --json --only=alpha; module unload alpha; module list --json --only=alpha');
+                    is('messages', quiet(p), '');
+                    is('markers', ['disable', 'skip_mount'].filter((m) => marked('alpha', m)).join(), marks.join());
+                });
+            await row('switched off and on', async (is) => {
+                mod('alpha', ['a', 'b']);
+                const p = await openPage();
+                await p.hot('alpha');
+                set('calls');
+                await p.flip('alpha');
+                is('off', `${rulesNow()}|${marked('alpha')}|${p.look('alpha')}`, '|true|Disabled, no files, Hot Load, off');
+                await p.flip('alpha');
+                is('on', `${rulesNow()}|${marked('alpha')}|${p.look('alpha')}`, 'a b|false|Active, 2 files, Hot Unload, on');
+                is('nm commands', calls().join('; '), 'module unload alpha; module list --json --only=alpha; module load alpha; module list --json --only=alpha');
+                is('messages', quiet(p), '');
+            });
+            await row('Hot Unload and switching off while Safe Mode is on take the files out', async (is) => {
+                mod('alpha', ['a']);
+                mod('beta', ['b']);
+                const p = await openPage();
+                await p.hot('alpha');
+                await p.hot('beta');
+                put(safe);
+                await p.hot('alpha');
+                await p.flip('beta');
+                is('rules', rulesNow(), '');
+                is('cards', `${p.look('alpha')}; ${p.look('beta')}`, 'Inactive, no files, Hot Load, on; Disabled, no files, Hot Load, off');
+                is('disable markers', `${marked('alpha')} ${marked('beta')}`, 'false true');
+                is('messages', quiet(p), '');
+            });
+            await row('switched on with a load that is refused as a whole: disabled again', async (is) => {
+                mod('alpha', ['a'], 'disable');
+                set('refuse', '/system/etc/a 20');
+                const p = await openPage();
+                await p.flip('alpha');
+                is('disable marker', marked('alpha'), true);
+                is('card', p.look('alpha'), 'Disabled, no files, Hot Load, off');
+                is('message', says(p, /errno 20\b/), 'said');
+            });
+            // a folder in the marker's place makes rm -f fail, a link into a missing folder makes touch fail, for root too
+            for (const [name, marks] of [['a module', []], ['a skipped module', ['skip_mount']]])
+                await row(`${name} switched on with a marker that cannot be removed: an error, nothing injected`, async (is) => {
+                    mod('alpha', ['a'], ...marks);
+                    fs.mkdirSync(`${mods}/alpha/disable`);
+                    const p = await openPage();
+                    await p.flip('alpha');
+                    is('rules', rulesNow(), '');
+                    is('card', p.look('alpha'), 'Disabled, no files, Hot Load, off');
+                    is('messages', p.toasts.length, 1);
+                });
+            await row('switched off with a marker that cannot be written: an error, nothing unloaded', async (is) => {
+                mod('alpha', ['a']);
+                fs.symlinkSync('missing/folder', `${mods}/alpha/disable`);
+                const p = await openPage();
+                await p.hot('alpha');
+                await p.flip('alpha');
+                is('rules', rulesNow(), 'a');
+                is('card', p.look('alpha'), 'Active, 1 files, Hot Unload, on');
+                is('messages', p.toasts.length, 1);
+            });
+            await row('the list cannot be read after a failed load or unload: only the first error is shown, the button works on', async (is) => {
+                mod('alpha', ['a']);
+                mod('beta', ['b'], 'disable');
+                const p = await openPage();
+                set('refuse', '/system/etc/a 20\n/system/etc/b 20');
+                set('listless');
+                await p.hot('alpha');
+                is('messages of Hot Load', p.toasts.length === 1 && says(p, /errno 20\b/), 'said');
+                is('card', p.look('alpha'), 'Inactive, no files, Hot Load, on');
+                p.toasts.length = 0;
+                await p.flip('beta');
+                is('messages of the switch', p.toasts.length === 1 && says(p, /errno 20\b/), 'said');
+                is('switch', p.look('beta').split(', ').slice(3).join(), 'off');
+                is('disable marker', marked('beta'), true);
+                fs.rmSync(`${state}/listless`);
+                set('refuse');
+                await p.hot('alpha');
+                is('card once it works', p.look('alpha'), 'Active, 1 files, Hot Unload, on');
+                p.toasts.length = 0;
+                set('gone');
+                await p.hot('alpha');
+                is('messages of Hot Unload without a driver', p.toasts.length === 1 && says(p, /module unload/), 'said');
+                is('card without a driver', p.look('alpha'), 'Active, 1 files, Hot Unload, on');
+            });
+            await row('a skipped module that is unskipped after the page was opened is injected by the switch', async (is) => {
+                mod('alpha', ['a'], 'disable', 'skip_mount');
+                mod('beta', ['b'], 'disable', 'skip_mount');
+                const p = await openPage();
+                await p.skip('alpha');
+                fs.rmSync(`${mods}/beta/skip_mount`);
+                await p.flip('alpha');
+                await p.flip('beta');
+                is('rules', rulesNow(), 'a b');
+                is('cards', `${p.look('alpha')}; ${p.look('beta')}`, Array(2).fill('Active, 1 files, Hot Unload, on').join('; '));
+                is('messages', quiet(p), '');
+            });
+            // the change itself worked: nothing is taken back, and the person learns that the card may be out of date
+            await row('the list cannot be read after a load or unload that worked: an error, the change stays, the button works on', async (is) => {
+                mod('alpha', ['a']);
+                mod('beta', ['b'], 'disable');
+                const p = await openPage();
+                const after = async (what, tap, rules) => {
+                    p.toasts.length = 0;
+                    set('listless');
+                    await tap();
+                    is(`${what}, rules`, rulesNow(), rules);
+                    is(`${what}, messages`, p.toasts.length, 1);
+                    is(`${what}, button`, /^Hot (Load|Unload)$/.test(p.look('alpha').split(', ')[2]) && !/busy/.test(p.look('alpha') + p.look('beta')), true);
+                    fs.rmSync(`${state}/listless`);
+                    await p.refresh();
+                };
+                await after('Hot Load', () => p.hot('alpha'), 'a');
+                is('card', p.look('alpha'), 'Active, 1 files, Hot Unload, on');
+                await after('Hot Unload', () => p.hot('alpha'), '');
+                is('card', p.look('alpha'), 'Inactive, no files, Hot Load, on');
+                await after('switched on', () => p.flip('beta'), 'b');
+                is('disable marker', marked('beta'), false);
+                await after('switched off', () => p.flip('beta'), '');
+                is('disable marker', marked('beta'), true);
+            });
+            await row('two taps on Hot Load, two moves of the switch and two modules in the same moment', async (is) => {
+                mod('alpha', ['a']);
+                mod('beta', ['b'], 'disable');
+                mod('delta', ['d']);
+                const p = await openPage();
+                set('calls');
+                await Promise.all([p.hot('alpha'), p.hot('alpha'), p.flip('beta'), p.hot('delta')]);
+                is('rules', rulesNow(), 'a b d');
+                is('loads', calls().filter((c) => c.startsWith('module load')).sort().join('; '), 'module load alpha; module load beta; module load delta');
+                is('cards', ['alpha', 'beta', 'delta'].map(p.look).join('; '), Array(3).fill('Active, 1 files, Hot Unload, on').join('; '));
+                set('calls');
+                const s = [p.flip('beta'), p.flip('beta')];
+                await Promise.all(s);
+                is('changes of a busy switch', calls().filter((c) => !c.startsWith('module list')).join('; '), 'module unload beta');
+                is('messages', quiet(p), '');
+            });
+            await row('a module name with quotes, spaces and a command in it is only a name', async (is) => {
+                const id = "o'dd $(touch pwned) x";
+                mod(id, ['a']);
+                const p = await openPage();
+                await p.hot(id);
+                is('rules after Hot Load', rulesNow(), 'a');
+                await p.flip(id);
+                is('off', `${rulesNow()}|${marked(id)}|${p.look(id)}`, '|true|Disabled, no files, Hot Load, off');
+                await p.flip(id);
+                is('on', `${rulesNow()}|${marked(id)}|${p.look(id)}`, 'a|false|Active, 1 files, Hot Unload, on');
+                is('messages', quiet(p), '');
+                is('command run', there(`${root}/pwned`), false);
+            });
+            await row('Skip and Unskip change the marker and leave the files as they are', async (is) => {
+                mod('alpha', ['a']);
+                const p = await openPage();
+                await p.skip('alpha');
+                is('skipped', `${marked('alpha', 'skip_mount')}|${p.look('alpha')}`, 'true|Skipped, no files, Hot Load, on');
+                await p.skip('alpha');
+                await p.hot('alpha');
+                await p.skip('alpha');
+                is('skipped while loaded', `${rulesNow()}|${p.look('alpha')}`, 'a|Loaded, 1 files, Hot Unload, on');
+                is('messages', quiet(p), '');
+            });
+            await row('the page opened again after a load refused in part shows the injected files', async (is) => {
+                mod('alpha', ['a', 'b']);
+                set('refuse', '/system/etc/b 20');
+                await (await openPage()).hot('alpha');
+                const p = await openPage();
+                is('card', p.look('alpha'), 'Active, 1 files, Hot Unload, on');
+                await p.hot('alpha');
+                is('rules after Hot Unload', rulesNow(), '');
+            });
+            await row('Hot Unload and Hot Load of an external module', async (is) => {
+                external('ext', ['a', 'b@10123']);
+                mod('alpha', ['z']);
+                const p = await openPage();
+                await p.hot('alpha');
+                await p.hot('ext');
+                is('unloaded', `${rulesNow()}|${p.look('ext')}`, 'z|Inactive, no files, Hot Load');
+                set('calls');
+                await p.hot('ext');
+                is('loaded', `${rulesNow()}|${p.look('ext')}`, 'a b@10123 z|Active, 2 files, Hot Unload');
+                is('nm commands', calls().join('; '), 'rule add /system/etc/a ext/files/a; rule add --uid 10123 /system/etc/b ext/files/b@10123; module list --json --only=ext');
+                is('messages', quiet(p), '');
+            });
+            await row('Hot Load of an external module whose last file is missing, or with every rule refused, keeps them saved', async (is) => {
+                external('ext', ['a', 'b']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('refuse', '/system/etc/a 20\n/system/etc/b 20');
+                await p.hot('ext');
+                is('all refused', `${rulesNow()}|${p.look('ext')}|${says(p, /errno 20\b/)}`, '|Inactive, no files, Hot Load|said');
+                set('refuse');
+                fs.rmSync(`${mods}/ext/files/b`);
+                await p.hot('ext');
+                is('last file missing', rulesNow(), 'a');
+                put(`${mods}/ext/files/b`);
+                await rest(p, 'ext');
+                is('file back', rulesNow(), 'a b');
+            });
+            await row('Hot Load of an external module while Safe Mode is on, or turned on during it, adds nothing more', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd']);
+                const p = await openPage();
+                await p.hot('ext');
+                put(safe);
+                await p.hot('ext');
+                is('Safe Mode on', `${rulesNow()}|${p.look('ext')}|${says(p, /Safe Mode is on/i)}`, '|Inactive, no files, Hot Load|said');
+                fs.rmSync(safe);
+                // the first file is missing, and Safe Mode comes on right before the rule of the last but one
+                fs.rmSync(`${mods}/ext/files/a`);
+                p.before = (c) => { if (/\brule add\b/.test(c) && c.includes('/system/etc/c')) put(safe); };
+                await p.hot('ext');
+                is('rules after Safe Mode came on', rulesNow().replace(/\bb\b/, ''), '');
+                p.before = null;
+                fs.rmSync(safe, { force: true });
+                put(`${mods}/ext/files/a`);
+                await rest(p, 'ext');
+                is('Safe Mode off again', rulesNow(), 'a b c d');
+            });
+        } finally { fs.rmSync(root, { recursive: true, force: true }); }
+
+        // a text of the page is in every language; two older ones are only in English so far
+        const locales = path.join(path.dirname(process.argv[2]), 'locales'), used = [...new Set([...src.matchAll(/translate\('([A-Za-z0-9_]+)'/g)].map((m) => m[1]))];
+        for (const f of fs.readdirSync(locales)) {
+            const texts = JSON.parse(fs.readFileSync(path.join(locales, f), 'utf8'));
+            for (const k of used) if (!(k in texts) && !['loading', 'save_failed'].includes(k)) fail(`text of the page: ${k} missing from locales/${f}`);
+        }
     }
 
     // colour picker: a typed colour sets the lightness the sliders use
