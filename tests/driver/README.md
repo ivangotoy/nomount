@@ -20,7 +20,7 @@ CASE(file_rule, "file rule: the text of the module's file is read")
 - `expect_str(what, got, want)`, `expect_int`, `expect_ok(what, call)`, `expect_error(what, call, ENOENT)`: the checks; `must(call)`: for the preparation
 - `text(format, ...)`: a new string; `error_name(result)`: "ok" or "ENOENT"
 - `boot()`; `boot_with(root kind, /data kind, /data flags)`: `/system/etc/{hosts,passwd}`, `/system/app/Clock/Clock.apk`, `/data/mod`
-- `mount_fs(kind, path, flags)`: `FS_EXT4 FS_F2FS FS_EROFS FS_SQUASHFS FS_TMPFS FS_FUSE FS_PROC FS_SYSFS`, flags `RO`, `CASEFOLD`
+- `mount_fs(kind, path, flags)`: `FS_EXT4 FS_F2FS FS_EROFS FS_SQUASHFS FS_TMPFS FS_FUSE FS_PROC FS_SYSFS FS_INCFS FS_VFAT`, flags `RO`, `CASEFOLD`
 - `mount_overlay(path, upper or NULL, lower)`, `bind_mount(from, path)`, `sys_umount(path)`; `->mnt_flags` takes `MNT_READONLY`, `MNT_NOEXEC`
 - `make_file(path, text)`, `make_file_as(path, text, mode, uid, gid)`, `make_dir(path, mode)`, `make_link(path, target)`, `make_hard_link(path, old)`, `make_whiteout(path)`, `make_casefold(path)`, `set_label(path, label)`: straight on the disk, before the name is used; folders above are made too
 - `disk_node(path)`: what is on the disk (`flags` takes `S_IMMUTABLE` and its like); `on_disk(folder, name)`: how often a name is there
@@ -41,7 +41,7 @@ CASE(file_rule, "file rule: the text of the module's file is read")
 ## What the model does not do
 - True parallel running: calls change places only at a `point()` or where they wait, so races of memory order do not show.
 - A page cache of its own: reads and mappings show what is on the disk, nothing is written through a mapping, nothing is ever written back.
-- Overlayfs is read-only (no copy to the upper layer). FUSE is a server that keeps the tree and lets everybody in. Case folding knows ASCII only.
+- Overlayfs is read-only (no copy to the upper layer). FUSE is a server that keeps the tree and lets everybody in. incfs lists its folders as f2fs does and has no pseudo files. vfat stands for every filesystem that the driver does not know by name: it is f2fs without xattrs. Case folding knows ASCII only.
 - Rights are owner, group (equal to the uid) and mode; uid 0 may all. SELinux labels are kept, never judged. One mount namespace.
 - `RENAME_WHITEOUT`, `O_TMPFILE`, ACLs, quotas, a full disk, file locks, leases and inotify. `cat()` ends at the first zero byte.
 - Without AddressSanitizer in the compiler only a write to freed memory is found, at the end of the case, not a read.

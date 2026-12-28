@@ -1,7 +1,7 @@
 /* Part of kernel.h: the filesystems. What is on "disk" is a tree of nodes; inodes and dentries are made from it by
  * the lookup, as each filesystem does it. A filesystem function that gets an inode or a file that is not its own
  * says so: the kernel would read foreign memory there. */
-enum { FS_EXT4, FS_F2FS, FS_EROFS, FS_SQUASHFS, FS_TMPFS, FS_FUSE, FS_OVERLAY, FS_PROC, FS_SYSFS };
+enum { FS_EXT4, FS_F2FS, FS_EROFS, FS_SQUASHFS, FS_TMPFS, FS_FUSE, FS_OVERLAY, FS_PROC, FS_SYSFS, FS_INCFS, FS_VFAT };
 enum { RO = 1, CASEFOLD = 2 }; /* mount_fs() flags: read-only; the filesystem can have case-insensitive folders */
 struct xattr { char *name, *value; size_t size; struct xattr *next; };
 struct entry { struct entry *next; char *name; struct node *node; u32 slot; };
@@ -763,7 +763,16 @@ static void fuse_check_file(struct file *f)
     if (f->f_op != &fuse_file_fops || f->private_data != f) fatal("FUSE takes its own data from a file that is not its own");
 }
 static int fuse_read_folio(struct file *f, void *folio) { fuse_check_file(f); return 0; }
+/* incfs read_folio(), get_incfs_node(): -EBADF for a file that is not its own */
+static int incfs_read_folio(struct file *f, void *folio)
+{
+    if (file_inode(f)->i_sb->kind != FS_INCFS) fatal("incfs refuses a page to a file that is not its own: the process that reads the mapping dies (SIGBUS)");
+    return 0;
+}
 static struct address_space_operations disk_aops OPS = { .read_folio = fs_read_folio, .direct_IO = fs_direct_IO };
+/* no O_DIRECT (squashfs, incfs, erofs before 5.15), or allowed by a flag that the filesystem's own open sets: see fs_open() */
+static struct address_space_operations page_aops OPS = { .read_folio = fs_read_folio };
+static struct address_space_operations incfs_aops OPS = { .read_folio = incfs_read_folio };
 static struct address_space_operations fuse_aops OPS = { .read_folio = fuse_read_folio, .direct_IO = fs_direct_IO };
 static struct address_space_operations tmpfs_aops OPS;
 static struct address_space_operations ovl_aops OPS = { .direct_IO = fs_direct_IO };
@@ -776,6 +785,12 @@ static ssize_t fs_read_iter(struct kiocb *iocb, struct iov_iter *to)
     if (kind == FS_FUSE) fuse_check_file(f);
     /* shmem_file_read_iter() and seq_read_iter() do not go through read_folio */
     if (kind == FS_TMPFS || kind == FS_PROC || kind == FS_SYSFS) return fs_direct_IO(iocb, to);
+    /* these three have a direct read of their own, in whole sectors (iomap_dio_rw()); before 6.13 erofs_file_read_iter()
+     * asks for them at the end of the file too */
+    if ((iocb->ki_flags & IOCB_DIRECT) && (kind == FS_EXT4 || kind == FS_F2FS || kind == FS_EROFS)) {
+        bool whole = !(((uintptr_t)to->buf | (u64)iocb->ki_pos | to->count) & 511);
+        return whole || ((kind != FS_EROFS || FROM(6, 13)) && iocb->ki_pos >= i_size_read(f->f_inode)) ? fs_direct_IO(iocb, to) : -EINVAL;
+    }
     return generic_file_read_iter(iocb, to);
 }
 /* generic_file_write_iter() and its like */
@@ -842,6 +857,11 @@ static int fs_open(struct inode *inode, struct file *f)
     if (S_ISREG(inode->i_mode) && !(f->f_flags & O_LARGEFILE) && i_size_read(inode) > (loff_t)MAX_NON_LFS) return -EOVERFLOW;
     if (IS_ENCRYPTED(inode)) inode->i_crypt_info = inode; /* fscrypt_file_open() loads the key */
     if (inode->i_sb->kind == FS_FUSE) f->private_data = f;
+#ifdef FMODE_CAN_ODIRECT
+    /* f2fs_file_open(), shmem_file_open() and ext4_file_open() */
+    if (S_ISREG(inode->i_mode) && (inode->i_sb->kind == FS_EXT4 ? FROM(6, 12) : FROM(6, 6) && (inode->i_sb->kind == FS_F2FS || inode->i_sb->kind == FS_TMPFS)))
+        f->f_mode |= FMODE_CAN_ODIRECT;
+#endif
     return 0;
 }
 static int fs_fsync(struct file *f, loff_t start, loff_t end, int datasync) { NODE(file_inode(f))->fsyncs++; return 0; }
@@ -1349,6 +1369,10 @@ static struct inode_operations sysfs_dir_iops OPS = { .lookup = sysfs_lookup, .g
 static struct inode_operations sysfs_file_iops OPS = { .getattr = fs_getattr, .setattr = fs_setattr, .listxattr = fs_listxattr };
 static struct inode_operations sysfs_link_iops OPS = { .get_link = fuse_get_link, .getattr = fs_getattr, .listxattr = fs_listxattr };
 
+/* incfs: files come by an ioctl of the installer and are read-only. Its folders stand here as those of f2fs below it do */
+static struct inode_operations incfs_dir_iops OPS = { .lookup = sysfs_lookup, .setattr = fs_setattr };
+static struct inode_operations incfs_file_iops OPS = { .setattr = fs_setattr, .getattr = fs_getattr, .listxattr = fs_listxattr };
+
 #define DIR_COMMON .read = generic_read_dir, .open = fs_open, .fsync = fs_fsync, .unlocked_ioctl = fs_ioctl, .compat_ioctl = fs_ioctl
 #define FILE_COMMON .llseek = generic_file_llseek, .open = fs_open, .fsync = fs_fsync, .unlocked_ioctl = fs_ioctl, .compat_ioctl = fs_ioctl, .read_iter = fs_read_iter
 #define WRITABLE .write_iter = fs_write_iter, .splice_write = iter_file_splice_write, .fallocate = fs_fallocate
@@ -1371,6 +1395,13 @@ static struct file_operations erofs_file_fops OPS = { .llseek = generic_file_lls
 static struct file_operations tmpfs_file_fops OPS = { FILE_COMMON, WRITABLE, .splice_read = fs_splice_read, .mmap = fs_mmap };
 static struct file_operations fuse_file_fops OPS = { FILE_COMMON, WRITABLE, .splice_read = fs_splice_read, .mmap = fs_mmap };
 static struct file_operations ovl_file_fops OPS = { .llseek = ovl_llseek, .open = ovl_open, .release = ovl_release, .read_iter = ovl_read_iter, .splice_read = generic_file_splice_read, .mmap = ovl_mmap };
+static struct file_operations incfs_dir_fops OPS = { .read = generic_read_dir, .llseek = generic_file_llseek, .open = fs_open,
+#ifdef NM_HAS_ITERATE
+    .iterate = f2fs_readdir };
+#else
+    .iterate_shared = f2fs_readdir };
+#endif
+static struct file_operations incfs_file_fops OPS = { .llseek = generic_file_llseek, .open = fs_open, .read_iter = generic_file_read_iter, .splice_read = fs_splice_read, .mmap = fs_mmap };
 static struct file_operations proc_file_fops OPS = { .llseek = generic_file_llseek, .open = fs_open, .read_iter = fs_read_iter };
 
 #define INODES(f) .alloc_inode = fs_alloc_inode, .free_inode = f, .statfs = fs_statfs
@@ -1379,18 +1410,22 @@ static struct super_operations erofs_sops OPS = { INODES(erofs_free_inode), .put
 static struct super_operations squashfs_sops OPS = { INODES(fs_free_inode), .put_super = fs_put_super };
 static struct super_operations tmpfs_sops OPS = { INODES(tmpfs_free_inode), .destroy_inode = tmpfs_destroy_inode, .drop_inode = generic_delete_inode, .evict_inode = fs_evict_inode, .put_super = fs_put_super };
 static struct super_operations fuse_sops OPS = { INODES(fs_free_inode), .drop_inode = generic_delete_inode, .evict_inode = fs_evict_inode };
+static struct super_operations incfs_sops OPS = { INODES(fs_free_inode), .evict_inode = fs_evict_inode };
 static struct super_operations ovl_sops OPS = { INODES(fs_free_inode), .drop_inode = generic_delete_inode, .destroy_inode = ovl_destroy_inode, .put_super = fs_put_super, .sync_fs = fs_sync };
 static struct super_operations proc_sops OPS = { INODES(fs_free_inode), .drop_inode = generic_delete_inode, .evict_inode = fs_evict_inode };
 static struct super_operations sysfs_sops OPS = { INODES(fs_free_inode), .drop_inode = generic_delete_inode, .evict_inode = sysfs_evict_inode };
 
 static const struct fs_type fs_types[] = {
-    [FS_EXT4] = { "ext4", EXT4_SUPER_MAGIC, &disk_sops, &disk_dir_iops, &disk_file_iops, &ext4_link_iops, &ext4_dir_fops, &disk_file_fops, &disk_aops, NULL, disk_xattrs, &disk_export_ops },
-    [FS_F2FS] = { "f2fs", F2FS_SUPER_MAGIC, &disk_sops, &disk_dir_iops, &disk_file_iops, &f2fs_link_iops, &f2fs_dir_fops, &disk_file_fops, &disk_aops, NULL, disk_xattrs, &disk_export_ops },
-    [FS_EROFS] = { "erofs", EROFS_SUPER_MAGIC_V1, &erofs_sops, &erofs_dir_iops, &erofs_file_iops, &erofs_link_iops, &erofs_dir_fops, &erofs_file_fops, &disk_aops, NULL, disk_xattrs, &disk_export_ops },
-    [FS_SQUASHFS] = { "squashfs", SQUASHFS_MAGIC, &squashfs_sops, &squashfs_dir_iops, &squashfs_file_iops, &squashfs_link_iops, &erofs_dir_fops, &erofs_file_fops, &disk_aops, NULL, disk_xattrs, NULL },
+    [FS_EXT4] = { "ext4", EXT4_SUPER_MAGIC, &disk_sops, &disk_dir_iops, &disk_file_iops, &ext4_link_iops, &ext4_dir_fops, &disk_file_fops, FROM(6, 12) ? &page_aops : &disk_aops, NULL, disk_xattrs, &disk_export_ops },
+    [FS_F2FS] = { "f2fs", F2FS_SUPER_MAGIC, &disk_sops, &disk_dir_iops, &disk_file_iops, &f2fs_link_iops, &f2fs_dir_fops, &disk_file_fops, FROM(6, 6) ? &page_aops : &disk_aops, NULL, disk_xattrs, &disk_export_ops },
+    [FS_EROFS] = { "erofs", EROFS_SUPER_MAGIC_V1, &erofs_sops, &erofs_dir_iops, &erofs_file_iops, &erofs_link_iops, &erofs_dir_fops, &erofs_file_fops, FROM(5, 15) ? &disk_aops : &page_aops, NULL, disk_xattrs, &disk_export_ops },
+    [FS_SQUASHFS] = { "squashfs", SQUASHFS_MAGIC, &squashfs_sops, &squashfs_dir_iops, &squashfs_file_iops, &squashfs_link_iops, &erofs_dir_fops, &erofs_file_fops, &page_aops, NULL, disk_xattrs, NULL },
     [FS_TMPFS] = { "tmpfs", TMPFS_MAGIC, &tmpfs_sops, &tmpfs_dir_iops, &tmpfs_file_iops, &tmpfs_link_iops, &tmpfs_dir_fops, &tmpfs_file_fops, &tmpfs_aops, NULL, tmpfs_xattrs, &encode_ops },
     [FS_FUSE] = { "fuse", FUSE_SUPER_MAGIC, &fuse_sops, &fuse_dir_iops, &fuse_file_iops, &fuse_link_iops, &fuse_dir_fops, &fuse_file_fops, &fuse_aops, &fuse_dops, fuse_xattrs, &encode_ops },
     [FS_OVERLAY] = { "overlay", OVERLAYFS_SUPER_MAGIC, &ovl_sops, &ovl_dir_iops, &ovl_file_iops, &ovl_link_iops, &ovl_dir_fops, &ovl_file_fops, &ovl_aops, &ovl_dops, ovl_xattrs, NULL },
     [FS_PROC] = { "proc", PROC_SUPER_MAGIC, &proc_sops, &proc_dir_iops, &proc_file_iops, &proc_link_iops, &proc_dir_fops, &proc_file_fops, NULL, NULL, NULL, NULL },
     [FS_SYSFS] = { "sysfs", SYSFS_MAGIC, &sysfs_sops, &sysfs_dir_iops, &sysfs_file_iops, &sysfs_link_iops, &sysfs_dir_fops, &proc_file_fops, NULL, &sysfs_dops, tmpfs_xattrs, NULL },
+    [FS_INCFS] = { "incfs", INCFS_MAGIC_NUMBER, &incfs_sops, &incfs_dir_iops, &incfs_file_iops, NULL, &incfs_dir_fops, &incfs_file_fops, &incfs_aops, &sysfs_dops, fuse_xattrs, NULL },
+    /* for every filesystem that the driver does not know by name: pages for any file as on f2fs, no xattrs; names in the case they are written in */
+    [FS_VFAT] = { "vfat", MSDOS_SUPER_MAGIC, &disk_sops, &disk_dir_iops, &disk_file_iops, NULL, &f2fs_dir_fops, &disk_file_fops, &disk_aops, NULL, NULL, &encode_ops },
 };
