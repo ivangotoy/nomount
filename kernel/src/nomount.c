@@ -1404,7 +1404,11 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
 
     if (unlikely(!info)) return -EIO;
     immutable = nm_is_immutable_fs(v_inode->i_sb);
-    if (immutable && info->r_inode) nm_sync_inode_size(v_inode, info->r_inode);
+    if (immutable && info->r_inode) {
+        nm_sync_inode_size(v_inode, info->r_inode);
+        nm_sync_inode_times(v_inode, info->r_inode);
+        v_inode->i_blocks = info->r_inode->i_blocks;
+    }
     if (immutable || unlikely(!info->r_path.dentry))
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
         generic_fillattr(IDMAP_CALL request_mask, v_inode, stat);
@@ -1423,8 +1427,8 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
         stat->dev = v_inode->i_sb->s_dev;
         stat->mode = nm_visible_mode(stat->mode);
 #ifdef STATX_ATTR_IMMUTABLE
-        /* what a stock file of these filesystems reports */
-        if (immutable) {
+        /* what a stock erofs file reports; squashfs has no getattr of its own */
+        if (immutable && v_inode->i_sb->s_magic != SQUASHFS_MAGIC) {
             stat->attributes |= STATX_ATTR_IMMUTABLE;
             stat->attributes_mask |= STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED;
         }
@@ -2843,8 +2847,6 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         if (deny_start < uid || deny_end > uid_end) return -EINVAL;
     }
 
-    if (!deny_start && !deny_end && uid == 0 && uid_end == UINT_MAX) uid_end = 0;
-
     char *r_buf = NULL;
     if (r_path && r_len && !(r_buf = kmemdup_nul(r_path, r_len, GFP_KERNEL))) return -ENOMEM;
 
@@ -2928,7 +2930,6 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
     bool stub_virtual = false;
 
     while (len > 1 && path[len - 1] == '/') len--;
-    if (!deny_start && !deny_end && uid == 0 && uid_end == UINT_MAX) uid_end = 0;
     if (!(node = nm_find_node(path, len, nm_name_hash(path, len))) || !(old = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex)))) return 0;
     while (pos < old->count &&
            (old->rules[pos].target_uid != uid || old->rules[pos].uid_end != uid_end ||

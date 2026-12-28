@@ -1235,6 +1235,21 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror "$R/tests/readdir_
 elif [ -n "$CC" ]; then bad "readdir model build"; cat "$W/cc.out"
 else skp "readdir model (no C compiler)"; fi
 
+# --- driver stat answer and uid rules: the functions cut from kernel/src, compiled with stand-ins
+drv_cut() { f=$1; shift; for p in "$@"; do sed -n "/^$p/,/^}/p" "$R/kernel/src/$f"; done; }
+{
+    drv_cut nomount.h 'struct nm_rule {' 'struct nm_rule_array {' 'static inline void nm_sync_inode_size(' 'static inline void nm_sync_inode_times(' 'static inline bool nm_is_immutable_fs('
+    echo '#if 0'; drv_cut nomount.c 'static int nm_getattr(struct vfsmount'
+} > "$W/driver_cut.h"
+drv_cut nomount.c 'static bool nm_rules_overlap(' 'static struct nm_rule \*nm_select_rule(' 'static inline void nm_copy_rule(' \
+    'static int nm_add_rule_locked(' 'static int nm_del_rule_locked(' > "$W/driver_cut_rules.h"
+if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$W" "$R/tests/driver_model.c" -o "$W/driver-model" 2>"$W/cc.out"; then
+    check "driver stat: size, times and blocks of an edited backing file, no birth time" "$W/driver-model" times
+    check "driver stat: the immutable attribute on erofs only" "$W/driver-model" immutable
+    check "driver rules: --uid-range all beside the global rule, each deleted alone" "$W/driver-model" uidall
+elif [ -n "$CC" ]; then bad "driver model build"; cat "$W/cc.out"
+else skp "driver model (no C compiler)"; fi
+
 # --- release cleanup (module-ci.sh release): delete only a release the forge still reports as a draft.
 # The publish PATCH may be applied by the forge while its reply is lost; deleting on "PUBLISHED != 1"
 # alone then removes a published release. Real: log/die/jget/api/cleanup and the publish statements
