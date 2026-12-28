@@ -365,6 +365,26 @@ CASE(one_uid, "a rule for one uid, a range and all but a range is seen by those 
     expect_int("delete", rule_del_for("/system/etc/new", ALL_BUT(10002, 10003)), 0);
     expect_str("after the delete", view(10001), stock);
 }
+CASE(uid_range_all, "a rule for the range of all uids stays beside the global rule, each is deleted alone")
+{
+    const struct who all = UIDS(0, UINT_MAX);
+    const char *path = "/system/etc/hosts";
+    boot();
+    make_file("/data/mod/global", "global");
+    make_file("/data/mod/all", "all");
+    for (int first = 0; first < 2; first++) {
+        expect_int("the first", rule_for(path, first ? "/data/mod/all" : "/data/mod/global", 0, first ? all : EVERYBODY), 0);
+        expect_int("the second", rule_for(path, first ? "/data/mod/global" : "/data/mod/all", 0, first ? EVERYBODY : all), 0);
+        expect_str("the list", rules(), "/system/etc/hosts -> /data/mod/all uids 0-4294967295; /system/etc/hosts -> /data/mod/global");
+        expect_str("uid 0", cat(0, path), "all");
+        expect_str("another uid", cat(10123, path), "all");
+        expect_int("delete the range", rule_del_for(path, all), 0);
+        expect_str("behind the delete", cat(10123, path), "global");
+        expect_int("delete the global rule", rule_del(path), 0);
+        expect_str("the list", rules(), "");
+        expect_str("behind both", cat(10123, path), "stock hosts");
+    }
+}
 CASE(excluded_uid, "an excluded uid sees the stock files, the others the rules")
 {
     const char *stock;
@@ -389,9 +409,7 @@ CASE(listing, "the listing of a big folder with injected and hidden names, each 
 {
     static const size_t sizes[] = { 32, 72, 400, 4096, 32768 };
     static const int kinds[] = { FS_EXT4, FS_F2FS, FS_EROFS, FS_TMPFS };
-    char *names[400];
-    const char *want;
-    int n = 0;
+    const char *want[ARRAY_SIZE(kinds)];
 
     boot_with(FS_EROFS, FS_F2FS, 0);
     for (int i = 0; i < 40; i++) make_file(text("/data/mod/new%03d", i), "new");
@@ -400,14 +418,22 @@ CASE(listing, "the listing of a big folder with injected and hidden names, each 
         mount_fs(kinds[k], top, 0);
         for (int i = 0; i < 200; i++) make_file(text("%s/dir/file%03d", top, i), "stock");
         for (int i = 0; i < 40; i++) must(rule(text("%s/dir/new%03d", top, i), text("/data/mod/new%03d", i)));
-        for (int i = 0; i < 200; i += 10) must(rule_hide(text("%s/dir/file%03d", top, i)));
+        char *names[400];
+        int n = 0;
+        for (int i = 0; i < 40; i++) names[n++] = text("new%03d", i);
+        for (int i = 0; i < 200; i++) {
+            const char *name = text("file%03d", i);
+            int answer = i % 10 ? 0 : rule_hide(text("%s/dir/%s", top, name));
+            /* the driver may refuse to hide a name that a tmpfs has (tmpfs_target.c) */
+            bool refused = kinds[k] == FS_TMPFS && (answer == -EOPNOTSUPP || answer == -EXDEV);
+            if (!refused) must(answer);
+            if (i % 10 || refused) names[n++] = (char *)name;
+        }
+        want[k] = sorted(names, n, " ");
     }
-    for (int i = 0; i < 200; i++) if (i % 10) names[n++] = text("file%03d", i);
-    for (int i = 0; i < 40; i++) names[n++] = text("new%03d", i);
-    want = sorted(names, n, " ");
     for (int k = 0; k < (int)ARRAY_SIZE(kinds); k++)
         for (int s = 0; s < (int)ARRAY_SIZE(sizes); s++)
-            expect_str(text("%s, buffers of %zu", fs_types[kinds[k]].name, sizes[s]), ls_with(0, text("/data/disk%d/dir", k), sizes[s], false), want);
+            expect_str(text("%s, buffers of %zu", fs_types[kinds[k]].name, sizes[s]), ls_with(0, text("/data/disk%d/dir", k), sizes[s], false), want[k]);
 }
 CASE(batch, "several rules in one request: a long one, its list and its delete")
 {

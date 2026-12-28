@@ -122,6 +122,12 @@ static void tmpfs_free_inode(struct inode *inode)
     if (S_ISLNK(inode->i_mode)) kfree(inode->i_link);
     fs_free_inode(inode);
 }
+/* shmem_destroy_inode(): from 6.7, here 6.12, the tree with the names of a folder lies in the same memory as two lists of a file, and
+ * only a folder that tmpfs made has set it up: any other finds what the last user left there, a lock that is never free */
+static void tmpfs_destroy_inode(struct inode *inode)
+{
+    if (FROM(6, 12) && S_ISDIR(inode->i_mode) && !FS_I(inode)->node) fatal("tmpfs waits for ever for the lock of a folder it did not make");
+}
 static struct inode_operations erofs_link_iops;
 static void erofs_free_inode(struct inode *inode)
 {
@@ -1371,7 +1377,7 @@ static struct file_operations proc_file_fops OPS = { .llseek = generic_file_llse
 static struct super_operations disk_sops OPS = { INODES(fs_free_inode), .drop_inode = generic_drop_inode, .evict_inode = fs_evict_inode, .put_super = fs_put_super, .sync_fs = fs_sync };
 static struct super_operations erofs_sops OPS = { INODES(erofs_free_inode), .put_super = fs_put_super };
 static struct super_operations squashfs_sops OPS = { INODES(fs_free_inode), .put_super = fs_put_super };
-static struct super_operations tmpfs_sops OPS = { INODES(tmpfs_free_inode), .drop_inode = generic_delete_inode, .evict_inode = fs_evict_inode, .put_super = fs_put_super };
+static struct super_operations tmpfs_sops OPS = { INODES(tmpfs_free_inode), .destroy_inode = tmpfs_destroy_inode, .drop_inode = generic_delete_inode, .evict_inode = fs_evict_inode, .put_super = fs_put_super };
 static struct super_operations fuse_sops OPS = { INODES(fs_free_inode), .drop_inode = generic_delete_inode, .evict_inode = fs_evict_inode };
 static struct super_operations ovl_sops OPS = { INODES(fs_free_inode), .drop_inode = generic_delete_inode, .destroy_inode = ovl_destroy_inode, .put_super = fs_put_super, .sync_fs = fs_sync };
 static struct super_operations proc_sops OPS = { INODES(fs_free_inode), .drop_inode = generic_delete_inode, .evict_inode = fs_evict_inode };

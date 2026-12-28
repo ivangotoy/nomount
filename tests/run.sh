@@ -1949,6 +1949,15 @@ assert sorted(m["modId"] for m in d["mods"]) == ["alpha", "beta", "gamma"]' "$W/
         rm -rf "$ed/aa"
     else bad "nm.c build with NM_DEFAULT_TARGETS"; cat "$W/cc.out"
     fi
+    # a target the driver cannot take (EOPNOTSUPP): nm shows the number, a module's other rules still reach the driver
+    mkdir -p "$W/nomod/etc/nm-fake-dir"; : > "$W/nomod/etc/nm-fake-dir/a"; : > "$W/nomod/etc/nm-fake-dir/b"; refused='nm: the driver refused the request: errno 95'
+    export NM_FAKE_ADD_ERRNO=95; nm_split rule add /a /b; rc=$?; unset NM_FAKE_ADD_ERRNO
+    [ "$rc" -eq 1 ] && grep -qxF "$refused" "$W/nm.stderr" && ! grep -q 'same filesystem' "$W/nm.stderr" && ok "nm rule add of a target that is not supported: exit 1, errno 95 on stderr" ||
+        bad "nm rule add of a target that is not supported (rc=$rc): $(cat "$W/nm.stderr")"
+    export NM_FAKE_ADD_FAIL=/etc/nm-fake-dir/a:95; nm_split module load "$W/nomod" --targets=etc; rc=$?; unset NM_FAKE_ADD_FAIL
+    [ "$rc" -eq 1 ] && grep -q 'errno 95$' "$W/nm.stderr" && grep -qx 'nm_load_status=1' "$W/nm.stderr" && grep -qx 'path=/etc/nm-fake-dir/a' "$W/drv.log" && grep -qx 'path=/etc/nm-fake-dir/b' "$W/drv.log" &&
+        ok "nm module load with a target that is not supported: nm_load_status=1, errno 95, the other rule is sent" ||
+        bad "nm module load with a target that is not supported (rc=$rc): $(grep '^path=' "$W/drv.log" | tr '\n' ' ') $(cat "$W/nm.stderr")"
 else
     if [ -n "$CC" ]; then bad "nm.c fake-driver build"; cat "$W/cc.out"; else skp "nm CLI fake-driver tests (no C compiler)"; fi
 fi
@@ -1959,18 +1968,15 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror "$R/tests/readdir_
 elif [ -n "$CC" ]; then bad "readdir model build"; cat "$W/cc.out"
 else skp "readdir model (no C compiler)"; fi
 
-# --- driver stat answer and uid rules: the functions cut from kernel/src, compiled with stand-ins
+# --- driver stat answer: the functions cut from kernel/src, compiled with stand-ins
 drv_cut() { f=$1; shift; for p in "$@"; do sed -n "/^$p/,/^}/p" "$R/kernel/src/$f"; done; }
 {
-    drv_cut nomount.h 'struct nm_rule {' 'struct nm_rule_array {' 'static inline void nm_sync_inode_size(' 'static inline void nm_sync_inode_times(' 'static inline bool nm_is_immutable_fs('
+    drv_cut nomount.h 'static inline void nm_sync_inode_size(' 'static inline void nm_sync_inode_times(' 'static inline bool nm_is_immutable_fs('
     echo '#if 0'; drv_cut nomount.c 'static int nm_getattr(struct vfsmount'
 } > "$W/driver_cut.h"
-drv_cut nomount.c 'static bool nm_rules_overlap(' 'static struct nm_rule \*nm_select_rule(' 'static inline void nm_copy_rule(' \
-    'static int nm_add_rule_locked(' 'static int nm_del_rule_locked(' > "$W/driver_cut_rules.h"
 if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$W" "$R/tests/driver_model.c" -o "$W/driver-model" 2>"$W/cc.out"; then
     check "driver stat: size, times and blocks of an edited backing file, no birth time" "$W/driver-model" times
     check "driver stat: the immutable attribute on erofs only" "$W/driver-model" immutable
-    check "driver rules: --uid-range all beside the global rule, each deleted alone" "$W/driver-model" uidall
 elif [ -n "$CC" ]; then bad "driver model build"; cat "$W/cc.out"
 else skp "driver model (no C compiler)"; fi
 

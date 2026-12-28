@@ -1,12 +1,10 @@
 /*
- * Host test of driver functions that need no kernel around them: nm_getattr()
- * and the uid rules of a path (nm_add_rule_locked, nm_del_rule_locked,
- * nm_select_rule). Their text is cut from kernel/src/nomount.c and nomount.h
- * by tests/run.sh into driver_cut.h; everything below that they call is a stand-in.
- *   driver_model times|immutable|uidall   exit 0 when the case passes
+ * Host test of a driver function that needs no kernel around it: nm_getattr().
+ * Its text is cut from kernel/src/nomount.c and nomount.h by tests/run.sh into
+ * driver_cut.h; everything below that it calls is a stand-in.
+ *   driver_model times|immutable   exit 0 when the case passes
  */
 #include <errno.h>
-#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,27 +30,9 @@ typedef int64_t loff_t;
 #define STATX_BTIME 0x800
 #define IDMAP_ARG struct mnt_idmap *idmap,
 #define IDMAP_CALL idmap,
-#define NM_FLAG_IS_DIR (1 << 0)
-#define NM_FLAG_VIRTUAL_DIR (1 << 1)
-#define NM_FLAG_OPAQUE (1 << 3)
-#define NM_NODE_HAS_ANCHOR (1 << 1)
-#define NM_NODE_HAS_OPAQUE (1 << 2)
-#define GFP_KERNEL 0
 #define likely(x) (x)
 #define unlikely(x) (x)
-#define max(a, b) ((a) > (b) ? (a) : (b))
-#define min(a, b) ((a) < (b) ? (a) : (b))
-#define swap(a, b) do { __typeof__(a) t_ = (a); (a) = (b); (b) = t_; } while (0)
 #define READ_ONCE(x) (x)
-#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
-#define PTR_ERR(p) ((int)(intptr_t)(p))
-#define lockdep_is_held(l) 1
-#define rcu_dereference_check(p, c) (p)
-#define rcu_dereference_protected(p, c) (p)
-#define rcu_access_pointer(p) (p)
-#define rcu_assign_pointer(p, v) ((p) = (v))
-#define RCU_INIT_POINTER(p, v) ((p) = (v))
-#define hash_add(ht, n, h) ((void)(h))
 
 struct mnt_idmap { int unused; };
 struct super_block { unsigned long s_magic; unsigned int s_dev; };
@@ -78,15 +58,6 @@ struct kstat {
     u32 result_mask;
 };
 struct nm_inode_info { struct path r_path; struct inode *r_inode; };
-struct nm_node {
-    struct nm_rule_array *rules;
-    void *children;
-    struct nm_node *parent;
-    u32 path_hash;
-    u16 path_len;
-    u8 flags;
-    const char *path;
-};
 
 static struct inode *d_backing_inode(struct dentry *d) { return d->d_inode; }
 static loff_t i_size_read(struct inode *i) { return i->i_size; }
@@ -113,49 +84,7 @@ static int vfs_getattr_nosec(const struct path *p, struct kstat *st, u32 mask, u
     return 0;
 }
 
-struct nm_rule;
-struct nm_rule_array;
-static bool nm_shutdown_released;
-static struct nm_node *the_node;   /* the one path of the uid case */
-static int nm_prepare_rule(const char *, u32, unsigned int, unsigned int, unsigned int, unsigned int, struct nm_rule *);
-static struct nm_rule_array *nm_alloc_rule_array(int);
-static void nm_publish_rules_locked(struct nm_node *n, struct nm_rule_array *a, struct nm_rule_array *old) { n->rules = a; free(old); }
-static void nm_retire_array_locked(struct nm_rule_array *a) { free(a); }
-static void nm_retire_node_locked(struct nm_node *n) { (void)n; }
-static void nm_delete_child_locked(struct nm_node *n, bool clear) { (void)n; (void)clear; }
-static int nm_unlink_branch_locked(struct nm_node *n, bool keep) { (void)keep; free(n->rules); n->rules = NULL; return 0; }
-static int nm_revert_to_anchor_locked(struct nm_node *n, struct nm_rule_array *old) { (void)n; (void)old; return -EINVAL; }
-static u32 nm_name_hash(const char *s, size_t len) { (void)s; return (u32)len; }
-static struct nm_node *nm_find_node(const char *p, u16 len, u32 h) { (void)p; (void)len; (void)h; return the_node; }
-static struct nm_node *nm_alloc_node(const char *p, u16 len, u32 h) { (void)p; (void)len; (void)h; return the_node; }
-static void nm_resolve_anchor_locked(struct nm_node *n) { (void)n; }
-static int nm_check_dir_rule_sb(const char *p, u16 len, const struct nm_rule *r) { (void)p; (void)len; (void)r; return 0; }
-static int nm_generate_virtual_topology(struct nm_node *n, unsigned int uid) { (void)n; (void)uid; return 0; }
-static void nm_invalidate_cached_child(const char *p, u16 len) { (void)p; (void)len; }
-static void path_get(struct path *p) { (void)p; }
-static void path_put(struct path *p) { (void)p; }
-static void kfree(void *p) { free(p); }
-static char *kmemdup_nul(const char *s, size_t len, int gfp) { (void)gfp; return strndup(s, len); }
-
 #include "driver_cut.h"
-
-static struct nm_rule_array nm_virtual_parent_rules;
-static struct nm_rule_array *nm_alloc_rule_array(int count)
-{
-    struct nm_rule_array *a = calloc(1, sizeof(*a) + (size_t)count * sizeof(struct nm_rule));
-    if (a) a->count = count;
-    return a;
-}
-/* the flags tell the rules apart */
-static int nm_prepare_rule(const char *r_path, u32 flags, unsigned int uid, unsigned int uid_end,
-                           unsigned int deny_start, unsigned int deny_end, struct nm_rule *out)
-{
-    (void)r_path;
-    *out = (struct nm_rule){ .flags = (u16)flags, .target_uid = uid, .uid_end = uid_end, .deny_start = deny_start, .deny_end = deny_end };
-    return 0;
-}
-
-#include "driver_cut_rules.h"
 
 static int failed;
 static void expect(const char *what, long long got, long long want)
@@ -194,29 +123,6 @@ static void times(unsigned long magic)
     expect("blocks of a small file kept in its inode", (long long)stat_after_edit(magic, 0).blocks, 1);
 }
 
-#define V "/system/etc/x"
-#define ADD(flag, a, b) nm_add_rule_locked(V, NULL, sizeof(V) - 1, 0, flag, a, b, 0, 0)
-#define DEL(a, b) nm_del_rule_locked(V, sizeof(V) - 1, a, b, 0, 0)
-enum { GLOBAL = 1 << 8, ALL = 1 << 9 };
-static int selected(unsigned int uid) { struct nm_rule *r = nm_select_rule(the_node, uid); return r ? r->flags : 0; }
-
-static void uidall(bool global_first)
-{
-    struct nm_node n = { .path = V, .path_len = sizeof(V) - 1 };
-    the_node = &n;
-    expect("add first", global_first ? ADD(GLOBAL, 0, 0) : ADD(ALL, 0, UINT_MAX), 0);
-    expect("add second", global_first ? ADD(ALL, 0, UINT_MAX) : ADD(GLOBAL, 0, 0), 0);
-    expect("rules of the path", n.rules->count, 2);
-    expect("scoped rules of the path", n.rules->uid_count, 1);
-    expect("rule of uid 0", selected(0), ALL);
-    expect("rule of uid 10123", selected(10123), ALL);
-    expect("delete the scoped rule", DEL(0, UINT_MAX), 0);
-    expect("rules left", n.rules ? n.rules->count : 0, 1);
-    expect("rule of uid 10123 after the delete", selected(10123), GLOBAL);
-    expect("delete the global rule", DEL(0, 0), 0);
-    expect("no rule left", n.rules == NULL, 1);
-}
-
 int main(int argc, char **argv)
 {
     const char *t = argc > 1 ? argv[1] : "";
@@ -229,9 +135,6 @@ int main(int argc, char **argv)
         expect("erofs attributes_mask", (long long)e.attributes_mask, STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED | STATX_ATTR_DAX);
         expect("squashfs attributes", (long long)s.attributes, 0);
         expect("squashfs attributes_mask", (long long)s.attributes_mask, STATX_ATTR_DAX);
-    } else if (!strcmp(t, "uidall")) {
-        uidall(true);
-        uidall(false);
     } else return 2;
     return failed;
 }
