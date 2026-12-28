@@ -477,9 +477,14 @@ static inline struct nm_sop *nm_get_nm_sop(const struct super_operations *sop) {
     return NULL;
 }
 
-static inline const struct dentry_operations *nm_get_orig_dops(struct nm_dir_ops *iop)
+/* the dentry's own table where it has a copy: one folder of proc holds entries of several tables (kernel files, pids) */
+static inline const struct dentry_operations *nm_get_orig_dops(struct nm_dir_ops *iop, const struct dentry *dentry)
 {
-    return iop ? smp_load_acquire(&iop->orig_dops) : NULL;
+    const struct dentry_operations *dop = READ_ONCE(dentry->d_op);
+
+    if (!iop) return NULL;
+    if (dop && dop != &nm_dops && dop->d_revalidate == nm_dops.d_revalidate) return container_of(dop, struct nm_fake_dops, fake)->orig;
+    return smp_load_acquire(&iop->orig_dops);
 }
 
 static inline int nm_call_orig_revalidate(const struct dentry_operations *dops, struct inode *parent_inode,

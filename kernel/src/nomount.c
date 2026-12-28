@@ -420,7 +420,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct nm_inode_info *bound = inode && nm_inode_is_virtual(inode) ? rcu_dereference(inode->i_private) : NULL;
     if (unlikely(!bound && (!parent_node || !rcu_access_pointer(parent_node->children)))) {
         rcu_read_unlock();
-        return nm_call_orig_revalidate(nm_get_orig_dops(iop), parent_inode, name, dentry, flags);
+        return nm_call_orig_revalidate(nm_get_orig_dops(iop, dentry), parent_inode, name, dentry, flags);
     }
 
     struct nm_node *node = bound ? bound->node : NULL;
@@ -452,7 +452,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 
     if (has_rule)
         return nm_drop_dentry(dentry, flags);
-    return nm_call_orig_revalidate(nm_get_orig_dops(iop), parent_inode, name, dentry, flags);
+    return nm_call_orig_revalidate(nm_get_orig_dops(iop, dentry), parent_inode, name, dentry, flags);
 }
 
 
@@ -969,6 +969,9 @@ static void nm_hijacked_evict_inode(struct inode *inode)
         nm_destroy_virtual_inode(inode);
         truncate_inode_pages_final(&inode->i_data);
         clear_inode(inode);
+        /* tmpfs frees by type (a link's text, a folder's name tree), and it set up neither for this inode; the permission
+         * bits stay for an RCU path walk, a block device's type for evict(), which on 5.10 puts i_bdev by it */
+        if ((inode->i_mode & S_IFMT) != S_IFBLK) inode->i_mode &= ~S_IFMT;
         return;
     }
     nm_destroy_hijacked_inode(inode);
@@ -1896,7 +1899,8 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
     ops->orig_fop = fop;
     ops->orig_dops = NULL;
     ops->node = node;
-    ops->sb_pseudo = nm_is_pseudo_fs(inode->i_sb);
+    /* proc keeps the stock entry an excluded uid looked up: it needs the revalidation, or everybody gets that entry */
+    ops->sb_pseudo = nm_is_pseudo_fs(inode->i_sb) && inode->i_sb->s_magic != PROC_SUPER_MAGIC;
     if (iop) {
         ops->fake_iop = *iop;
         ops->fake_iop.lookup = nm_hijacked_lookup;
@@ -2793,6 +2797,29 @@ static int nm_check_dir_rule_sb(const char *v_path, u16 v_len, const struct nm_r
     return err;
 }
 
+/* a name on tmpfs or ramfs is its dentry and nothing else: dropped for a rule it never comes back, so a rule for a name
+ * that is there already is refused */
+static int nm_check_tmpfs_name(const char *v_path, u16 v_len)
+{
+    struct path parent;
+    struct dentry *stock;
+    char *buf;
+    int name = v_len, err;
+
+    while (v_path[name - 1] != '/') name--;
+    if (!(buf = kmemdup_nul(v_path, name, GFP_KERNEL))) return -ENOMEM;
+    err = kern_path(buf, LOOKUP_FOLLOW, &parent);
+    kfree(buf);
+    if (err) return 0;
+    if (parent.dentry->d_sb->s_magic == TMPFS_MAGIC || parent.dentry->d_sb->s_magic == RAMFS_MAGIC) {
+        stock = nm_hash_and_lookup(parent.dentry, &(struct qstr)QSTR_INIT(v_path + name, v_len - name));
+        if (stock && d_is_positive(stock) && !nm_inode_is_virtual(d_inode(stock))) err = -EOPNOTSUPP;
+        dput(stock);
+    }
+    path_put(&parent);
+    return err;
+}
+
 static void nm_invalidate_cached_child(const char *path, u16 len)
 {
     char *buf;
@@ -2852,6 +2879,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
     kfree(r_buf);
     if (err) return err;
     if ((err = nm_check_dir_rule_sb(v_path, v_len, &new_rule))) goto out_rule;
+    if ((err = nm_check_tmpfs_name(v_path, v_len))) goto out_rule;
 
     u32 hash = nm_name_hash(v_path, v_len);
     fresh = !(node = nm_find_node(v_path, v_len, hash));
