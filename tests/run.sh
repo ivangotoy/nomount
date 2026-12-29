@@ -1943,8 +1943,9 @@ for d in sys.argv[1:]: os.setxattr(d, "trusted.overlay.opaque", b"y")' "$om/etc/
             ok "nm module load ($drv driver): a rule refused on the second pass fails the load, nm_load_status=1" ||
             bad "nm module load second-pass refusal, $drv driver (rc=$rc): $(grep '^cmd=\|^path=' "$W/drv.log" | tr '\n' ' ') $(cat "$W/nm.stderr")"
     done
+    # the dead link has no rule, a delete for it changes nothing
     nm_split module unload "$wm" --targets=etc; rc=$?
-    [ "$rc" -eq 0 ] && [ "$(grep '^path=' "$W/drv.log" | LC_ALL=C sort | tr '\n' ' ')" = 'path=/etc/empty_rep path=/etc/link_dir/f path=/etc/link_file path=/etc/link_rdir path=/etc/link_rdir/g path=/etc/plain/file.conf path=/etc/rep_dir path=/etc/rep_dir/a path=/etc/rm_dir path=/etc/rm_dir/hidden ' ] &&
+    [ "$rc" -eq 0 ] && [ "$(grep '^path=' "$W/drv.log" | grep -v '^path=/etc/dangling$' | LC_ALL=C sort | tr '\n' ' ')" = 'path=/etc/empty_rep path=/etc/link_dir/f path=/etc/link_file path=/etc/link_rdir path=/etc/link_rdir/g path=/etc/plain/file.conf path=/etc/rep_dir path=/etc/rep_dir/a path=/etc/rm_dir path=/etc/rm_dir/hidden ' ] &&
         ok "nm module unload: also walks under a .remove dir, deletes every rule" || bad "nm module unload walk (rc=$rc): $(grep '^path=' "$W/drv.log" | tr '\n' ' ')"
     # nm module list --json, the listing the WebUI reads, over a modules dir of fixtures (nm built with NM_MODULES_DIR):
     # name from module.prop (JSON-escaped), disable and skip_mount, file counts from the driver's rules by real path and
@@ -2740,6 +2741,343 @@ nm_${a}_status=1" || { r=1; break 2; }
         [ "$r" -eq 0 ] && ok "$t" || lk_bad "$t, $a $e"
     else bad "nm.c build with stand-ins for readdir and stat"; cat "$W/cc.out"
     fi
+
+    # --- nm module unload: which rules are left. The driver keeps its rules from one nm to the next (NM_FAKE_STATE); it lists
+    # the real path a rule has now, so what happens to a module's files after its load is written into its rules here as the
+    # driver would list it (tests/driver/rule_list.c): " (deleted)" behind a file that was deleted, the new place of a folder
+    # that was moved. $ul/root shows what the rules inject (NM_FAKE_ROOT), for the links of a module that lead there
+    ul="$W/unload"; mkdir -p "$ul/modules"; ul=$(cd -P "$ul" && pwd); um="$ul/modules"; ur="$ul/root"; trash=/data/adb/ksu/hot_install_trash
+    if "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main "-DNM_MODULES_DIR=\"$um\"" -Dreaddir=nm_test_readdir \
+            '-Dstat(p,s)=nm_test_stat(p,s)' -c "$R/userspace/src/nm.c" -o "$ul/nm.o" 2>"$W/cc.out" &&
+       "$CC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$ul/nm.o" -o "$ul/nm" 2>>"$W/cc.out"; then
+        # ul_nm [NM_FAKE_X=<value> ...] <nm arguments>: the device has the partitions system and vendor
+        ul_nm() {
+            : > "$W/drv.log"; rm -rf "$W/drv.log.gone"
+            ( export "NM_FAKE_LOG=$W/drv.log" "NM_FAKE_STATE=$ul/state" "NM_FAKE_DIRS=/system /vendor" NM_FAKE_PAGE=1000
+              while case $1 in NM_FAKE_*=*) : ;; *) false ;; esac; do export "$1"; shift; done
+              # shellcheck disable=SC2086
+              exec $to "$ul/nm" "$@" ) > "$W/nm.stdout" 2> "$W/nm.stderr"
+            rc=$?
+        }
+        # a preparation that fails makes the row wrong
+        ul_must() { ul_nm "$@"; [ "$rc" -eq 0 ] || ul_wrong="$ul_wrong [$*: rc=$rc $(tr '\n' ' ' < "$W/nm.stderr")]"; }
+        ul_new() { rm -rf "$um" "$ur" "$ul/state" "$ul/store"; mkdir -p "$um" "$ur" "$ul/state" "$ul/store"; : > "$ul/state/rules"; }
+        # ul_files <module>/<path> ...: files of modules; ul_load <module> ...
+        ul_files() { for f in "$@"; do mkdir -p "$um/${f%/*}"; echo "$f" > "$um/$f"; done; }
+        ul_load() { for f in "$@"; do ul_must module load "$um/$f"; done; }
+        # files of modules were deleted since their load
+        ul_gone() {
+            while IFS= read -r f; do
+                r="/${f##* /}"
+                case $r in "$ul"/*) [ -e "$r" ] || [ -L "$r" ] || f="$f (deleted)" ;; esac
+                printf '%s\n' "$f"
+            done < "$ul/state/rules" > "$ul/rules.new"
+            mv "$ul/rules.new" "$ul/state/rules"
+        }
+        # the hot install of metainstall.sh deletes the module's folder, the one of KernelSU moves it to <id>.<nanoseconds>
+        # below its trash folder; both then put the new version in its place, the rules stay
+        ul_replaced() { rm -rf "${um:?}/$1"; ul_gone; }
+        ul_stashed() { rm -rf "${um:?}/$1"; sed "s| $um/$1/| $trash/$1.$2/|" "$ul/state/rules" > "$ul/rules.new"; mv "$ul/rules.new" "$ul/state/rules"; }
+        # the rules that are left, "<path> <module>/<file>;", with "<flags> <uid> <uid_end> <deny_start> <deny_end> " in front of
+        # one that is no plain rule for everybody
+        ul_left() { sed -e "s| $um/| |" -e "s| $ul/store/| store/|" -e "s| $trash/| trash/|" -e 's/^0 0 0 0 0 //' "$ul/state/rules" | LC_ALL=C sort | tr '\n' ';'; }
+        # ul_want <rules left> [status, 0 without one, "any"]: after the last nm; ul_end <row> ends a row with all its checks
+        ul_wrong=
+        ul_want() {
+            got=$(ul_left); s=${2:-0}
+            [ "$got" = "$1" ] || ul_wrong="$ul_wrong [${at:+$at: }left '$got', want '$1']"
+            [ "$s" = any ] || [ "$rc" = "$s" ] && { ! grep -q '^nm_unload_status=' "$W/nm.stderr" || grep -qx "nm_unload_status=$rc" "$W/nm.stderr"; } ||
+                ul_wrong="$ul_wrong [${at:+$at: }rc=$rc $(tr '\n' ' ' < "$W/nm.stderr")]"
+        }
+        ul_end() { [ -z "$ul_wrong" ] && ok "$1" || bad "$1:$(printf '%s' "$ul_wrong" | cut -c 1-1500)"; ul_wrong=; at=; }
+        ul_drivers='current older oldest pages'
+        # the options that stand for a driver: one-page requests, no end mark, a list with few rules in each page
+        ul_driver() { at="$1 driver"; case $1 in older) o=NM_FAKE_ONE_PAGE=1 ;; oldest) o='NM_FAKE_ONE_PAGE=1 NM_FAKE_NO_END=1' ;; pages) o=NM_FAKE_PAGE=1 ;; *) o=NM_FAKE_PAGE=1000 ;; esac; }
+
+        # - two modules with the same path: the one loaded last has the rule
+        for drv in $ul_drivers; do
+            ul_driver "$drv"; ul_new; ul_files A/system/etc/a A/system/etc/x A/system/vendor/lib/y B/system/etc/x B/system/vendor/lib/y B/system/etc/b; ul_load A B
+            # shellcheck disable=SC2086
+            ul_nm $o module unload "$um/A"; ul_want '/system/etc/b B/system/etc/b;/system/etc/x B/system/etc/x;/vendor/lib/y B/system/vendor/lib/y;'
+        done
+        ul_end "nm module unload: a file that another module, loaded later, has at the same path stays"
+        for p in "$um/A/" "$um/./A" "$um/B/../A" A ./A; do
+            at=$p; ul_new; ul_files A/system/etc/x B/system/etc/x; ul_load A B
+            f=$(pwd); cd "$um" && ul_nm module unload "$p"; cd "$f" || exit 1; ul_want '/system/etc/x B/system/etc/x;'
+        done
+        ul_end "nm module unload: the file of the other module stays however the module's folder is written"
+        for drv in $ul_drivers; do
+            ul_driver "$drv"; ul_new; ul_files A/system/etc/x B/system/etc/x A/system/etc/a; ul_load A B
+            # shellcheck disable=SC2086
+            ul_nm $o module unload "$um/B"; ul_want '/system/etc/a A/system/etc/a;'
+            ul_load A; ul_want '/system/etc/a A/system/etc/a;/system/etc/x A/system/etc/x;'
+        done
+        ul_end "nm module unload: the module loaded last goes, the file of the other one at its path is back with that one's next load"
+        ul_new; ul_files A/system/etc/x B/system/etc/x; ul_load B; ul_nm module unload "$um/A"; ul_want '/system/etc/x B/system/etc/x;'
+        ul_end "nm module unload: a module that is not loaded takes no file from a loaded one with the same path"
+        ul_new; ul_files A/system/etc/a A/vendor/y B/system/etc/b; ul_load B; ul_nm module unload "$um/A"; ul_want '/system/etc/b B/system/etc/b;'
+        ul_nm module unload "$um/B"; ul_want ''; ul_nm module unload "$um/B"; ul_want ''
+        ul_end "nm module unload: a module that is not loaded, or no longer, is no error"
+        ul_new; ul_files A/system/etc/x/.remove A/system/etc/d/.remove A/system/etc/d/in A/system/app/Y/.replace A/system/app/Y/a B/system/etc/x B/system/etc/d/in B/system/app/Y/.replace B/system/app/Y/b
+        ul_load A B; ul_nm module unload "$um/A"
+        ul_want '/system/app/Y/b B/system/app/Y/b;/system/etc/d/in B/system/etc/d/in;/system/etc/x B/system/etc/x;8 0 0 0 0 /system/app/Y B/system/app/Y;'
+        ul_end "nm module unload: a file or folder that another module, loaded later, has at a path that this one hides or replaces stays"
+        ul_new; ul_files A/system/app/Y/.replace A/system/app/Y/a B/system/app/Y/b B/system/app/Y/sub/c; ul_load A B; ul_nm module unload "$um/A"
+        ul_want '/system/app/Y/b B/system/app/Y/b;/system/app/Y/sub/c B/system/app/Y/sub/c;'
+        ul_end "nm module unload: the files that another module has in a folder that this one replaces stay"
+
+        # - what a module no longer has
+        for drv in $ul_drivers; do
+            ul_driver "$drv"; ul_new; ul_files A/system/etc/keep A/system/etc/old A/system/etc/sub/deep/old A/system/vendor/old B/system/etc/b; ul_load A B
+            rm -rf "$um/A/system/etc/old" "$um/A/system/etc/sub" "$um/A/system/vendor"; ul_gone
+            # shellcheck disable=SC2086
+            ul_nm $o module unload "$um/A"; ul_want '/system/etc/b B/system/etc/b;'
+        done
+        ul_end "nm module unload: the rules of files, folders and partitions that the module lost after its load go"
+        ul_new; ul_files A/system/etc/only; ul_load A; rm -rf "$um/A/system"; ul_gone; ul_nm module unload "$um/A"; ul_want ''
+        ul_end "nm module unload: a module that has no partition folder any more loses its rules"
+        ul_new; ul_files A/system/etc/old A/system/etc/out; ul_load A; mv "$um/A/system/etc/old" "$um/A/system/etc/new"; mv "$um/A/system/etc/out" "$um/A/kept"
+        sed -e "s|$um/A/system/etc/old|$um/A/system/etc/new|" -e "s|$um/A/system/etc/out|$um/A/kept|" "$ul/state/rules" > "$ul/rules.new"; mv "$ul/rules.new" "$ul/state/rules"
+        ul_nm module unload "$um/A"; ul_want ''
+        ul_end "nm module unload: the rule of a file that was renamed after the load goes"
+        for l in "" loaded; do
+            at=$l; ul_new; ul_files A/system/etc/x A/system/etc/old B/system/etc/b; ul_load A B; ul_replaced A; ul_files A/system/etc/x A/system/etc/new; [ -z "$l" ] || ul_load A
+            ul_nm module unload "$um/A"; ul_want '/system/etc/b B/system/etc/b;'
+            at="$l, KernelSU"; ul_new; ul_files A/system/etc/x A/system/etc/old B/system/etc/b; ul_load A B; ul_stashed A 1700000000000000001; ul_files A/system/etc/x A/system/etc/new; [ -z "$l" ] || ul_load A
+            ul_nm module unload "$um/A"; ul_want '/system/etc/b B/system/etc/b;'
+        done
+        ul_end "nm module unload: a file that a hot install dropped goes with the module, whether the new version was loaded or not"
+        ul_new; ul_files A/system/etc/one; ul_load A; ul_stashed A 1700000000000000001; ul_files A/system/etc/two; ul_load A; ul_stashed A 1700000000000000002; ul_files A/system/etc/three; ul_load A
+        ul_nm module unload "$um/A"; ul_want ''
+        ul_end "nm module unload: the files of every version go after two hot installs"
+        ul_new; ul_files A/system/etc/x B/system/etc/x; ul_load A B; ul_stashed B 1700000000000000001; ul_files B/system/etc/x; ul_nm module unload "$um/A"; ul_want '/system/etc/x trash/B.1700000000000000001/system/etc/x;'
+        at=deleted; ul_new; ul_files A/system/etc/x B/system/etc/x; ul_load A B; ul_replaced B; ul_files B/system/etc/x; ul_nm module unload "$um/A"; ul_want '/system/etc/x B/system/etc/x (deleted);'
+        ul_end "nm module unload: the file of another module at the same path stays after a hot install of that one"
+        ul_new; ul_files A/system/etc/x A/system/etc/old; ul_load A; ul_replaced A; ul_files A/system/etc/x; ul_nm module unload "$um/A"; ul_nm module load "$um/A"; ul_want '/system/etc/x A/system/etc/x;'
+        ul_end "nm module unload and load: after a hot install the new version alone is injected"
+        # the file goes while nm walks: the folder was read, its rule is in the list
+        ul_new; ul_files A/system/etc/a A/system/etc/sub/x A/vendor/y; ul_load A; ul_nm "NM_FAKE_VANISH=$um/A/system/etc/sub" module unload "$um/A"; ul_want ''; [ -e "$W/drv.log.gone" ] || ul_wrong="$ul_wrong [nothing vanished]"
+        ul_end "nm module unload: the rules of a folder that vanishes during the walk go"
+        ul_new; ul_files A/system/etc/x A/vendor/y; ul_load A; ul_nm "NM_FAKE_VANISH=$um/A" NM_FAKE_VANISH_AT=x module unload "$um/A"; ul_want '' any; [ -e "$W/drv.log.gone" ] || ul_wrong="$ul_wrong [nothing vanished]"
+        ul_end "nm module unload: the module's folder is replaced during the walk: its rules in the partitions behind go"
+        # an entry that was a folder when it was read and is none when it is opened ends the walk with an error
+        ul_new; ul_files A/system/etc/a A/system/etc/sub/x A/vendor/y B/system/etc/b; ul_load A B
+        ul_nm "NM_FAKE_VANISH=$um/A/system/etc/sub" NM_FAKE_VANISH_FILE=1 module unload "$um/A"; ul_want '/system/etc/b B/system/etc/b;' 1
+        ul_end "nm module unload: a file takes the place of a folder during the walk: status 1, the module's rules go all the same"
+        t="nm module unload: a folder that cannot be opened: status 1 and its error, the module's rules go all the same"
+        if [ "$(id -u)" != 0 ]; then
+            for drv in $ul_drivers; do
+                ul_driver "$drv"; ul_new; ul_files A/system/etc/a A/system/etc/shut/x A/vendor/y B/system/etc/b; ul_load A B; chmod 0 "$um/A/system/etc/shut"
+                # shellcheck disable=SC2086
+                ul_nm $o module unload "$um/A"; chmod 700 "$um/A/system/etc/shut"; ul_want '/system/etc/b B/system/etc/b;' 1
+                grep -qx 'nm: module unload: errno 13' "$W/nm.stderr" || ul_wrong="$ul_wrong [$at: $(tr '\n' ' ' < "$W/nm.stderr")]"
+            done
+            ul_end "$t"
+        else skp "$t (root reads every folder)"; fi
+
+        # - links. The files fill more than one request, the links to them lie in the partition walked after it: a link
+        # whose file has lost its rule leads nowhere. The driver lists a file below a linked folder by its real folder
+        ul_links() {
+            ul_new; long=$(printf '%070d' 0); mkdir -p "$um/A/system/etc/dir" "$um/A/vendor/etc"; i=0
+            while [ "$i" -lt 60 ]; do
+                echo "$i" > "$um/A/system/etc/dir/$long$i"; ln -s "$ur/system/etc/dir/$long$i" "$um/A/vendor/etc/abs$i"
+                ln -s "../../system/etc/dir/$long$i" "$um/A/vendor/etc/rel$i"; i=$((i + 1))
+            done
+            ln -s "$ur/system/etc/dir" "$um/A/vendor/etc/linked"
+            ul_must "NM_FAKE_ROOT=$ur" module load "$um/A"
+            [ "$(grep -c . "$ul/state/rules")" -eq 240 ] || ul_wrong="$ul_wrong [$(grep -c . "$ul/state/rules") rules loaded, not 240]"
+            sed "s|$um/A/vendor/etc/linked/|$um/A/system/etc/dir/|" "$ul/state/rules" > "$ul/rules.new"; mv "$ul/rules.new" "$ul/state/rules"
+        }
+        # how many are left, not 240 lines of them
+        ul_count() { got=$(grep -c . "$ul/state/rules"); [ "$got" -eq 0 ] && [ "$rc" -eq 0 ] || ul_wrong="$ul_wrong [$at: rc=$rc, $got rules left, the first: $(ul_left | cut -d';' -f1)]"; }
+        for drv in current older oldest; do
+            ul_driver "$drv"; ul_links
+            # shellcheck disable=SC2086
+            ul_nm $o "NM_FAKE_ROOT=$ur" module unload "$um/A"; ul_count
+        done
+        ul_end "nm module unload: links to files that the module itself adds go, more rules than one request takes"
+        for n in 1 2 3; do
+            at="cut off after request $n"; ul_links; ul_nm "NM_FAKE_GONE_AFTER=$n" "NM_FAKE_ROOT=$ur" module unload "$um/A"
+            [ "$rc" -eq 1 ] || [ ! -s "$ul/state/rules" ] || ul_wrong="$ul_wrong [$at: rc=0 with rules left]"
+            ul_nm "NM_FAKE_ROOT=$ur" module unload "$um/A"; ul_count
+        done
+        ul_end "nm module unload: an unload that lost the driver half way is completed by the next one"
+        ul_new; ul_files A/system/etc/a A/files/f B/files/f B/system/etc/b; echo store > "$ul/store/f"; mkdir "$ul/store/dir"; echo d > "$ul/store/dir/d"
+        ln -s a "$um/A/system/etc/near"; ln -s near "$um/A/system/etc/chain"; ln -s ../../files/f "$um/A/system/etc/own"; ln -s ../../../B/files/f "$um/A/system/etc/other"
+        ln -s "$ul/store/f" "$um/A/system/etc/out"; ln -s "$ul/store/dir" "$um/A/system/etc/outdir"; ln -s missing "$um/A/system/etc/dead"; ul_load A B
+        sed "s|$um/A/system/etc/outdir/|$ul/store/dir/|" "$ul/state/rules" > "$ul/rules.new"; mv "$ul/rules.new" "$ul/state/rules"
+        got=$(grep -c . "$ul/state/rules"); [ "$got" -eq 8 ] || ul_wrong="$ul_wrong [$got rules loaded, not 8]"
+        ul_nm module unload "$um/A"; ul_want '/system/etc/b B/system/etc/b;'
+        ul_end "nm module unload: links to files beside the partitions, of another module and outside of all modules go"
+        # a link that leads nowhere has no rule: the one at its path is of another module
+        ul_new; ul_files A/system/etc/a B/system/etc/x B/system/etc/y; ln -s missing "$um/A/system/etc/x"; ln -s "$ul/store/missing" "$um/A/system/etc/y"; ul_load A B
+        ul_nm module unload "$um/A"; ul_want '/system/etc/x B/system/etc/x;/system/etc/y B/system/etc/y;'
+        ul_end "nm module unload: a file that another module has at the path of a dead link stays"
+
+        # the folder at a path of this module is the other one's: the driver lists the files below it by their real folder
+        ul_new; ul_files B/files/dir/f B/files/dir/sub/g B/files/rep/.replace B/files/rep/h B/files/x B/system/etc/b B/system/app/Own/f A/system/etc/a
+        ln -s ../x "$um/B/files/dir/link"; mkdir -p "$um/A/system/app"; ln -s "$um/B/files/dir" "$um/A/system/app/L"; ln -s ../../../B/files/rep "$um/A/system/app/R"; ln -s ../../../B/files/dir "$um/A/system/app/Own"; ul_load A B
+        sed -e "s|$um/A/system/app/[LO][wn]*/|$um/B/files/dir/|" -e "s|$um/A/system/app/R|$um/B/files/rep|" "$ul/state/rules" > "$ul/rules.new"; mv "$ul/rules.new" "$ul/state/rules"
+        got=$(grep -c . "$ul/state/rules"); [ "$got" -eq 10 ] || ul_wrong="$ul_wrong [$got rules loaded, not 10]"
+        ul_nm module unload "$um/A"; ul_want '/system/app/Own/f B/system/app/Own/f;/system/etc/b B/system/etc/b;'
+        ul_end "nm module unload: the files below a link to a folder of another module go, that one's own file at such a path stays"
+
+        # - a replaced folder in another one: the driver refuses to give the inner one back before the outer one (NM_FAKE_NESTED)
+        ul_nested() {
+            for drv in $ul_drivers; do for order in "" -r; do
+                ul_driver "$drv"; at="$1, $at, list sorted $order"; LC_ALL=C sort -k 6 $order "$ul/all" > "$ul/state/rules"
+                # shellcheck disable=SC2086
+                ul_nm $o NM_FAKE_NESTED=1 module unload "$um/A"; ul_want '/system/app/D/E/b B/system/app/D/E/b;'
+            done; done
+        }
+        ul_new; ul_files B/system/app/D/E/b A/system/app/D/.replace A/system/app/D/a A/system/app/D/E/.replace A/system/app/D/E/a A/system/app/D/E/F/.replace A/system/app/D/E/F/a; ul_load B A; cp "$ul/state/rules" "$ul/all"
+        ul_nested "three deep"; i=0; while [ "$i" -lt 60 ]; do : > "$um/A/system/app/D/$long$i"; i=$((i + 1)); done; ul_load A; cp "$ul/state/rules" "$ul/all"; ul_nested "in two requests"
+        ul_new; ul_files B/system/app/D/E/b A/system/app/D/E/.replace A/system/app/D/E/a; ul_load B A; : > "$um/A/system/app/D/.remove"; ul_load A; cp "$ul/state/rules" "$ul/all"; ul_nested "the outer one hidden"
+        ul_end "nm module unload: replaced folders in one another go from the outer one to the inner one, whatever the order of the list"
+
+        # - rules that the module's own scripts or the user added
+        ul_own() {
+            ul_new; ul_files A/system/etc/s A/files/own A/files/dir/f B/files/b B/system/etc/b; echo user > "$ul/store/u"; ul_load A B
+            ul_must rule add --uid 10001 /system/etc/s "$um/A/files/own"; ul_must rule add --uid-range 10010-19999 /system/etc/s "$um/A/files/own"
+            ul_must rule add --uid-range 20000-29999 --uid-excluded 20005-20006 /system/etc/t "$um/A/files/own"
+            ul_must rule add --uid-range all --uid-excluded 10100 /system/etc/u "$um/A/files/own"; ul_must rule add /data/local/own "$um/A/files/own"
+            ul_must rule add --opaque /system/app/O "$um/A/files/dir"; ul_must rule add /system/app/O/f "$um/A/files/dir/f"
+            ul_must rule add --uid 10002 /system/etc/s "$um/B/files/b"; ul_must rule add --uid 10003 /system/etc/s "$ul/store/u"
+            ul_must rule add --uid-range 20000-29999 /system/etc/v "$um/B/files/b"; ul_must rule add /system/etc/u "$ul/store/u"
+        }
+        ul_others='/system/etc/b B/system/etc/b;/system/etc/u store/u;0 10002 10002 0 0 /system/etc/s B/files/b;0 10003 10003 0 0 /system/etc/s store/u;0 20000 29999 0 0 /system/etc/v B/files/b;'
+        for drv in $ul_drivers; do
+            ul_driver "$drv"; ul_own
+            # shellcheck disable=SC2086
+            ul_nm $o module unload "$um/A"; ul_want "$ul_others"
+        done
+        ul_end "nm module unload: the rules that a script of the module added for its files go with their uids, those of others at the same paths stay"
+        ul_own; ul_replaced A; ul_files A/system/etc/s A/files/own; ul_nm module unload "$um/A"; ul_want "$ul_others"
+        at=KernelSU; ul_own; ul_stashed A 1700000000000000001; ul_files A/system/etc/s A/files/own; ul_nm module unload "$um/A"; ul_want "$ul_others"
+        ul_end "nm module unload: the rules of a module's script go after a hot install too"
+        ul_new; ul_files A/system/etc/x A/system/etc/a; echo user > "$ul/store/u"; ul_load A
+        ul_must rule add /system/etc/x "$ul/store/u"; ul_must rule add /system/etc/mine "$ul/store/u"; ul_must rule add --uid 10001 /system/etc/a "$ul/store/u"; ul_must rule add --whiteout /system/etc/hidden
+        ul_nm module unload "$um/A"; ul_want '/system/etc/mine store/u;0 10001 10001 0 0 /system/etc/a store/u;4 0 0 0 0 /system/etc/hidden -;'
+        ul_end "nm module unload: a rule of the user stays, but not one for all uids at a path that the module has"
+        # a path can have a rule for all uids and others for some: each is looked at by itself
+        ul_new; ul_files A/system/etc/x/.remove A/system/app/Z/.replace B/files/b; ul_load A
+        ul_must rule add --uid 10001 /system/etc/x "$um/B/files/b"; ul_must rule add --uid-range 10010-19999 /system/app/Z "$um/B/files/b"
+        ul_nm module unload "$um/A"; ul_want '0 10001 10001 0 0 /system/etc/x B/files/b;0 10010 19999 0 0 /system/app/Z B/files/b;'
+        ul_end "nm module unload: what the module hides is back, also where another module has a rule for some uids"
+        ul_new; ul_files A/system/etc/x A/files/f; echo user > "$ul/store/u"; ul_load A
+        ul_must rule add --uid 10001 /system/etc/x "$um/A/files/f"; ul_must rule add /system/etc/x "$ul/store/u"
+        ul_nm module unload "$um/A"; ul_want ''
+        ul_end "nm module unload: at a path that the module has, the rule of its script for one uid and the user's for all uids go"
+
+        # - which folder is meant: "$MODULES/$ID" with an empty ID, the folder of an app's data, the root
+        for p in "$um/" "$um" "$um//" "$ul" "$ul/"; do
+            at=$p; ul_new; ul_files A/system/etc/x B/system/etc/y; ul_load A B; ul_must rule add --uid 10001 /system/etc/z "$um/A/system/etc/x"
+            ul_nm module unload "$p"; ul_want '/system/etc/x A/system/etc/x;/system/etc/y B/system/etc/y;0 10001 10001 0 0 /system/etc/z A/system/etc/x;' any
+        done
+        ul_end "nm module unload: the folder of all modules or one above it takes nothing from any module"
+        # below the root the walk finds the files that the rules inject at their own paths. $ul/root stands for such a partition
+        ul_new; ul_files A/files/x B/files/y; : > "$ur/x"; : > "$ur/y"; ul_must rule add "$ur/x" "$um/A/files/x" "$ur/y" "$um/B/files/y" "$ur/z" "$um/B/files/y"; ul_left > "$ul/before"
+        ul_nm module unload / "--targets=${ur#/}"; ul_want "$(cat "$ul/before")" any
+        ul_end "nm module unload: the root as the module's folder takes nothing from any module"
+        ul_new; ul_files A/system/etc/x A/files/f B/system/etc/x; ul_load A; ul_must rule add --uid 10001 /system/etc/z "$um/A/files/f"; ul_load B; ul_replaced A; ul_left > "$ul/before"
+        ul_nm module unload "$um/A"; ul_want "$(cat "$ul/before")" 1; grep -qx 'nm: module unload: errno 2' "$W/nm.stderr" || ul_wrong="$ul_wrong [$(cat "$W/nm.stderr")]"
+        ul_end "nm module unload: a module folder that is gone is an error, no rule changes"
+
+        # - names: AA beside A, A.1 beside A, blanks, a name that ends as the driver ends a deleted one
+        ul_new; ul_files A/system/etc/a A/system/etc/x AA/system/etc/aa AA/system/etc/old A.1/system/etc/a1 A.1/system/etc/x; ul_load A AA A.1
+        rm "$um/A/system/etc/a" "$um/AA/system/etc/old"; ul_gone; ul_nm module unload "$um/A"
+        ul_want '/system/etc/a1 A.1/system/etc/a1;/system/etc/aa AA/system/etc/aa;/system/etc/old AA/system/etc/old (deleted);/system/etc/x A.1/system/etc/x;'
+        ul_end "nm module unload: a module whose name begins with this one's keeps its rules"
+        ul_new; ul_files A/system/etc/old AA/system/etc/aa A.1/system/etc/a1; ul_load A AA A.1
+        for f in A AA A.1; do ul_stashed "$f" 1700000000000000001; ul_files "$f/system/etc/new"; done; ul_nm module unload "$um/A"
+        ul_want '/system/etc/a1 trash/A.1.1700000000000000001/system/etc/a1;/system/etc/aa trash/AA.1700000000000000001/system/etc/aa;'
+        ul_nm module unload "$um/A.1"; ul_want '/system/etc/aa trash/AA.1700000000000000001/system/etc/aa;'
+        ul_end "nm module unload: after hot installs of modules with similar names only this one's old files go"
+        ul_new; ul_files 'A/system/etc/a b' 'A/system/etc/a' 'A/system/etc/c d (deleted)' 'A/system/e f/g' 'A/system/etc/k (deleted)' 'B/system/etc/b c'; ul_load A B
+        rm "$um/A/system/etc/a b" "$um/A/system/etc/c d (deleted)"; ul_gone; ul_nm module unload "$um/A"; ul_want '/system/etc/b c B/system/etc/b c;'
+        ul_end 'nm module unload: files with blanks and with " (deleted)" in their names go, deleted or not'
+        ul_new; mkdir -p "$ul/store/L/system/etc" "$ul/store/L/files"; for f in system/etc/x system/etc/old files/f; do echo "$f" > "$ul/store/L/$f"; done; ln -s ../store/L "$um/L"; ul_files B/system/etc/b B/system/etc/x
+        ul_load L; ul_must rule add --uid 10001 /system/etc/y "$ul/store/L/files/f"; ul_load B; rm "$ul/store/L/system/etc/old"; ul_gone
+        ul_nm module unload "$um/L"; ul_want '/system/etc/b B/system/etc/b;/system/etc/x B/system/etc/x;'
+        ul_end "nm module unload: a module whose folder is a link loses its rules, and no other one"
+
+        # - --targets and --all
+        ul_new; ul_files A/system/etc/x A/system/etc/old A/vendor/etc/y A/vendor/etc/old A/files/f; ul_load A
+        ul_must rule add --uid 10001 /vendor/etc/s "$um/A/files/f"; ul_must rule add --uid 10001 /system/etc/s "$um/A/files/f"; ul_must rule add /vendor2/s "$um/A/files/f"; ul_must rule add /data/vendor/s "$um/A/files/f"
+        rm "$um/A/system/etc/old" "$um/A/vendor/etc/old"; ul_gone; ul_nm module unload "$um/A" --targets=vendor
+        ul_want '/data/vendor/s A/files/f;/system/etc/old A/system/etc/old (deleted);/system/etc/x A/system/etc/x;/vendor2/s A/files/f;0 10001 10001 0 0 /system/etc/s A/files/f;'
+        ul_nm module unload "$um/A" "--targets= vendor  system "; ul_want '/data/vendor/s A/files/f;/vendor2/s A/files/f;'
+        ul_nm module unload "$um/A"; ul_want ''
+        ul_end "nm module unload --targets: the rules in these partitions go, all of them, those elsewhere stay until an unload without it"
+        ul_new; ul_files A/system/etc/x A/system/vendor/etc/y A/vendor/etc/z; ul_load A; ul_nm module unload "$um/A" --targets=system; ul_want '/vendor/etc/z A/vendor/etc/z;'
+        ul_nm module unload "$um/A" --targets=vendor; ul_want ''
+        ul_end "nm module unload --targets: a partition takes the files with it that the module keeps for another one in its folder"
+        ul_new; ul_files A/system/etc/x A/system/etc/old B/system/etc/b C/system/etc/x C/system/etc/old; ul_load A B C; ul_must rule add --uid 10001 /system/etc/s "$um/B/system/etc/b"; : > "$um/C/disable"
+        rm "$um/A/system/etc/old" "$um/C/system/etc/old"; ul_gone; ul_nm module unload --all; ul_want '/system/etc/old C/system/etc/old (deleted);/system/etc/x C/system/etc/x;'
+        ul_end "nm module unload --all: every rule of the enabled modules goes, a disabled one keeps its files at the same paths"
+        ul_new; ul_files A/system/etc/x A/system/etc/a B/system/etc/x B/system/etc/b C/system/etc/c; ul_load A B C; ul_nm module unload --all --only=A,C; ul_want '/system/etc/b B/system/etc/b;/system/etc/x B/system/etc/x;'
+        ul_end "nm module unload --all --only: a module that is not named keeps its file at the same path"
+        ul_new; ul_files A/system/etc/x A/system/etc/a B/system/etc/x B/vendor/b; ul_load B A; ul_nm module unload --all; ul_want ''; [ ! -s "$W/nm.stderr" ] || ul_wrong="$ul_wrong [$(cat "$W/nm.stderr")]"
+        [ "$(grep '^path=' "$W/drv.log" | LC_ALL=C sort -u | wc -l)" -eq 3 ] && [ "$(grep -c '^path=' "$W/drv.log")" -le 4 ] || ul_wrong="$ul_wrong [$(grep '^path=' "$W/drv.log" | tr '\n' ' ')]"
+        ul_end "nm module unload --all: modules with the same path are unloaded, each once and without a message"
+
+        # - what goes as ever: every kind of rule a load sends, the requests of a load, a lost driver, one that refuses
+        ul_new; ul_files A/system/etc/f A/system/etc/gone/.remove A/system/etc/under/.remove A/system/etc/under/f A/system/app/Y/.replace A/system/app/Y/a A/system/app/Z/.replace B/system/etc/b; ul_load B; ul_left > "$ul/before"
+        ul_load A; got=$(grep -c . "$ul/state/rules"); [ "$got" -eq 7 ] || ul_wrong="$ul_wrong [$got rules loaded, not 7]"
+        ul_nm module unload "$um/A"; ul_want "$(cat "$ul/before")"; [ "$(cat "$W/nm.stderr")" = nm_unload_status=0 ] || ul_wrong="$ul_wrong [$(cat "$W/nm.stderr")]"
+        ul_end "nm module unload: files, .remove and .replace go, the status line is all it says"
+        t="nm module unload: a whiteout device goes"; ul_new; ul_files A/system/etc/f
+        if mknod "$um/A/system/etc/dev" c 0 0 2>/dev/null; then
+            ul_load A; grep -q '^4 .*/dev -$' "$ul/state/rules" || ul_wrong="$ul_wrong [not loaded]"; ul_nm module unload "$um/A"; ul_want ''; ul_end "$t"
+        else skp "$t (mknod of a 0/0 device refused)"; fi
+        t="nm module unload: a folder with trusted.overlay.opaque goes"; ul_new; ul_files A/system/app/Q/f; mkdir -p "$um/A/system/app/E"
+        if have python3 && python3 -I -c 'import os,sys
+for d in sys.argv[1:]: os.setxattr(d, "trusted.overlay.opaque", b"y")' "$um/A/system/app/Q" "$um/A/system/app/E" 2>/dev/null; then
+            ul_load A; got=$(grep -c . "$ul/state/rules"); [ "$got" -eq 3 ] || ul_wrong="$ul_wrong [$got rules loaded, not 3]"; ul_nm module unload "$um/A"; ul_want ''; ul_end "$t"
+        else skp "$t (needs CAP_SYS_ADMIN and python3)"; fi
+        ul_new; ul_files A/system/etc/a; ul_nm module load "$um/A"; got=$(sed -n 's/^cmd=\([0-9]*\) .*/\1/p' "$W/drv.log" | tr '\n' ' ')
+        [ "$got" = '2 1 ' ] && [ "$(cat "$W/nm.stderr")" = nm_load_status=0 ] || ul_wrong="$ul_wrong [requests $got, $(cat "$W/nm.stderr")]"
+        ul_end "nm module load: sends its rules and the question for multipage requests, nothing else"
+        ul_new; mkdir -p "$um/A/system/etc" "$um/A/vendor"; long=$(printf '%060d' 0); i=0; while [ "$i" -lt 150 ]; do : > "$um/A/system/etc/$long$i"; : > "$um/A/vendor/$long$i"; i=$((i + 1)); done
+        ul_load A; ul_nm module unload "$um/A"; at='300 files'; ul_count; got=$(grep -c '^cmd=3 ' "$W/drv.log"); [ "$got" -le 6 ] && [ "$(grep -c '^path=' "$W/drv.log")" -eq 300 ] || ul_wrong="$ul_wrong [$got delete requests, $(grep -c '^path=' "$W/drv.log") paths]"
+        ul_end "nm module unload: 300 files go in a few requests, each path once"
+        # a delete of these paths takes 18 + 95 bytes: 36 of them fill the 4068 bytes of a one-page request to the last one
+        for n in 35 36 37; do
+            for drv in current older; do
+                ul_driver "$drv"; at="$n files, $at"; ul_new; ul_files B/system/etc/b; mkdir -p "$um/A/system/etc"; i=0; while [ "$i" -lt "$n" ]; do : > "$um/A/system/etc/$(printf '%083d' "$i")"; i=$((i + 1)); done; ul_load B A
+                got=$(grep -c . "$ul/state/rules"); [ "$got" -eq $((n + 1)) ] || ul_wrong="$ul_wrong [$at: $got rules loaded]"
+                ul_nm $o NM_FAKE_PAGE=37 module unload "$um/A"; ul_want '/system/etc/b B/system/etc/b;'
+            done
+        done
+        ul_end "nm module unload: paths that just fit into one request, fill it, or need one more go"
+        ul_new; mkdir -p "$um/A/system/etc" "$um/A/vendor"; i=0; while [ "$i" -lt 150 ]; do : > "$um/A/system/etc/$long$i"; : > "$um/A/vendor/$long$i"; i=$((i + 1)); done
+        # the driver goes away after request n. Whatever nm had sent by then: status 0 means that no rule is left
+        ul_load A; cp "$ul/state/rules" "$ul/all"
+        for drv in current older; do
+            for n in 1 2 3 4 5 6 8 12; do
+                ul_driver "$drv"; at="$at, lost after $n"; cp "$ul/all" "$ul/state/rules"; ul_nm $o "NM_FAKE_GONE_AFTER=$n" module unload "$um/A"; got=$(grep -c . "$ul/state/rules")
+                if [ "$rc" -eq 0 ]; then [ "$got" -eq 0 ] && grep -qx nm_unload_status=0 "$W/nm.stderr" && [ "$n" -gt 1 ]
+                else [ "$rc" -eq 1 ] && grep -qx nm_unload_status=1 "$W/nm.stderr" && [ "$(grep -c '^nm: no NoMount driver answered: errno 19$' "$W/nm.stderr")" -eq 1 ]; fi || ul_wrong="$ul_wrong [$at: rc=$rc, $got left, $(tr '\n' ' ' < "$W/nm.stderr")]"
+                ul_nm $o module unload "$um/A"; ul_count
+            done
+        done
+        ul_end "nm module unload: a driver that stops answering half way is an error, the next unload removes the rest"
+        # one rule in the first of several one-page requests is refused, the driver takes the rest and every later request
+        ul_new; ul_files A/system/etc/refused; mkdir -p "$um/A/vendor"; i=0; while [ "$i" -lt 80 ]; do : > "$um/A/vendor/$long$i"; i=$((i + 1)); done; ul_load A
+        ul_nm NM_FAKE_ONE_PAGE=1 NM_FAKE_DEL_FAIL=/system/etc/refused:12 module unload "$um/A"; ul_want '/system/etc/refused A/system/etc/refused;' 1
+        grep -qx 'nm: module unload: errno 12' "$W/nm.stderr" || ul_wrong="$ul_wrong [$(tr '\n' ' ' < "$W/nm.stderr")]"
+        ul_nm module unload "$um/A"; ul_want ''
+        ul_end "nm module unload: a rule that the driver refuses to delete is an error, also when the requests behind it succeed"
+        ul_new; ul_files A/system/etc/a; ul_load A; ul_nm NM_FAKE_ABSENT=1 module unload "$um/A"; ul_want '/system/etc/a A/system/etc/a;' 1
+        [ "$(cat "$W/nm.stderr")" = 'nm: no NoMount driver answered: errno 19
+nm: module unload: errno 19
+nm_unload_status=1' ] || ul_wrong="$ul_wrong [$(cat "$W/nm.stderr")]"
+        ul_nm NM_FAKE_DEL_ERRNO=12 module unload "$um/A"; ul_want '/system/etc/a A/system/etc/a;' 1; grep -qx 'nm: module unload: errno 12' "$W/nm.stderr" || ul_wrong="$ul_wrong [$(cat "$W/nm.stderr")]"
+        ul_nm NM_FAKE_ABSENT=1 module unload --all; [ "$rc" -eq 1 ] && grep -qxF "nm: $um/A: errno 19" "$W/nm.stderr" || ul_wrong="$ul_wrong [--all: rc=$rc $(cat "$W/nm.stderr")]"
+        ul_nm module unload "$um/A"; ul_want ''
+        ul_end "nm module unload: no driver and a driver that refuses the delete are errors with their number, the rules can go later"
+    else bad "nm.c build for the unload rows"; cat "$W/cc.out"
+    fi
 else
     if [ -n "$CC" ]; then bad "nm.c fake-driver build"; cat "$W/cc.out"; else skp "nm CLI fake-driver tests (no C compiler)"; fi
 fi
@@ -2781,6 +3119,13 @@ grep -qi 'incfs' "$W/readme-mmap" &&
     ok "README: mmap of a file on incfs is named as refused" || bad "README: mmap of a file on incfs is not named as refused"
 grep -q 'FUSE' "$W/readme-mmap" && grep -q 'tmpfs' "$W/readme-mmap" && grep -qi 'overlayfs' "$W/readme-mmap" && grep -q 'EACCES' "$W/readme-mmap" &&
     ok "README: mmap is named as refused on FUSE, tmpfs and overlayfs, and as read-only when shared" || bad "README: the sentence on mmap lacks FUSE, tmpfs, overlayfs or the read-only shared mapping"
+
+# --- what README.md says on nm module unload: the rules of a module's own scripts go too, and what becomes of the file of
+# another module at the same path. Which words it uses is its own matter, as long as a line with "unload" names both
+grep -i 'unload' "$R/README.md" | grep -qi 'script' &&
+    ok "README: nm module unload also removes the rules that a module's scripts added" || bad "README: no line on unload names the rules that a module's scripts added"
+grep -i 'unload' "$R/README.md" | grep -qiE '(an)?other module' &&
+    ok "README: the file of another module after an unload" || bad "README: no line on unload says what becomes of the file of another module"
 
 # --- release cleanup (module-ci.sh release): delete only a release the forge still reports as a draft.
 # The publish PATCH may be applied by the forge while its reply is lost; deleting on "PUBLISHED != 1"
