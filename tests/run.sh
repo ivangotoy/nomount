@@ -3266,6 +3266,7 @@ EOF
         fl_case statedrop 'back other+' 'state drop'
         fl_case clonedrop 'clone drop'
         fl_case checkdrop 'relcheck drop' 'tagcheck drop'
+        fl_case check5xx 'relcheck 502' 'tagcheck 503'
         fl_case backdrop 'back half'
         fl_case fetchdrop 'fetch drop'
         fl_case fetchdrop2 'fetch drop drop'
@@ -3324,6 +3325,10 @@ EOF
         fl_row "a 5xx answer to the read of the new tag, then the good one: the update feed offers the release" tag5xx green published 100 updates=1
         fl_row "two 5xx answers to the read of the new tag, then the good one: the update feed offers the release" tag5xx2 green published 100 updates=1
         fl_row "a failure before the publish, the draft's state answered with a 5xx first: the draft is deleted" state5xx red none 90 delete=1 publish=0
+        fl_row "5xx answers to the checks for an existing release and tag, then the good ones: released" check5xx green published 100 draft=1
+        # curl before 8.6.0 ends a retry with "Failed to truncate file" when the answer before it went to /dev/null
+        grep -q -e '--retry ' "$FL/check5xx/argv" && ! grep -h -e '--retry ' "$FL"/*/argv | grep -q -e '-o /dev/null' &&
+            ok "module-ci.sh release: no request that is retried writes its answer to /dev/null" || bad "module-ci.sh release: a retried request writes to /dev/null, an older curl cannot empty that"
         # one connection that ends without the whole answer
         fl_row "the read of the release list dropped once: released" listdrop green published 100 updates=1
         fl_row "the release list cut off in the middle once: released" listhalf green published 100 updates=1

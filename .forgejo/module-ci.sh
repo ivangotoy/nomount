@@ -148,7 +148,7 @@ api() {
     curl -sS --connect-timeout 30 --max-time 600 --fail-with-body $r -X "$m" -H "@$AUTH_H" -o "$AUTH_DIR/answer" "$@" "$API$p" || return
     cat "$AUTH_DIR/answer"
 }
-http_code() { curl -sS --connect-timeout 30 --max-time 600 --retry 3 --retry-all-errors -o /dev/null -w '%{http_code}' -H "@$AUTH_H" "$API$1"; }
+http_code() { curl -sS --connect-timeout 30 --max-time 600 --retry 3 --retry-all-errors -o "$AUTH_DIR/answer" -w '%{http_code}' -H "@$AUTH_H" "$API$1"; }
 git_auth() {
     (n="${GIT_CONFIG_COUNT:-0}"
      export GIT_CONFIG_COUNT=$((n + 1)) "GIT_CONFIG_KEY_$n=http.extraHeader" "GIT_CONFIG_VALUE_$n=$(auth)"
