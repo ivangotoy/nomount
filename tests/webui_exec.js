@@ -377,11 +377,13 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nm-webui-')), disable = path.join(root, 'disable');
         const A = '/data/adb/modules/alpha', B = '/data/adb/modules/beta';
         const rule = (n, real, more) => ({ virtual: `/system/${n}`, real, ...more });
+        // what the page keeps beside its functions and is empty at the start: externalSnapshots, and what else a load or unload may need
+        const kept = src.match(/^(?:const \w+ = new (?:Weak)?(?:Map|Set)\(\)|let \w+ = (?:\d+|null|false));.*\n/gm);
         const hot = (rules) => {
             const nm = { rules, failOn: null };
             const names = ['shellQuote', 'ruleUidArgs', 'ruleAddCmd', 'ruleDelCmd', 'getExternalRules', 'unloadExternalModule', 'loadExternalModule'];
-            const fns = new Function('exec', 'NM_BIN', 'MOD_DIR', 'FILES', [pick(/const shellQuote = .*\n/), pick(/const externalSnapshots = .*\n/),
-                ...names.slice(1).map((n) => extract(n)), `return { ${names.join(', ')} };`].join('\n'))(async (c) => {
+            const fns = new Function('exec', 'NM_BIN', 'MOD_DIR', 'FILES', withHelpers([pick(/const shellQuote = .*\n/), ...kept,
+                ...names.slice(1).map((n) => extract(n))].join('\n'), ['exec', 'NM_BIN', 'MOD_DIR', 'FILES']) + `\nreturn { ${names.join(', ')} };`)(async (c) => {
                 const guard = c.match(/^if (\[ -f \S+ \]); then [^;]*; false; else (\/nm .*); fi$/s);
                 if (guard && !spawnSync('sh', ['-c', guard[1]]).status) return { errno: 1, stdout: '', stderr: 'Safe Mode is on' };
                 if (guard) c = guard[2];
@@ -575,16 +577,18 @@ esac
             }
         }
         const pageSrc = src.split('/data/adb').join(`${root}/adb`) + '\nreturn { setAppLocale, setDriverAvailable, initDelegationAndAttach, loadModules };';
-        // before(cmd): what else happens on the device right before a command of the page runs
+        // before(cmd): what else happens on the device right before a command of the page runs. slow: some managers run every
+        // command on a thread of its own, so commands overlap; one that matches runs only once no other is left
         const openPage = async () => {
             const ids = {}, store = {}, window = { addEventListener() {} };
-            const p = { toasts: [], before: null, running: 0 };
+            const p = { toasts: [], before: null, slow: null, running: 0 };
             const document = { documentElement: new El('html'), body: new El('body'), getElementById: (i) => ids[i] ||= new El('div'), createElement: (t) => new El(t),
                 createTextNode: (t) => new Text(t), createDocumentFragment: () => new El('#fragment'), querySelector: () => null, addEventListener() {},
                 querySelectorAll: (s) => (s === '#modules-list .module-card' ? ids['modules-list'].querySelectorAll('.module-card') : []) };
-            const ksu = { toast: (m) => { p.toasts.push(String(m)); }, exec(cmd, opt, cb) {
+            const ksu = { toast: (m) => { p.toasts.push(String(m)); }, async exec(cmd, opt, cb) {
                 if (p.before) p.before(cmd);
                 p.running++;
+                if (p.slow?.test(cmd)) for (let quiet = 0; quiet < 5; quiet++) { await new Promise((r) => setImmediate(r)); if (p.running > 1) quiet = -1; }
                 const end = '-end-of-command-', r = spawnSync('sh', [], { encoding: 'utf8', cwd: root,
                     input: `${cmd}\n__RET=$?;echo ${end};echo ${end} >&2;echo $__RET;unset __RET\n` });
                 const [out, code] = r.stdout.split(end), text = (s) => s.split(end)[0].replace(/\n$/, '');
@@ -602,6 +606,7 @@ esac
             p.skip = (id) => settle(card(id).querySelector('.btn-skip-action').fire('click'));
             p.flip = (id) => { const s = card(id).querySelector('.switch-input'); s.checked = !s.checked; return settle(s.fire('change')); };
             p.refresh = () => settle(app.loadModules());
+            p.redraw = () => app.loadModules(); // the same, done when the new cards are there, whatever else still runs
             // "<status>, <files>, <hot button>, <switch>", and what a busy card would still show
             p.look = (id) => {
                 const c = card(id);
@@ -1103,6 +1108,384 @@ esac
                 is('refreshed', !!drawn, true);
                 is('rules', rulesNow(), 'a b c');
                 is('card', p.look('ext'), 'Active, 3 files, Hot Unload');
+            });
+
+            // --- Hot Load of an external module: rules that are refused, and what is tapped beside a load that still runs
+            const rule = (n) => new RegExp(`\\brule (?:add|del)\\b.*/etc/${n}'`);
+            // the rules nm was asked to add since set('calls'), and those of them that a delete had taken out before
+            const asked = (what) => {
+                const out = new Set(), added = [], back = [];
+                for (const c of calls()) {
+                    const m = c.match(/^rule (add|del) (?:--uid (\d+) )?\/system\/etc\/(\S+)/), n = m && m[3] + (m[2] ? `@${m[2]}` : '');
+                    if (!m) continue;
+                    if (m[1] === 'del') out.add(n);
+                    else { added.push(n); if (out.has(n)) back.push(n); }
+                }
+                return (what === 'back' ? back : added.sort()).join(' ');
+            };
+            // the card of an external module as its rules (all but those named in `others`) want it
+            const cardOf = (others = '') => {
+                const n = rulesNow().split(' ').filter((r) => r && !others.split(' ').includes(r)).length;
+                return n ? `Active, ${n} files, Hot Unload` : 'Inactive, no files, Hot Load';
+            };
+            // a tap on the hot button; right before the first command that `at` matches the list is drawn anew, and the
+            // button of the new card is tapped as well if it says `want` (a button that is still busy: once it is not).
+            // `then` is the p.before from there on. What the new button said
+            const tapBeside = async (p, id, at, want, then = null) => {
+                let said = 'not drawn', second;
+                p.before = (c) => {
+                    if (!at.test(c)) return;
+                    p.before = then;
+                    second = p.redraw().then(async () => {
+                        if (/busy/.test(p.look(id))) await first;
+                        said = p.look(id).split(', ')[2];
+                        if (said === want) await p.hot(id);
+                    });
+                };
+                const first = p.hot(id);
+                await first;
+                await second;
+                p.before = null;
+                return said;
+            };
+            // the next Hot Load brings the rules back, each once and without a message
+            const nextLoad = async (is, p, want, others = '') => {
+                set('calls');
+                p.toasts.length = 0;
+                await p.hot('ext');
+                is('rules after the next Hot Load', rulesNow(), `${want} ${others}`.trim());
+                is('rules added by it', asked(), want);
+                is('messages of it', quiet(p), '');
+                is('card after it', p.look('ext'), cardOf(others));
+            };
+
+            for (const [which, gone, left] of [['first file is', ['a'], 'b@10123 b@10456 c'], ['middle file is', ['b@10123'], 'a b@10456 c'],
+                ['first and middle files are', ['a', 'b@10456'], 'b@10123 c']])
+                await row(`Hot Load of an external module whose ${which} missing brings the others back with one tap`, async (is) => {
+                    external('ext', ['a', 'b@10123', 'b@10456', 'c']);
+                    const p = await openPage();
+                    await p.hot('ext');
+                    for (const f of gone) fs.rmSync(`${mods}/ext/files/${f}`);
+                    await p.hot('ext');
+                    is('rules', rulesNow(), left);
+                    is('messages', `${p.toasts.length} ${says(p, /errno 2\b/)}`, '1 said');
+                    is('card', p.look('ext'), cardOf());
+                    for (const f of gone) put(`${mods}/ext/files/${f}`);
+                    await rest(p, 'ext');
+                    is('rules with the files back', rulesNow(), 'a b@10123 b@10456 c');
+                });
+            await row('Hot Load of an external module with two refused rules shows the first error, once', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('refuse', '/system/etc/b 20\n/system/etc/c 12');
+                await p.hot('ext');
+                is('rules', rulesNow(), 'a d');
+                is('messages', `${p.toasts.length} ${says(p, /errno 20\b/)}`, '1 said');
+                set('refuse');
+                await rest(p, 'ext');
+                is('rules once nothing is refused', rulesNow(), 'a b c d');
+            });
+            await row('Hot Load of an external module with a rule that is refused without a word: an error, the others are back', async (is) => {
+                external('ext', ['a', 'b', 'c']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('refuse', '/system/etc/b 7');
+                await p.hot('ext');
+                is('rules', rulesNow(), 'a c');
+                is('messages', `${p.toasts.length} ${says(p, /^Error: ./)}`, '1 said');
+                set('refuse');
+                await rest(p, 'ext');
+                is('rules once nothing is refused', rulesNow(), 'a b c');
+            });
+            await row('Hot Load of an external module with a rule refused without a word before one refused with a message: not only the second is told', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('refuse', '/system/etc/b 7\n/system/etc/c 12');
+                await p.hot('ext');
+                is('rules', rulesNow(), 'a d');
+                is('messages', p.toasts.length, 1);
+                is('only the second error', /^Error: nm: the driver refused the request: errno 12$/.test(p.toasts[0]), false);
+                set('refuse');
+                await rest(p, 'ext');
+                is('rules once nothing is refused', rulesNow(), 'a b c d');
+            });
+            await row('Hot Load of an external module with a missing file, again after a Hot Unload: the same rules, each tried once', async (is) => {
+                external('ext', ['a', 'b', 'c']);
+                const p = await openPage();
+                await p.hot('ext');
+                fs.rmSync(`${mods}/ext/files/a`);
+                await p.hot('ext');
+                is('rules', rulesNow(), 'b c');
+                await rest(p, 'ext');
+                is('rules again', rulesNow(), 'b c');
+                put(`${mods}/ext/files/a`);
+                await p.refresh();
+                await p.hot('ext');
+                is('rules after Hot Unload', rulesNow(), '');
+                await nextLoad(is, p, 'a b c');
+            });
+            await row('a rule that came back beside a refused one is not saved any more: gone since, it stays away', async (is) => {
+                external('ext', ['a', 'b', 'c']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('refuse', '/system/etc/a 20');
+                await p.hot('ext');
+                is('rules', rulesNow(), 'b c');
+                set('rules', fs.readFileSync(`${state}/rules`, 'utf8').split('\n').filter((l) => l && !l.startsWith('/system/etc/b\t')).join('\n'));
+                set('refuse');
+                await rest(p, 'ext');
+                is('rules without the one that is gone', rulesNow(), 'a c');
+            });
+            await row('Hot Load of an external module with a missing file and Safe Mode turned on later: none is tried after that', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd']);
+                const p = await openPage();
+                await p.hot('ext');
+                fs.rmSync(`${mods}/ext/files/a`);
+                let after = 0;
+                p.before = (c) => { if (rule('c').test(c)) put(safe); if (rule('d').test(c)) after++; };
+                await p.hot('ext');
+                p.before = null;
+                is('rules', rulesNow(), 'b');
+                is('rules tried after Safe Mode refused one', after, 0);
+                is('messages that say so', p.toasts.filter((t) => /Safe Mode is on/i.test(t)).length, 1);
+                fs.rmSync(safe, { force: true });
+                put(`${mods}/ext/files/a`);
+                await rest(p, 'ext');
+                is('rules once Safe Mode is off', rulesNow(), 'a b c d');
+            });
+            for (const [when, at] of [['after its first rule', 'b'], ['before its last rule', 'e']])
+                await row(`Hot Unload tapped while a Hot Load of the same external module still runs, ${when}: all stays out`, async (is) => {
+                    external('ext', ['a', 'b', 'c', 'd', 'e', 'f']);
+                    external('other', ['z']);
+                    const p = await openPage();
+                    await p.hot('ext');
+                    set('calls');
+                    is('button of the new card', await tapBeside(p, 'ext', rule(at), 'Hot Unload'), 'Hot Unload');
+                    is('rules', rulesNow(), 'z');
+                    is('rules that came back', asked('back'), '');
+                    is('card', p.look('ext'), 'Inactive, no files, Hot Load');
+                    await nextLoad(is, p, 'a b c d e f', 'z');
+                });
+            // the rule on its way may still get in, as it was sent before the tap; the card shows it then
+            await row('Hot Unload that is over before the rule a Hot Load is just adding: the load stops there, no rule is lost', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd', 'e', 'f']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('calls');
+                p.slow = rule('c');
+                is('button of the new card', await tapBeside(p, 'ext', rule('c'), 'Hot Unload'), 'Hot Unload');
+                p.slow = null;
+                is('rules but the one on its way', rulesNow().replace(/^c$/, ''), '');
+                is('rules that came back', asked('back'), '');
+                is('card', p.look('ext'), cardOf());
+                await p.refresh();
+                if (rulesNow()) await p.hot('ext');
+                is('rules after the next Hot Unload', rulesNow(), '');
+                await nextLoad(is, p, 'a b c d e f');
+            });
+            await row('Hot Unload that fails half way while a Hot Load still runs: what it took out stays out, no rule is lost', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd', 'e', 'f']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('keep', '/system/etc/b 5');
+                set('calls');
+                is('button of the new card', await tapBeside(p, 'ext', rule('c'), 'Hot Unload'), 'Hot Unload');
+                is('rules that came back', asked('back'), '');
+                is('first two rules', rulesNow().split(' ').filter((r) => /[ab]/.test(r)).join(' '), 'b');
+                is('message', says(p, /errno 5\b/), 'said');
+                is('card', p.look('ext'), cardOf());
+                set('keep');
+                await p.refresh();
+                await p.hot('ext');
+                is('rules after the next Hot Unload', rulesNow(), '');
+                await nextLoad(is, p, 'a b c d e f');
+            });
+
+            // what stays as it is
+            for (const [when, at] of [['at its last rule', rule('d')], ['after its last rule', /\bmodule list\b.*--only=/]])
+                await row(`Hot Unload tapped while a Hot Load of the same external module ends, ${when}: all stays out`, async (is) => {
+                    external('ext', ['a', 'b', 'c', 'd']);
+                    const p = await openPage();
+                    await p.hot('ext');
+                    set('calls');
+                    is('button of the new card', await tapBeside(p, 'ext', at, 'Hot Unload'), 'Hot Unload');
+                    is('rules', rulesNow(), '');
+                    is('rules that came back', asked('back'), '');
+                    is('card', p.look('ext'), 'Inactive, no files, Hot Load');
+                    await nextLoad(is, p, 'a b c d');
+                });
+            // the load may have ended at the refused rule: the new card has nothing to unload then
+            for (const [which, file, at] of [['refused before', 'a', 'd'], ['refused in the same moment', 'c', 'c']])
+                await row(`Hot Unload tapped beside a Hot Load of an external module, a rule ${which}: all stays out and saved`, async (is) => {
+                    external('ext', ['a', 'b', 'c', 'd', 'e', 'f']);
+                    const p = await openPage();
+                    await p.hot('ext');
+                    fs.rmSync(`${mods}/ext/files/${file}`);
+                    set('calls');
+                    await tapBeside(p, 'ext', rule(at), 'Hot Unload');
+                    is('rules', rulesNow(), '');
+                    is('rules that came back', asked('back'), '');
+                    if (file === 'a') is('messages', `${p.toasts.length} ${says(p, /errno 2\b/)}`, '1 said');
+                    is('card', p.look('ext'), 'Inactive, no files, Hot Load');
+                    put(`${mods}/ext/files/${file}`);
+                    await nextLoad(is, p, 'a b c d e f');
+                });
+            await row('Hot Unload that cannot read the rules while a Hot Load still runs: an error, no rule is lost', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd']);
+                const p = await openPage();
+                await p.hot('ext');
+                const gone = `${state}/gone`;
+                await tapBeside(p, 'ext', rule('b'), 'Hot Unload', (c) => { if (/\brule list\b/.test(c)) put(gone); else fs.rmSync(gone, { force: true }); });
+                is('messages', `${p.toasts.length} ${says(p, /errno 19\b/)}`, '1 said');
+                is('card', p.look('ext'), cardOf());
+                await p.refresh();
+                await p.hot('ext');
+                is('rules after the next Hot Unload', rulesNow(), '');
+                await nextLoad(is, p, 'a b c d');
+            });
+            await row('Hot Unload of an external module whose rules are gone already: an error, and nothing is saved that a Hot Load could bring back', async (is) => {
+                external('ext', ['a', 'b']);
+                external('other', ['z']);
+                const p = await openPage();
+                set('rules', fs.readFileSync(`${state}/rules`, 'utf8').split('\n').filter((l) => /etc\/z\t/.test(l)).join('\n'));
+                await p.hot('ext');
+                is('messages', `${p.toasts.length} ${says(p, /^Error: ./)}`, '1 said');
+                is('card', p.look('ext'), 'Inactive, no files, Hot Load');
+                await p.hot('ext');
+                is('messages after a Hot Load', p.toasts.length, 2);
+                await p.refresh();
+                is('card after a refresh', p.look('ext'), 'no card');
+                is('rules', rulesNow(), 'z');
+            });
+            await row('Hot Unload of an external module whose rules are gone already keeps a rule that was refused before', async (is) => {
+                external('ext', ['a', 'b']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('refuse', '/system/etc/b 20');
+                await p.hot('ext');
+                is('rules', rulesNow(), 'a');
+                set('rules');
+                set('refuse');
+                await p.hot('ext');
+                is('card', p.look('ext'), 'Inactive, no files, Hot Load');
+                await nextLoad(is, p, 'b');
+            });
+            await row('two Hot Unloads of the same external module side by side: all is out, and saved once', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd', 'e']);
+                const p = await openPage();
+                is('button of the new card', await tapBeside(p, 'ext', rule('c'), 'Hot Unload'), 'Hot Unload');
+                is('rules', rulesNow(), '');
+                is('card', p.look('ext'), 'Inactive, no files, Hot Load');
+                await nextLoad(is, p, 'a b c d e');
+            });
+            await row('the list refreshed at the first rule of a Hot Load keeps the card, and a second Hot Load beside the first does no harm', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd']);
+                const p = await openPage();
+                await p.hot('ext');
+                const said = await tapBeside(p, 'ext', rule('a'), 'Hot Load');
+                is('card there', said !== undefined && said !== 'not drawn', true);
+                is('rules', rulesNow(), 'a b c d');
+                is('messages', quiet(p), '');
+                is('card', p.look('ext'), 'Active, 4 files, Hot Unload');
+                await p.hot('ext');
+                is('rules after Hot Unload', rulesNow(), '');
+                await nextLoad(is, p, 'a b c d');
+            });
+            await row('Hot Load of one external module and Hot Unload of another in the same moment', async (is) => {
+                external('ext', ['a', 'b', 'c']);
+                external('other', ['x', 'y', 'z']);
+                const p = await openPage();
+                await p.hot('ext');
+                for (const [rules, ...cards] of [['a b c', 'Active, 3 files, Hot Unload', 'Inactive, no files, Hot Load'], ['x y z', 'Inactive, no files, Hot Load', 'Active, 3 files, Hot Unload']]) {
+                    await Promise.all([p.hot('ext'), p.hot('other')]);
+                    is('rules', rulesNow(), rules);
+                    is('cards', `${p.look('ext')}; ${p.look('other')}`, cards.join('; '));
+                }
+                is('messages', quiet(p), '');
+            });
+            await row('Hot Unload and Hot Load of an external module send no command more than they need', async (is) => {
+                external('ext', ['a', 'b@10123', 'c']);
+                const p = await openPage();
+                let sent = 0;
+                p.before = () => { sent++; };
+                set('calls');
+                await p.hot('ext');
+                is('nm commands of Hot Unload', calls().join('; '), 'rule list --json --mod=ext; rule del /system/etc/a; rule del --uid 10123 /system/etc/b; rule del /system/etc/c; module list --json --only=ext');
+                is('commands of Hot Unload', sent, 5);
+                sent = 0;
+                await nextLoad(is, p, 'a b@10123 c');
+                is('commands of Hot Load', sent, 4);
+            });
+            for (const [when, at, left] of [['first', 'a', ''], ['last', 'd', 'a b c']])
+                await row(`Safe Mode turned on right before the ${when} rule of a Hot Load of an external module`, async (is) => {
+                    external('ext', ['a', 'b', 'c', 'd']);
+                    const p = await openPage();
+                    await p.hot('ext');
+                    p.before = (c) => { if (rule(at).test(c)) put(safe); };
+                    await p.hot('ext');
+                    p.before = null;
+                    is('rules', rulesNow(), left);
+                    is('messages', `${p.toasts.length} ${says(p, /Safe Mode is on/i)}`, '1 said');
+                    is('card', p.look('ext'), cardOf());
+                    fs.rmSync(safe, { force: true });
+                    await rest(p, 'ext');
+                    is('rules once Safe Mode is off', rulesNow(), 'a b c d');
+                });
+            await row('Hot Load of an external module with a missing file and Safe Mode on for one rule only: none follows it', async (is) => {
+                external('ext', ['a', 'b', 'c', 'd']);
+                const p = await openPage();
+                await p.hot('ext');
+                fs.rmSync(`${mods}/ext/files/a`);
+                p.before = (c) => { if (rule('b').test(c)) put(safe); else fs.rmSync(safe, { force: true }); };
+                await p.hot('ext');
+                p.before = null;
+                is('rules', rulesNow(), '');
+                fs.rmSync(safe, { force: true });
+                put(`${mods}/ext/files/a`);
+                await nextLoad(is, p, 'a b c d');
+            });
+            await row('Hot Unload of an external module while Safe Mode is on takes its files out and saves them', async (is) => {
+                external('ext', ['a', 'b']);
+                const p = await openPage();
+                put(safe);
+                await p.hot('ext');
+                is('unloaded', `${rulesNow()}|${p.look('ext')}|${quiet(p)}`, '|Inactive, no files, Hot Load|');
+                fs.rmSync(safe);
+                await nextLoad(is, p, 'a b');
+            });
+            await row('Hot Load of an external module with one rule, refused without a word: an error, and it stays saved', async (is) => {
+                external('ext', ['a']);
+                const p = await openPage();
+                await p.hot('ext');
+                set('refuse', '/system/etc/a 7');
+                await p.hot('ext');
+                is('refused', `${rulesNow()}|${p.look('ext')}|${p.toasts.length} ${says(p, /^Error: ./)}`, '|Inactive, no files, Hot Load|1 said');
+                set('refuse');
+                await nextLoad(is, p, 'a');
+            });
+            await row('Hot Load of an external module while no driver answers: one error, everything stays saved', async (is) => {
+                external('ext', ['a', 'b', 'c']);
+                const p = await openPage();
+                await p.hot('ext');
+                put(`${state}/gone`);
+                await p.hot('ext');
+                is('without a driver', `${rulesNow()}|${p.look('ext')}|${p.toasts.length} ${says(p, /errno 19\b/)}`, '|Inactive, no files, Hot Load|1 said');
+                fs.rmSync(`${state}/gone`);
+                await nextLoad(is, p, 'a b c');
+            });
+            await row('the page opened again after a Hot Load of an external module in part: what is in goes out and in as before', async (is) => {
+                external('ext', ['a', 'b', 'c']);
+                const old = await openPage();
+                await old.hot('ext');
+                set('refuse', '/system/etc/c 20');
+                await old.hot('ext');
+                const p = await openPage();
+                is('card', p.look('ext'), 'Active, 2 files, Hot Unload');
+                await p.hot('ext');
+                is('unloaded', `${rulesNow()}|${p.look('ext')}|${quiet(p)}`, '|Inactive, no files, Hot Load|');
+                await nextLoad(is, p, 'a b');
             });
         } finally { fs.rmSync(root, { recursive: true, force: true }); }
 
