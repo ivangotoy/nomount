@@ -119,6 +119,7 @@ static const char *open_last(struct nameidata *nd, struct file *f, unsigned int 
     struct inode *dir = nd->path.dentry->d_inode;
     bool got_write = false;
     struct dentry *d;
+    const char *link;
 
     nd->flags |= LOOKUP_OPEN | (flags & O_CREAT ? LOOKUP_CREATE | (flags & O_EXCL ? LOOKUP_EXCL : 0) : 0);
     if (nd->last_type != LAST_NORM) {
@@ -150,7 +151,8 @@ static const char *open_last(struct nameidata *nd, struct file *f, unsigned int 
     }
 found:
     if (nd->depth) put_link(nd);
-    return step_into(nd, WALK_TRAILING, d);
+    if ((link = step_into(nd, WALK_TRAILING, d))) nd->flags &= ~(LOOKUP_OPEN | LOOKUP_CREATE | LOOKUP_EXCL);
+    return link;
 }
 
 /* do_truncate() */
@@ -306,6 +308,23 @@ static long sys_splice_write(struct file *f, struct pipe_inode_info *pipe, size_
     n = CALL(f->f_op, splice_write, pipe, f, &f->f_pos, size, 0);
     file_end_write(f);
     return done(n);
+}
+/* copy_file_range(), generic_copy_file_checks(): no file here has the call of its own, so within one filesystem it is a
+ * splice, and the size in the inode of @in bounds it */
+static long sys_copy_file_range(struct file *in, struct file *out, size_t size)
+{
+    struct pipe_inode_info pipe = { .len = 0 };
+    loff_t left = i_size_read(file_inode(in)) - in->f_pos;
+    long n;
+    FDGET(in);
+    FDGET(out);
+    if (S_ISDIR(file_inode(in)->i_mode) || S_ISDIR(file_inode(out)->i_mode)) return -EISDIR;
+    if (!(in->f_mode & FMODE_READ) || !(out->f_mode & FMODE_WRITE) || (out->f_flags & O_APPEND)) return -EBADF;
+    if (file_inode(in)->i_sb != file_inode(out)->i_sb) return -EXDEV;
+    if (IS_IMMUTABLE(file_inode(out))) return -EPERM;
+    if (left <= 0 || !size) return 0;
+    n = sys_splice_read(in, &pipe, min((loff_t)size, left));
+    return n > 0 ? sys_splice_write(out, &pipe, n) : n;
 }
 static long sys_fsync(struct file *f) { FDGET(f); return done(f->f_op->fsync ? CALL(f->f_op, fsync, f, 0, LLONG_MAX, 0) : -EINVAL); }
 /* fcntl(F_SETFL): setfl() */
@@ -474,10 +493,11 @@ static long sys_getdents(struct file *f, void *buf, size_t size)
     if (!err) { __VA_ARGS__; path_put(&at); } \
     done(err); })
 
-static long stat_with(const char *path, unsigned int flags, struct kstat *st) { return WITH_PATH(path, flags, err = vfs_getattr_nosec(&at, st, STATX_BASIC_STATS | STATX_BTIME, 0)); }
+#define STATX_ALL (STATX_BASIC_STATS | STATX_BTIME | STATX_DIOALIGN | STATX_SUBVOL | STATX_WRITE_ATOMIC | STATX_DIO_READ_ALIGN) /* a statx() that asks for all */
+static long stat_with(const char *path, unsigned int flags, struct kstat *st) { return WITH_PATH(path, flags, err = vfs_getattr_nosec(&at, st, STATX_ALL, 0)); }
 static long sys_stat(const char *path, struct kstat *st) { return stat_with(path, LOOKUP_FOLLOW, st); }
 static long sys_lstat(const char *path, struct kstat *st) { return stat_with(path, 0, st); }
-static long sys_fstat(struct file *f, struct kstat *st) { return done(vfs_getattr_nosec(&f->f_path, st, STATX_BASIC_STATS | STATX_BTIME, 0)); }
+static long sys_fstat(struct file *f, struct kstat *st) { return done(vfs_getattr_nosec(&f->f_path, st, STATX_ALL, 0)); }
 static long sys_statfs(const char *path, struct kstatfs *st) { return WITH_PATH(path, LOOKUP_FOLLOW, err = CALL(at.dentry->d_sb->s_op, statfs, at.dentry, st)); }
 static long sys_access(const char *path, int mode)
 {
@@ -569,8 +589,8 @@ static long sys_name_to_handle(const char *path, u32 *fh, int words)
         else { fh[0] = (u32)inode->i_ino; fh[1] = inode->i_generation; err = 1; } });
 }
 
-/* filename_create(), do_mkdirat(), do_symlinkat(), do_linkat() */
-enum { MAKE_DIR, MAKE_LINK, MAKE_HARD };
+/* filename_create(), do_mkdirat(), do_symlinkat(), do_linkat(), do_mknodat() */
+enum { MAKE_DIR, MAKE_LINK, MAKE_HARD, MAKE_NODE };
 static long make_name(const char *path, int what, umode_t mode, const char *target, struct path *old)
 {
     struct path dir;
@@ -599,7 +619,8 @@ static long make_name(const char *path, int what, umode_t mode, const char *targ
 #else
             err = CALL(inode->i_op, mkdir, NS inode, d, make_mode(mode));
 #endif
-        } else if (what == MAKE_LINK && inode->i_op->symlink) err = CALL(inode->i_op, symlink, NS inode, d, target);
+        } else if (what == MAKE_NODE && inode->i_op->mknod) err = CALL(inode->i_op, mknod, NS inode, d, make_mode(mode), 0);
+        else if (what == MAKE_LINK && inode->i_op->symlink) err = CALL(inode->i_op, symlink, NS inode, d, target);
         else if (what == MAKE_HARD && inode->i_op->link && !S_ISDIR(old->dentry->d_inode->i_mode)) {
             inode_lock(old->dentry->d_inode);
             err = old->dentry->d_inode->i_nlink ? CALL(inode->i_op, link, old->dentry, inode, d) : -ENOENT;
@@ -613,6 +634,7 @@ static long make_name(const char *path, int what, umode_t mode, const char *targ
     return done(err);
 }
 static long sys_mkdir(const char *path, umode_t mode) { return make_name(path, MAKE_DIR, mode, NULL, NULL); }
+static long sys_mkfifo(const char *path, umode_t mode) { return make_name(path, MAKE_NODE, S_IFIFO | mode, NULL, NULL); }
 static long sys_symlink(const char *target, const char *path) { return make_name(path, MAKE_LINK, 0, target, NULL); }
 static long sys_link(const char *old, const char *path) { return WITH_PATH(old, 0, err = make_name(path, MAKE_HARD, 0, NULL, &at)); }
 
@@ -733,7 +755,9 @@ static long sys_rename2(const char *from, const char *path, unsigned int flags)
     d = __lookup_hash(&last_a, a.dentry, 0);
     if (IS_ERR(d)) { err = PTR_ERR(d); goto unlock; }
     if (d_is_negative(d)) { err = -ENOENT; goto put_d; }
-    to = __lookup_hash(&last_b, b.dentry, flags & RENAME_EXCHANGE ? 0 : LOOKUP_RENAME_TARGET);
+    /* from 6.15 the lookup of the new name also carries LOOKUP_CREATE, and LOOKUP_EXCL for RENAME_NOREPLACE */
+    to = __lookup_hash(&last_b, b.dentry, flags & RENAME_EXCHANGE ? 0 : LOOKUP_RENAME_TARGET |
+                       (FROM(6, 15) ? LOOKUP_CREATE | (flags & RENAME_NOREPLACE ? LOOKUP_EXCL : 0) : 0));
     if (IS_ERR(to)) { err = PTR_ERR(to); goto put_d; }
     if ((flags & RENAME_NOREPLACE) && d_is_positive(to)) err = -EEXIST;
     else if ((flags & RENAME_EXCHANGE) && d_is_negative(to)) err = -ENOENT;

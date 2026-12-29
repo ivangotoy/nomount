@@ -113,6 +113,7 @@ enum { DT_UNKNOWN, DT_FIFO, DT_CHR, DT_DIR = 4, DT_BLK = 6, DT_REG = 8, DT_LNK =
 #define I_WILL_FREE (1 << 4)
 #define I_FREEING (1 << 5)
 #define I_CLEAR (1 << 6)
+#define I_DONTCACHE (1 << 16)
 #define O_ACCMODE 3
 #define O_RDONLY 0
 #define O_WRONLY 1
@@ -199,12 +200,18 @@ enum { DT_UNKNOWN, DT_FIFO, DT_CHR, DT_DIR = 4, DT_BLK = 6, DT_REG = 8, DT_LNK =
 #define ATTR_OPEN (1 << 15)
 #define STATX_BASIC_STATS 0x7ffU
 #define STATX_BTIME 0x800U
+#define STATX_DIOALIGN 0x2000U
+#define STATX_SUBVOL 0x8000U
+#define STATX_WRITE_ATOMIC 0x10000U
+#define STATX_DIO_READ_ALIGN 0x20000U
+#define STATX_CHANGE_COOKIE 0x40000000U
 #define STATX_ATTR_COMPRESSED 0x4
 #define STATX_ATTR_IMMUTABLE 0x10
 #define STATX_ATTR_APPEND 0x20
 #define STATX_ATTR_NODUMP 0x40
 #define STATX_ATTR_ENCRYPTED 0x800
 #define STATX_ATTR_VERITY 0x100000
+#define STATX_ATTR_DAX 0x200000
 #define MNT_NOEXEC 0x04
 #define MNT_READONLY 0x40
 #define SB_RDONLY 1U
@@ -275,7 +282,21 @@ struct kstat {
     kuid_t uid;
     kgid_t gid;
     loff_t size;
-    struct timespec64 atime, mtime, ctime;
+    struct timespec64 atime, mtime, ctime, btime;
+    u64 mnt_id;
+#if FROM(6, 1)
+    u32 dio_mem_align, dio_offset_align;
+#endif
+#if FROM(6, 6)
+    u64 change_cookie;
+#endif
+#if FROM(6, 12)
+    u64 subvol;
+    u32 atomic_write_unit_min, atomic_write_unit_max, atomic_write_segments_max;
+#endif
+#if FROM(6, 18)
+    u32 dio_read_offset_align, atomic_write_unit_max_opt;
+#endif
 };
 struct kstatfs { long f_type; };
 struct iattr {
@@ -307,6 +328,7 @@ struct inode_operations {
     int (*link)(struct dentry *, struct inode *, struct dentry *);
     int (*unlink)(struct inode *, struct dentry *);
     int (*symlink)(NS_ARG struct inode *, struct dentry *, const char *);
+    int (*mknod)(NS_ARG struct inode *, struct dentry *, umode_t, dev_t);
     MKDIR_RET (*mkdir)(NS_ARG struct inode *, struct dentry *, umode_t);
     int (*rmdir)(struct inode *, struct dentry *);
     int (*rename)(NS_ARG struct inode *, struct dentry *, struct inode *, struct dentry *, unsigned int);
@@ -583,11 +605,16 @@ static void clear_inode(struct inode *inode)
     inode->i_state = I_FREEING | I_CLEAR;
 }
 
-/* alloc_inode(), inode_init_always() */
+/* alloc_inode(), inode_init_always(). Nobody sets the dates: they are those of the inode that had the memory before */
 static struct inode *alloc_inode(struct super_block *sb)
 {
+    static struct timespec64 old = { 1230768000, 987654321 };
     struct inode *inode = CALL(sb->s_op, alloc_inode, sb);
     if (!inode) return NULL;
+    old.tv_sec += 86400;
+    inode_set_atime_to_ts(inode, old);
+    inode_set_mtime_to_ts(inode, old);
+    inode_set_ctime_to_ts(inode, old);
     inode->i_sb = sb;
     inode->i_opflags = sb->s_xattr ? IOP_XATTR : 0;
     inode->i_op = &empty_iops;
@@ -653,13 +680,20 @@ static void iput(struct inode *inode)
     if (atomic_read(&inode->i_count) <= 0) fatal("iput() without a reference");
     if (!atomic_dec_and_test(&inode->i_count)) return;
     drop = inode->i_sb->s_op->drop_inode ? CALL(inode->i_sb->s_op, drop_inode, inode) : generic_drop_inode(inode);
-    if (!drop && (inode->i_sb->s_flags & SB_ACTIVE)) return;
+    if (!drop && !(inode->i_state & I_DONTCACHE) && (inode->i_sb->s_flags & SB_ACTIVE)) return;
     evict(inode);
 }
 static void ihold(struct inode *inode)
 {
     atomic_inc(&inode->i_count);
     WARN_ON(atomic_read(&inode->i_count) < 2);
+}
+
+static struct inode *igrab(struct inode *inode)
+{
+    if (inode->i_state & (I_FREEING | I_WILL_FREE)) return NULL;
+    atomic_inc(&inode->i_count);
+    return inode;
 }
 
 static bool inode_ready(void *p) { return !(((struct inode *)p)->i_state & I_NEW); }
@@ -928,7 +962,8 @@ static bool is_subdir(const struct dentry *d, const struct dentry *top)
     return d == top;
 }
 
-/* shrink_dcache_parent(), shrink_dcache_sb(): unused dentries below @top, or of the whole filesystem */
+/* shrink_dcache_parent(), shrink_dcache_sb(): unused dentries below @top, or of the whole filesystem; the driver's call
+ * for a whole filesystem can stop at a place with the name of its s_id, before the first dentry goes */
 static void shrink_dcache(struct super_block *sb, struct dentry *top)
 {
     struct dentry *d;
@@ -937,7 +972,23 @@ again:
         if (!d->d_count && d != top && (!top || is_subdir(d, top))) { dput(dentry_kill(d)); goto again; }
 }
 #define shrink_dcache_parent(d) shrink_dcache((d)->d_sb, d)
-#define shrink_dcache_sb(sb) shrink_dcache(sb, NULL)
+static void shrink_dcache_sb(struct super_block *sb) { point(sb->s_id); shrink_dcache(sb, NULL); }
+
+/* d_prune_aliases(): the names of an inode that nobody uses; the caller has a reference to the inode */
+static void d_prune_aliases(struct inode *inode)
+{
+    struct dentry *d;
+    point(inode->i_sb->s_id);
+again:
+    hlist_for_each_entry(d, &inode->i_dentry, d_u.d_alias) if (!d->d_count) { dput(dentry_kill(d)); goto again; }
+}
+/* d_mark_dontcache(): the names of an inode, and the inode, go with their last user */
+static void d_mark_dontcache(struct inode *inode)
+{
+    struct dentry *d;
+    hlist_for_each_entry(d, &inode->i_dentry, d_u.d_alias) d->d_flags |= DCACHE_DONTCACHE;
+    inode->i_state |= I_DONTCACHE;
+}
 
 static void detach_mounts(struct dentry *);
 
@@ -1269,6 +1320,7 @@ static int vfs_getattr_nosec(const struct path *path, struct kstat *stat, u32 ma
     struct inode *inode = d_backing_inode(path->dentry);
     memset(stat, 0, sizeof(*stat));
     stat->result_mask = STATX_BASIC_STATS;
+    stat->attributes_mask = STATX_ATTR_DAX;
     if (inode->i_op->getattr) return CALL(inode->i_op, getattr, NS path, stat, mask, flags);
     generic_fill(inode, stat);
     return 0;

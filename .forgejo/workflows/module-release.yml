@@ -30,11 +30,13 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: 60
         run: |
           set -eu
-          git clone -q --branch main "$SERVER_URL/$REPOSITORY.git" pre
+          git clone -q --branch main "$SERVER_URL/$REPOSITORY.git" pre ||
+            { sleep 5; git clone -q --branch main "$SERVER_URL/$REPOSITORY.git" pre; }
           cd pre
           git checkout -q -B main "$BASE_SHA"
           mkdir -p ../lkm
           git rev-parse HEAD:kernel/src > ../lkm/tree
+          git rev-list --count HEAD > ../lkm/commits
       # third-party images, pinned by digest: a re-pushed tag must not change what builds the shipped .ko
       - name: Kernel modules android12-5.10
         uses: docker://ghcr.io/ylarod/ddk-min:android12-5.10@sha256:272ada1e61c525116032246df2a790d1ccec1804b7a9e0b09203c5e650dcb78e
@@ -93,7 +95,8 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: 60
         run: |
           set -eu
-          git clone -q --branch main "$SERVER_URL/$REPOSITORY.git" src
+          git clone -q --branch main "$SERVER_URL/$REPOSITORY.git" src ||
+            { sleep 5; git clone -q --branch main "$SERVER_URL/$REPOSITORY.git" src; }
           git -C src checkout -q --detach "$BASE_SHA"
       - name: Build (no forge token, unprivileged build user)
         env:
@@ -113,5 +116,5 @@ jobs:
         run: |
           set -eu
           # the fetch needs no secret: only module-ci.sh gets them
-          env -u RELEASE_TOKEN -u FORGEJO_TOKEN -u GITHUB_TOKEN curl -fsS --connect-timeout 30 --max-time 120 -o module-ci.sh "$SERVER_URL/$REPOSITORY/raw/commit/$BASE_SHA/.forgejo/module-ci.sh"
+          env -u RELEASE_TOKEN -u FORGEJO_TOKEN -u GITHUB_TOKEN curl -fsS --connect-timeout 30 --max-time 120 --retry 3 --retry-all-errors -o module-ci.sh "$SERVER_URL/$REPOSITORY/raw/commit/$BASE_SHA/.forgejo/module-ci.sh"
           bash module-ci.sh release src

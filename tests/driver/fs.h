@@ -13,7 +13,7 @@ struct node {
     kuid_t uid;
     kgid_t gid;
     dev_t rdev;
-    struct timespec64 atime, mtime, ctime;
+    struct timespec64 atime, mtime, ctime, btime;
     char *data;             /* text of a file; what lies behind it up to size reads as zero */
     size_t length;
     loff_t size;
@@ -47,7 +47,7 @@ static struct node *new_node(struct super_block *sb, umode_t mode)
     n->ino = next_ino++;
     n->mode = mode;
     n->nlink = S_ISDIR(mode) ? 2 : 1;
-    n->atime = n->mtime = n->ctime = current_time();
+    n->atime = n->mtime = n->ctime = n->btime = current_time();
     n->next_offset = 3;
     return n;
 }
@@ -60,16 +60,21 @@ static struct entry *find_entry(struct node *dir, const char *name, size_t len)
 }
 
 #define SLOTS(len) (((u32)(len) + 7) / 8)
+/* f2fs_room_for_filename(), ext4_find_dest_de(): the first gap that is large enough */
+static u32 free_slot(struct node *dir, size_t len)
+{
+    u32 slot = 2;
+again:
+    for (struct entry *o = dir->entries; o; o = o->next)
+        if (slot < o->slot + SLOTS(strlen(o->name)) && o->slot < slot + SLOTS(len)) { slot = o->slot + SLOTS(strlen(o->name)); goto again; }
+    return slot;
+}
 static struct entry *add_entry(struct node *dir, const char *name, size_t len, struct node *n)
 {
-    struct entry *e = calloc(1, sizeof(*e)), **p = &dir->entries, *o;
+    struct entry *e = calloc(1, sizeof(*e)), **p = &dir->entries;
     e->name = strndup(name, len);
     e->node = n;
-    /* f2fs_room_for_filename(): the first gap that is large enough */
-    e->slot = 2;
-again:
-    for (o = dir->entries; o; o = o->next)
-        if (e->slot < o->slot + SLOTS(strlen(o->name)) && o->slot < e->slot + SLOTS(len)) { e->slot = o->slot + SLOTS(strlen(o->name)); goto again; }
+    e->slot = free_slot(dir, len);
     while (*p) p = &(*p)->next;
     *p = e;
     return e;
@@ -445,13 +450,23 @@ static void dir_changed(struct inode *dir)
     save_inode(dir);
 }
 
-/* f2fs_do_add_link() looks on disk for the name only when another task was the last to miss one; ext4_add_entry() always */
+/* f2fs_do_add_link() looks on disk for the name only when another task was the last to miss one; ext4_add_entry() compares
+ * the names only up to the gap that it takes */
+static int fs_check_name(struct inode *dir, struct dentry *d)
+{
+    struct node *p = NODE(dir);
+    struct entry *e = find_entry(p, d->d_name.name, d->d_name.len);
+    if (dir->i_sb->kind == FS_F2FS) {
+        if (p->task == current) return 0;
+        p->task = NULL;
+    }
+    return e && (dir->i_sb->kind != FS_EXT4 || e->slot < free_slot(p, d->d_name.len)) ? -EEXIST : 0;
+}
 static int fs_add_name(struct inode *dir, struct dentry *d, struct node *n)
 {
     struct node *p = NODE(dir);
-    bool look = dir->i_sb->kind != FS_F2FS || p->task != current;
-    if (look && find_entry(p, d->d_name.name, d->d_name.len)) return -EEXIST;
-    if (dir->i_sb->kind == FS_F2FS && look) p->task = NULL;
+    int err = fs_check_name(dir, d);
+    if (err) return err;
     add_entry(p, d->d_name.name, d->d_name.len, n);
     if (dir->i_sb->kind == FS_TMPFS) {
         dget(d);
@@ -481,6 +496,7 @@ static int fs_new(struct inode *dir, struct dentry *d, umode_t mode, const char 
     return 0;
 }
 static int fs_create(NS_ARG struct inode *dir, struct dentry *d, umode_t mode, bool excl) { return fs_new(dir, d, S_IFREG | (mode & 07777), NULL); }
+static int fs_mknod(NS_ARG struct inode *dir, struct dentry *d, umode_t mode, dev_t dev) { return fs_new(dir, d, mode, NULL); }
 static int fs_symlink(NS_ARG struct inode *dir, struct dentry *d, const char *to) { return fs_new(dir, d, S_IFLNK | 0777, to); }
 static MKDIR_RET fs_mkdir(NS_ARG struct inode *dir, struct dentry *d, umode_t mode) { return MKDIR_ERR(fs_new(dir, d, S_IFDIR | (mode & 07777), NULL)); }
 
@@ -526,6 +542,7 @@ static int fs_rename(NS_ARG struct inode *dir, struct dentry *d, struct inode *t
 {
     struct node *a = NODE(dir), *b = NODE(to_dir), *n = NODE(d->d_inode);
     struct entry *e = find_entry(a, d->d_name.name, d->d_name.len), *t = find_entry(b, to->d_name.name, to->d_name.len);
+    int err;
 
     if (!e || e->node != n) return -ENOENT;
     if (flags & RENAME_EXCHANGE) {
@@ -540,7 +557,7 @@ static int fs_rename(NS_ARG struct inode *dir, struct dentry *d, struct inode *t
             if (S_ISDIR(to->d_inode->i_mode) && NODE(to->d_inode)->entries) return -ENOTEMPTY;
             if (!t) return -ENOENT;
             fs_drop_name(to_dir, to, t);
-        }
+        } else if ((err = fs_check_name(to_dir, to))) return err; /* f2fs_add_link(), ext4_add_entry() */
         if (S_ISDIR(n->mode)) { dir->i_nlink--; to_dir->i_nlink++; }
         remove_entry(a, e);
         add_entry(b, to->d_name.name, to->d_name.len, n);
@@ -585,7 +602,17 @@ static int fs_getattr(NS_ARG const struct path *path, struct kstat *stat, u32 ma
         if (IS_IMMUTABLE(inode)) stat->attributes |= STATX_ATTR_IMMUTABLE;
         if (IS_VERITY(inode)) stat->attributes |= STATX_ATTR_VERITY;
         stat->attributes_mask |= STATX_ATTR_APPEND | STATX_ATTR_COMPRESSED | STATX_ATTR_ENCRYPTED | STATX_ATTR_IMMUTABLE | STATX_ATTR_NODUMP | STATX_ATTR_VERITY;
-        if (mask & STATX_BTIME) stat->result_mask |= STATX_BTIME;
+        if (mask & STATX_BTIME) { stat->result_mask |= STATX_BTIME; stat->btime = FS_I(inode)->node->btime; }
+#if FROM(6, 1)
+        if ((mask & STATX_DIOALIGN) && S_ISREG(inode->i_mode)) { stat->result_mask |= STATX_DIOALIGN; stat->dio_mem_align = stat->dio_offset_align = 4096; }
+#endif
+#if FROM(6, 18)
+        if (kind == FS_EXT4 && (mask & STATX_WRITE_ATOMIC) && S_ISREG(inode->i_mode)) {
+            stat->result_mask |= STATX_WRITE_ATOMIC;
+            stat->atomic_write_unit_min = stat->atomic_write_unit_max = 4096;
+            stat->atomic_write_segments_max = 1;
+        }
+#endif
     }
     if (kind == FS_EROFS) {
         stat->attributes |= STATX_ATTR_IMMUTABLE;
@@ -1341,7 +1368,7 @@ static int fuse_atomic_open(struct inode *dir, struct dentry *d, struct file *f,
 
 /* ---- tables ---- */
 #define DISK_DIR .setattr = fs_setattr, .getattr = fs_getattr, .listxattr = fs_listxattr, .fiemap = fs_fiemap, FILEATTR
-#define CHANGES .create = fs_create, .link = fs_link, .unlink = fs_unlink, .symlink = fs_symlink, .mkdir = fs_mkdir, .rmdir = fs_rmdir, .rename = fs_rename
+#define CHANGES .create = fs_create, .link = fs_link, .unlink = fs_unlink, .symlink = fs_symlink, .mknod = fs_mknod, .mkdir = fs_mkdir, .rmdir = fs_rmdir, .rename = fs_rename
 static struct inode_operations disk_dir_iops OPS = { .lookup = disk_lookup, CHANGES, DISK_DIR };
 static struct inode_operations disk_file_iops OPS = { DISK_DIR };
 static struct inode_operations ext4_link_iops OPS = { .get_link = simple_get_link, .setattr = fs_setattr, .getattr = fs_getattr, .listxattr = fs_listxattr };

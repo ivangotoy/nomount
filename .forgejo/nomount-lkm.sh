@@ -5,6 +5,9 @@
 set -euo pipefail
 kmi=$1 src=$(cd "$2" && pwd) out=$3
 mkdir -p "$out"; out=$(cd "$out" && pwd)
+# the copies built below lie outside the clone, where kernel/src/Makefile finds no commit count for the version: the
+# workflow leaves it in the out dir. Without that file the Makefile looks for itself.
+commits=$(cat "$out/commits" 2>/dev/null) || :
 [ -n "${KDIR:-}" ] && [ -f "$KDIR/Makefile" ] || { echo "KDIR not available: ${KDIR:-<empty>}" >&2; exit 1; }
 for tool in llvm-strip llvm-nm modinfo; do command -v "$tool" >/dev/null || { echo "$tool not available" >&2; exit 1; }; done
 
@@ -73,10 +76,10 @@ for arch in arm64 x86_64; do
     w="$out/build-$kmi-$arch"
     rm -rf "$w"; cp -r "$src" "$w"
     if [ "$arch" = x86_64 ]; then
-        (unset ARCH CROSS_COMPILE; CONFIG_NOMOUNT=m make -j"$(nproc)" -C "$KDIR_X64" ARCH=x86_64 LLVM=1 LLVM_IAS=1 M="$w" modules) >&2
+        (unset ARCH CROSS_COMPILE; CONFIG_NOMOUNT=m make -j"$(nproc)" -C "$KDIR_X64" ARCH=x86_64 LLVM=1 LLVM_IAS=1 M="$w" ${commits:+NOMOUNT_COMMITS="$commits"} modules) >&2
         name="nomount-$kmi-x86_64.ko"
     else
-        CONFIG_NOMOUNT=m make -j"$(nproc)" -C "$KDIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$w" modules >&2
+        CONFIG_NOMOUNT=m make -j"$(nproc)" -C "$KDIR" ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$w" ${commits:+NOMOUNT_COMMITS="$commits"} modules >&2
         check_builtin "$src" "$out/builtin-$kmi"
         name="nomount-$kmi.ko"
     fi

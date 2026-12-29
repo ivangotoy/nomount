@@ -1944,5 +1944,17 @@ exit 0
             }
         } finally { fs.rmSync(T, { recursive: true, force: true }); }
     }
+
+    // home: the version of a driver that names its build is shown whole, an older driver's bare one as it is
+    for (const version of ['24 (1165)', '23']) {
+        const shown = {}, el = { statusLabel: { classList: { toggle() {} }, set textContent(t) { shown.label = t; } } };
+        const answer = ['6.6.1', 'model', '15', '35', 'v2.4.0', version, 'lkm'].join('\n|||\n');
+        new Function('localStorage', 'exec', 'translate', 'requestAnimationFrame', 'getHomeElements', 'updateHomeStats', 'readModules', 'MOD_DIR', 'NM_BIN',
+            'let moduleInfoCache;\n' + extract('applyHomeData') + '\n' + extract('loadHome') + '\nreturn loadHome;')(
+            { getItem: () => null, setItem: (k, v) => { shown.saved = JSON.parse(v); } }, async () => ({ errno: 0, stdout: answer, stderr: '' }),
+            (k, v) => (v && v.version ? v.version : k), (f) => f(), () => el, () => {}, async () => [], '/m', '/nm')();
+        await new Promise((r) => setImmediate(r));
+        if (shown.label !== version || !shown.saved || !shown.saved.active) fail(`home, driver version ${version}: ${JSON.stringify(shown)}`);
+    }
     process.exit(failures ? 1 : 0);
 })().catch((e) => { console.log('FAIL ' + e.stack); process.exit(1); });

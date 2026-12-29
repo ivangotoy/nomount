@@ -153,11 +153,11 @@ awk '/^static int nm_prepare_rule\(/,/^}$/' "$K_SRC" | grep -q 'kern_path(r_path
 
 # --- driver: a virtual inode copies the backing's immutable/append/sync flags at creation; a later chattr of the backing
 # makes the binding stale (file rules too, also when the rule's dentry is the bound one), so the next lookup builds a
-# virtual inode with the current flags; before, a removed immutable flag kept failing write opens (static check)
+# virtual inode with the current flags; before, a removed immutable flag kept failing write opens (static check; that a
+# file rule follows each flag at the next open, on and off, is run by the chattr case of tests/driver/metadata.c)
 awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'inode->i_flags |= (r_inode->i_flags & NM_BACKING_IFLAGS);' &&
     awk '/nm_inode_flags_match\(struct inode \*inode, struct inode \*r_inode\)$/,/^}$/' "$K_SRC" | grep -q '& NM_BACKING_IFLAGS);' &&
     awk '/^static bool nm_inode_matches_attrs\(/,/^}$/' "$K_SRC" | grep -q '&& nm_inode_flags_match(inode, r_inode));' &&
-    awk '/^static bool nm_binding_matches_rule\(/,/^}$/' "$K_SRC" | grep -A1 'if (likely(d == READ_ONCE(rule->r_path.dentry)))' | grep -q 'return nm_inode_flags_match(inode, r_inode);' &&
     ok "driver: a chattr of the backing after the virtual inode exists rebinds it with the new flags" || bad "driver: a virtual inode keeps the backing's flags of its creation time"
 
 # --- driver: ADD_RULE/DEL_RULE parse one kernel copy of the request, never the caller's shared page
@@ -976,6 +976,20 @@ for race in KSUD_RACE LKM_RACE; do
 done
 rm -f "$M/lkm/nomount.ko"
 
+# a driver that names its build after the version ("22 (1165)"): only the leading number counts, just below and at the
+# version the installer asks for
+reset_state; old_module OLD; : > "$W/proc-modules"; export NM_STUB_VER='21 (1165)'
+inst; rc=$?
+if [ "$rc" -ne 0 ] && grep -qxF 'ABORT: ! Built-in driver v21 incompatible (v22 required)' "$W/inst.out"; then ok "customize.sh: a driver one version too old is refused, whatever its build number"
+else bad "customize.sh driver version 21 with a build number (rc=$rc)"; cat "$W/inst.out"; fi
+for v in '22 (1)' '24 (1165)'; do
+    reset_state; old_module OLD; : > "$W/proc-modules"; export NM_STUB_VER="$v"
+    inst; rc=$?
+    if [ "$rc" -eq 0 ] && ! grep -q 'ABORT\|incompatible' "$W/inst.out"; then ok "customize.sh: a driver that answers '$v' is taken"
+    else bad "customize.sh: driver version '$v' (rc=$rc)"; cat "$W/inst.out"; fi
+done
+unset NM_STUB_VER
+
 # --- the installer's root manager and its last words (customize.sh)
 unset KSUD_OK KSUD_EXISTS KSUD_RACE KSUD_KMI UNAME_R INST_ARCH INST_KO
 # which manager runs the installer: APatch exports APATCH=true and no KSU, KernelSU and its forks export KSU=true, and each
@@ -1566,6 +1580,111 @@ if have git && realpath --relative-to=/ / >/dev/null 2>&1; then
         { bad "setup.sh failed Kconfig rewrite (rc=$rc, tmp: $([ -e "$G/k/fs/Kconfig.tmp" ] && echo left))"; cat "$W/setup.out"; }
 else
     skp "kernel/setup.sh on an existing clone (git or GNU realpath missing)"
+fi
+
+# --- kernel/setup.sh in a kernel tree that holds something at fs/nomount already: a folder with a copy of the driver
+# (kernel/README.md, method 3), an empty one, a link. The real script; git takes a local bare repo for its address
+if have git && have cksum && realpath --relative-to=/ / >/dev/null 2>&1; then
+    X="$W/setup-dir"; mkdir -p "$X/up/kernel/src"
+    xgit() { GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$X/gitconfig" GIT_ALLOW_PROTOCOL=file git "$@"; }
+    xcommit() { echo "/* $1 */" > "$X/up/kernel/src/nomount.c"; xgit -C "$X/up" add -A && xgit -C "$X/up" commit -qm "$1"; }
+    printf '[url "file://%s/up.git"]\n\tinsteadOf = %s\n[advice]\n\tdetachedHead = false\n' "$X" "$(sed -n 's/^REPO_URL="\(.*\)"$/\1/p' "$R/kernel/setup.sh")" > "$X/gitconfig"
+    { xgit init -q "$X/up"; xgit -C "$X/up" checkout -q -b dev; } 2>/dev/null
+    echo 'config NOMOUNT' > "$X/up/kernel/src/Kconfig"
+    xcommit first; xgit -C "$X/up" tag v1.9; xcommit tagged; xgit -C "$X/up" tag v1.10; xcommit head
+    xgit clone -q --bare "$X/up" "$X/up.git" 2>/dev/null
+    x_first=$(xgit -C "$X/up" rev-parse v1.9)
+    # x_tree <folder of fs>: a new kernel tree; x_clone: with the clone of an earlier run, which stands at the first commit;
+    # x_copy: with a copied driver and the two lines a user adds by hand
+    x_tree() {
+        rm -rf "$X/k"; mkdir -p "$X/k/$1"; F="$X/k/$1"
+        printf 'obj-y += x/\n' > "$F/Makefile"; printf 'menu "a"\nendmenu\nmenu "b"\nconfig B\nendmenu\n' > "$F/Kconfig"
+    }
+    x_clone() { xgit clone -q "$X/up.git" "$X/k/NoMount" 2>/dev/null; xgit -C "$X/k/NoMount" checkout -q -B dev "$x_first" 2>/dev/null; xgit -C "$X/k/NoMount" branch -q -u origin/dev; }
+    x_lines() { printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> "$F/Makefile"; printf 'menu "a"\nendmenu\nmenu "b"\nconfig B\nsource "fs/nomount/Kconfig"\nendmenu\n' > "$F/Kconfig"; }
+    x_copy() { mkdir "$F/nomount"; echo '/* copied */' > "$F/nomount/nomount.c"; echo 'config NOMOUNT' > "$F/nomount/Kconfig"; x_lines; }
+    # everything in the kernel tree: folders, files with their content, links with their target, where the clone stands
+    x_state() {
+        (cd "$X/k" && find . -path ./NoMount/.git -prune -o -print | sort | while IFS= read -r p; do
+            if [ -L "$p" ]; then echo "$p -> $(readlink "$p")"; elif [ -d "$p" ]; then echo "$p/"; else echo "$p $(cksum < "$p")"; fi
+        done
+        [ ! -d NoMount ] || { xgit -C NoMount rev-parse HEAD; xgit -C NoMount symbolic-ref -q HEAD || echo detached; })
+    }
+    # x_run <shell> [argument ...]; the shell "sh-pipe" or "bash-pipe" reads the script from a pipe, as kernel/README.md says
+    x_run() {
+        x_sh=$1; shift
+        (cd "$X/k" && export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$X/gitconfig" GIT_ALLOW_PROTOCOL=file &&
+            case $x_sh in *-pipe) cat "$R/kernel/setup.sh" | "${x_sh%-pipe}" -s "$@" ;; *) "$x_sh" "$R/kernel/setup.sh" "$@" ;; esac) > "$X/out" 2>&1
+    }
+    x_show() { sed 's/^/     /' "$X/out"; [ ! -f "$X/before" ] || { x_state | diff "$X/before" - | sed 's/^/     /'; }; }
+    # a folder in the way. x_stops <name> <shell> [argument ...]: two rows, what the script says and what it leaves. The path
+    # it names leads there from the root of the kernel tree: common/fs/nomount where fs lies below common
+    x_stops() {
+        n=$1; shift; x_state > "$X/before"
+        x_run "$@"; rc=$?
+        [ "$rc" -ne 0 ] && ! grep -q 'Setup Done' "$X/out" && grep -qF "${F#"$X/k/"}/nomount" "$X/out" && grep -qiE 'remov|delet|(^|[^a-z])rm ' "$X/out" &&
+            ok "setup.sh, $n: ends with an error that names the folder and says to remove it" ||
+            { bad "setup.sh, $n: ends with an error that names the folder and says to remove it (rc=$rc)"; x_show; }
+        [ "$(x_state)" = "$(cat "$X/before")" ] && ok "setup.sh, $n: the kernel tree stays as it was" || { bad "setup.sh, $n: the kernel tree stays as it was"; x_show; }
+    }
+    x_tree fs; x_clone; x_copy; x_stops "copied driver in fs/nomount, clone of an earlier run" sh dev
+    x_tree fs; x_copy
+    if have bash; then x_stops "copied driver in fs/nomount, first run from a pipe" bash-pipe
+    else skp "setup.sh, copied driver in fs/nomount, first run from a pipe (bash missing)"; fi
+    x_tree common/fs; x_clone; x_copy; x_stops "copied driver in common/fs/nomount" sh v1.10
+    x_tree fs; mkdir "$F/nomount"; x_stops "empty folder fs/nomount" sh
+    # what an earlier setup run left there: its link inside the copied folder
+    x_tree fs; x_clone; x_copy; ln -s ../NoMount/kernel/src "$F/nomount/src"; x_stops "copied driver with the link of an earlier run inside" sh dev
+    rm -f "$X/before"
+
+    # x_done <folder of fs> <text of the driver>: the link, its relative target, each line once and in its place
+    x_done() {
+        case $1 in fs) t=../NoMount/kernel/src ;; *) t=../../NoMount/kernel/src ;; esac
+        [ "$rc" -eq 0 ] && grep -q 'NoMount Setup Done!' "$X/out" && [ "$(readlink "$F/nomount")" = "$t" ] && [ "$(cat "$F/nomount/nomount.c")" = "/* $2 */" ] &&
+            [ "$(cat "$F/Makefile")" = "$(printf 'obj-y += x/\n\nobj-$(CONFIG_NOMOUNT) += nomount/')" ] && [ ! -e "$F/Kconfig.tmp" ] &&
+            [ "$(cat "$F/Kconfig")" = "$(printf 'menu "a"\nendmenu\nmenu "b"\nconfig B\nsource "fs/nomount/Kconfig"\nendmenu')" ]
+    }
+    x_row() { if x_done "$2" "$3"; then ok "setup.sh: $1"; else bad "setup.sh: $1 (rc=$rc)"; x_show; fi; }
+    for s in sh sh-pipe bash bash-pipe; do
+        if have "${s%-pipe}"; then
+            x_tree fs; x_run "$s"; rc=$?; x_row "first run without an argument takes the newest tag ($s)" fs tagged
+            x_run "$s" dev; rc=$?; x_row "second run, with a branch: the link leads to its head, no line twice ($s)" fs head
+        else skp "setup.sh: first and second run ($s missing)"; fi
+    done
+    x_state > "$X/before"; x_run sh dev; rc=$?
+    x_done fs head && [ "$(x_state)" = "$(cat "$X/before")" ] && ok "setup.sh: a run on a tree that is set up changes nothing" || { bad "setup.sh: a run on a tree that is set up changes nothing (rc=$rc)"; x_show; }
+    rm -f "$X/before"
+    x_run sh "$x_first"; rc=$?; x_row "a chosen commit" fs first
+    x_tree common/fs; x_run sh v1.9; rc=$?; x_row "fs below common, a chosen tag" common/fs first
+    # an earlier run that was ended: after the clone; after the link; before fs/Kconfig
+    x_tree fs; x_clone; x_run sh; rc=$?; x_row "an earlier run ended after its clone" fs tagged
+    x_tree fs; x_clone; ln -s ../NoMount/kernel/src "$F/nomount"; x_run sh; rc=$?; x_row "an earlier run ended after its link" fs tagged
+    x_tree fs; x_clone; ln -s ../NoMount/kernel/src "$F/nomount"; printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> "$F/Makefile"
+    x_run sh; rc=$?; x_row "an earlier run ended before fs/Kconfig" fs tagged
+    # a link to another place is replaced, what it led to stays
+    x_tree fs; mkdir "$X/k/other"; echo '/* other */' > "$X/k/other/nomount.c"; ln -s ../other "$F/nomount"; x_run sh dev; rc=$?
+    x_done fs head && [ "$(ls "$X/k/other")" = nomount.c ] && [ "$(cat "$X/k/other/nomount.c")" = '/* other */' ] &&
+        ok "setup.sh: a link to another folder is replaced, that folder stays as it was" || { bad "setup.sh: a link to another folder is replaced, that folder stays as it was (rc=$rc)"; x_show; }
+    x_tree fs; ln -s ../gone "$F/nomount"; x_run sh dev; rc=$?; x_row "a link that leads nowhere is replaced" fs head
+    # the way out of the error: the folder is removed by hand, the lines are there
+    x_tree fs; x_copy; x_run sh dev; rm -rf "$F/nomount"; x_run sh dev; rc=$?; x_row "after the copied folder was removed the next run sets up" fs head
+    # the clean-up run
+    x_clean() { [ "$rc" -eq 0 ] && grep -q 'Cleanup complete' "$X/out" && ! grep -q nomount "$F/Makefile" "$F/Kconfig" && [ ! -e "$X/k/NoMount" ]; }
+    x_run sh --cleanup; rc=$?
+    x_clean && [ ! -L "$F/nomount" ] && [ ! -e "$F/nomount" ] && ok "setup.sh --cleanup: link, lines and clone are gone" || { bad "setup.sh --cleanup: link, lines and clone are gone (rc=$rc)"; x_show; }
+    x_run sh --cleanup; rc=$?
+    x_clean && ok "setup.sh --cleanup: a second one ends well" || { bad "setup.sh --cleanup: a second one ends well (rc=$rc)"; x_show; }
+    x_tree fs; x_clone; x_copy; x_run sh --cleanup; rc=$?
+    x_clean && [ "$(cat "$F/nomount/nomount.c")" = '/* copied */' ] && [ -f "$F/nomount/Kconfig" ] &&
+        ok "setup.sh --cleanup: works beside a copied driver and leaves that folder" || { bad "setup.sh --cleanup: works beside a copied driver and leaves that folder (rc=$rc)"; x_show; }
+    x_tree fs; x_copy; x_state > "$X/before"; x_run sh --help; rc=$?
+    [ "$rc" -eq 0 ] && grep -q '^Usage: ' "$X/out" && [ "$(x_state)" = "$(cat "$X/before")" ] && ok "setup.sh --help: the usage, nothing else" || { bad "setup.sh --help: the usage, nothing else (rc=$rc)"; x_show; }
+    rm -rf "$X/k"; mkdir "$X/k"; x_state > "$X/before"; x_run sh dev; rc=$?
+    [ "$rc" -eq 127 ] && grep -q '"fs/" directory not found' "$X/out" && [ "$(x_state)" = "$(cat "$X/before")" ] &&
+        ok "setup.sh: outside a kernel tree it ends with an error and fetches nothing" || { bad "setup.sh: outside a kernel tree it ends with an error and fetches nothing (rc=$rc)"; x_show; }
+else
+    skp "kernel/setup.sh with something at fs/nomount (git, cksum or GNU realpath missing)"
 fi
 
 # --- nm CLI against a fake driver (tests/nm_fake_driver.c logs every request)
@@ -2601,6 +2720,12 @@ nm_${a}_status=1" || { r=1; break 2; }
 else
     if [ -n "$CC" ]; then bad "nm.c fake-driver build"; cat "$W/cc.out"; else skp "nm CLI fake-driver tests (no C compiler)"; fi
 fi
+# the version of a driver that names its build: nm prints the text as the driver gives it
+if [ -x "$W/nm-fake" ]; then
+    NM_FAKE_VERSION='24 (1165)' nm_split version; rc=$?
+    [ "$rc" -eq 0 ] && [ "$(cat "$W/nm.stdout")" = '24 (1165)' ] && [ ! -s "$W/nm.stderr" ] && ok "nm version: a version with a build number is printed whole" ||
+        bad "nm version with a build number (rc=$rc): $(cat "$W/nm.stdout" "$W/nm.stderr")"
+else skp "nm version with a build number (nm not built)"; fi
 
 # --- driver readdir cursors: kernel/src/nomount_readdir.h in a host model of a hijacked directory stream
 if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror "$R/tests/readdir_model.c" -o "$W/readdir-model" 2>"$W/cc.out"; then
@@ -2608,14 +2733,10 @@ if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror "$R/tests/readdir_
 elif [ -n "$CC" ]; then bad "readdir model build"; cat "$W/cc.out"
 else skp "readdir model (no C compiler)"; fi
 
-# --- driver stat answer: the functions cut from kernel/src, compiled with stand-ins
-drv_cut() { f=$1; shift; for p in "$@"; do sed -n "/^$p/,/^}/p" "$R/kernel/src/$f"; done; }
-{
-    drv_cut nomount.h 'static inline void nm_sync_inode_size(' 'static inline void nm_sync_inode_times(' 'static inline bool nm_is_immutable_fs('
-    echo '#if 0'; drv_cut nomount.c 'static int nm_getattr(struct vfsmount'
-} > "$W/driver_cut.h"
-if [ -n "$CC" ] && "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$W" "$R/tests/driver_model.c" -o "$W/driver-model" 2>"$W/cc.out"; then
+# --- driver stat answer on 6.18: tests/driver_model.c, the whole driver in the model of tests/driver
+if [ -n "$CC" ] && CC=$CC sh "$R/tests/driver/cc.sh" "$R/tests/driver_model.c" "$W/driver-model" >"$W/cc.out" 2>&1; then
     check "driver stat: size, times and blocks of an edited backing file, no birth time" "$W/driver-model" times
+    check "driver stat: on 6.18 a field that is not marked valid is 0 (birth time, direct I/O and atomic write sizes)" "$W/driver-model" cleared
     check "driver stat: the immutable attribute on erofs only" "$W/driver-model" immutable
 elif [ -n "$CC" ]; then bad "driver model build"; cat "$W/cc.out"
 else skp "driver model (no C compiler)"; fi
@@ -2650,7 +2771,9 @@ if have bash && have python3; then
         echo 'API=https://forge.invalid/api/v1/repos/example/mod RELEASE_ID=7 PUBLISHED=0 SRC_SHA=0123456789abcdef0123456789abcdef01234567'
         echo 'DRAFT_REQUESTED=0 TAG=v9.9-ci7 REQ={}'
         echo 'AUTH_DIR=$(mktemp -d) AUTH_H=$AUTH_DIR/header; : > "$AUTH_H"'
-        sed -n '/^log() {/p; /^die() {/p; /^jget() {/,/^print(d)/p; /^api() {/,/^}/p; /^cleanup() {/,/^}/p' "$CI"
+        sed -n '/^log() {/p; /^die() {/p; /^jget() {/,/^print(d)/p; /^cleanup() {/,/^}/p' "$CI"
+        # the forge helpers as one block: api() may use a function or a variable that stands beside it
+        sed -n '/^auth() {/,/^REL=/{ /^REL=/!p; }' "$CI"
         echo 'trap cleanup EXIT'
         echo 'if [ "$1" = create ]; then RELEASE_ID=""'
         sed -n '/^DRAFT_REQUESTED=1$/,/^RELEASE_ID="\$(api POST \/releases /p' "$CI"
@@ -2658,11 +2781,14 @@ if have bash && have python3; then
         sed -n '/^REQ="\$(python3 -I -c .import json,sys;print(json.dumps({"draft":False/,/^PUBLISHED=1$/p' "$CI"
         echo 'else die "upload failed"; fi'
     } > "$W/rel.sh"
-    # fake curl: logs "METHOD URL"; POST exits $POST_RC, PATCH $PATCH_RC; GET of the release answers draft=$DRAFT or fails (DRAFT=fail)
+    # fake curl: logs "METHOD URL"; POST exits $POST_RC, PATCH $PATCH_RC; GET of the release answers draft=$DRAFT or fails (DRAFT=fail).
+    # As the real one it writes the answer to the file of -o, and the status (000: none came) to its output with -w
     cat > "$W/relstub/curl" <<EOF
 #!/bin/sh
-m=GET; p=; for a in "\$@"; do [ "\$p" = -X ] && m=\$a; p=\$a; u=\$a; done
+m=GET; o=; w=; p=; for a in "\$@"; do case \$p in -X) m=\$a ;; -o) o=\$a ;; -w) w=1 ;; esac; p=\$a; u=\$a; done
 echo "\$m \$u" >> "$W/calls"
+exec 3>&1; [ -z "\$w" ] || trap '[ \$? = 0 ] && printf 200 >&3 || printf 000 >&3' EXIT
+[ -z "\$o" ] || exec > "\$o"
 case "\$m" in
   POST) exit "\${POST_RC:-0}" ;;
   PATCH) exit "\${PATCH_RC:-0}" ;;
@@ -2824,7 +2950,11 @@ if have bash && have python3 && have git && have zip && have unzip; then
 m=GET; o=; w=; att=; prev=; u=
 for a in "$@"; do case $prev in -X) m=$a ;; -o) o=$a ;; -w) w=1 ;; -F) att=${a#attachment=@} ;; esac; prev=$a; u=$a; done
 echo "$m $u" >> "$C/calls"; printf '%s\n' "$*" >> "$C/argv"
-[ -n "$w" ] && { printf 404; exit 0; }
+# the checks before the draft ask for a status only: no such release or tag. Otherwise as the real one: the answer goes to
+# the file of -o, with -w the status (000: none came) to the output
+case "$w $u" in "1 "*"/tags/"*) grep -q '^PATCH ' "$C/calls" || { printf 404; exit 0; } ;; esac
+exec 3>&1; [ -z "$w" ] || trap '[ $? = 0 ] && printf 200 >&3 || printf 000 >&3' EXIT
+[ -z "$o" ] || exec > "$o"
 case "$m $u" in
     "GET "*"/releases?"*) [ -n "${LIST_FAIL:-}" ] && { echo "forge error" >&2; exit 22; }; printf '%s' "${LIST_JSON:-[]}" ;;
     "POST "*"/releases/7/assets"*) cp "$att" "$C/asset.zip"; printf '{"id": 9}' ;;
@@ -2920,6 +3050,373 @@ EOF
         bad "release helper early return: $(cat "$RV/early.out")"
 else
     skp "module-ci.sh release versionCode (bash/python3/git/zip/unzip missing)"
+fi
+
+# --- release mode on a bad line: the real curl and git of `module-ci.sh release` against a small forge that gives the
+# faults a case lists: 5xx answers, connections that end without an answer or in the middle of one, a change that is made
+# while its reply is lost. The forge listens on a unix socket in the test dir (no network), its git side is a local bare
+# repo behind a git stand-in; sleep is a stand-in. All cases run at the same time, the rows below read what each one left.
+if have bash && have python3 && have git && have zip && have unzip && have curl && curl --help all 2>/dev/null | grep -q -e '--unix-socket'; then
+    FL="$W/line"; mkdir -p "$FL/bin" "$FL/zip"
+    printf 'tok-%s-%s' line 4712 > "$FL/token"
+    # forge.py <dir>: http://<case>.forge.invalid. <dir>/<case>/faults has one line per kind of request: its name and what
+    # its first, second .. request gets; a word with a + is for all later ones too, a request without a word is answered
+    # well. <status>: that answer; drop: no answer; half: half of the good answer; lost: the change is made, no answer;
+    # other: a good answer with other content. <dir>/<case>/calls lists every request: name, fault, token or none.
+    cat > "$FL/forge.py" <<'PY'
+import http.server, json, os, re, socketserver, subprocess, sys, threading, time
+os.chdir(sys.argv[1])
+TOKEN = "token " + open("token").read()
+API = "/api/v1/repos/owner/repo"
+class Case:
+    def __init__(self, name):
+        self.dir, self.rel, self.zip = name, None, b""
+        self.plan = {w[0]: w[1:] for w in map(str.split, open(name + "/faults")) if w}
+    def fault(self, what):
+        p = self.plan.get(what) or ["ok"]
+        return p[0][:-1] if p[0].endswith("+") else p.pop(0)
+    def note(self):
+        open(self.dir + "/release", "w").write("none" if not self.rel else "draft" if self.rel["draft"] else "published")
+cases, lock = {}, threading.Lock()
+class Forge(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def send(self, code, body, part=None):
+        b = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers()
+        self.wfile.write(b[:part])
+    def which(self, c, m, p):
+        r = c.rel
+        if p == API + "/releases": return {"GET": "list", "POST": "draft"}.get(m)
+        if p.startswith(API + "/releases/tags/"): return "relcheck"
+        if p.startswith(API + "/tags/"): return "tag" if r and not r["draft"] else "tagcheck"
+        if p == API + "/releases/7/assets": return "upload"
+        if p == API + "/releases/7/assets/9": return "asset"
+        if p == API + "/releases/7": return {"GET": "state", "PATCH": "publish", "DELETE": "delete"}.get(m)
+        if p.startswith("/owner/repo/releases/download/"): return "anon" if r and not r["draft"] else "back"
+        if p.startswith("/owner/repo/raw/branch/main/"): return "feed"
+    def answer(self, c, what, p, body, base):
+        r, none = c.rel, (404, {"message": "not found"})
+        if what == "list": return 200, [r] if r else []
+        if what == "draft":
+            c.rel = dict(json.loads(body), id=7, assets=[]); return 201, c.rel
+        if what == "relcheck": return (200, r) if r and p.endswith("/" + r["tag_name"]) else none
+        if what == "tag": return (200, {"name": r["tag_name"], "commit": {"sha": r["target_commitish"]}}) if p.endswith("/" + r["tag_name"]) else none
+        if what == "feed":
+            g = subprocess.run(["git", "--git-dir=" + c.dir + "/forge/owner/repo.git", "show", "main:" + p.split("/main/")[1]], capture_output=True)
+            return none if g.returncode else (200, g.stdout)
+        if not r: return none
+        if what == "upload":
+            name = self.path.split("name=")[1]; c.zip = body[body.index(b"\r\n\r\n") + 4:body.rindex(b"\r\n--")]
+            r["assets"] = [{"id": 9, "name": name, "browser_download_url": base + "/owner/repo/releases/download/" + r["tag_name"] + "/" + name}]
+            return 201, r["assets"][0]
+        if what == "asset": return (200, r["assets"][0]) if r["assets"] else none
+        if what == "state": return 200, r
+        if what == "publish": r.update(json.loads(body)); return 200, r
+        if what == "delete": c.rel = None; return 204, b""
+        if what in ("anon", "back") and r["assets"] and p == r["assets"][0]["browser_download_url"][len(base):]: return 200, c.zip
+        return none
+    def serve(self):
+        name = self.headers["Host"].split(".")[0]; p = self.path.split("?")[0]; m = self.command
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        with lock: c = cases.get(name) or cases.setdefault(name, Case(name))
+        what = self.which(c, m, p) or "unknown"; f = c.fault(what); auth = self.headers.get("Authorization")
+        open(c.dir + "/calls", "a").write("%s %s %s\n" % (what, f, "token" if auth == TOKEN else "wrong" if auth else "none"))
+        self.close_connection = True
+        if f == "drop": return
+        if f.isdigit():
+            return self.send(int(f), {} if f < "400" else b"<html><body>" + f.encode() + b" from the proxy</body></html>\n" if f > "500" else {"message": "", "url": "http://forge.invalid/api/swagger"})
+        if auth != TOKEN and what in ("draft", "upload", "asset", "state", "publish", "delete", "back"): return self.send(401, {"message": "token is required"})
+        code, good = self.answer(c, what, p, body, "http://" + self.headers["Host"]); c.note()
+        if f == "lost": return
+        if f == "other": good = {"tag": {"commit": {"sha": "0" * 40}}, "feed": {"versionCode": 90}}.get(what, b"another zip")
+        if f == "half": good = good if isinstance(good, bytes) else json.dumps(good).encode()
+        self.send(code, good, len(good) // 2 if f == "half" else None)
+    do_GET = do_POST = do_PATCH = do_DELETE = serve
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True; request_queue_size = 128
+s = Server("sock", Forge); open("ready", "w").close()
+threading.Thread(target=s.serve_forever, daemon=True).start()
+while os.path.exists("ready"): time.sleep(0.2)
+PY
+    # curl: the real one on the forge's socket; its waits between retries are cut short where it takes parts of a second
+    _d=1; curl -q --retry-delay 0.01 --version > /dev/null 2>&1 && _d=0.01
+    cat > "$FL/bin/curl" <<EOF
+#!/bin/sh
+printf 'curl %s\n' "\$*" >> "\$C/argv"
+! env | grep -qF -f "$FL/token" || echo "curl's environment" >> "\$C/leaks"
+"$(command -v curl)" -q --unix-socket /proc/self/fd/9/sock "\$@" --retry-delay $_d 9< "$FL"
+EOF
+    printf '#!/bin/sh\necho "$*" >> "$C/sleeps"\n' > "$FL/bin/sleep"
+    # git: the real one, but a clone, fetch, push or commit gets the fault of its turn in the case's faults file. drop: the
+    # connection ends, nothing done; race: somebody else's commit reaches main first, the real push is then refused;
+    # landed: the push is done, its reply is lost; landed-race: the same, and somebody else's commit follows on main;
+    # full: the disk is full, nothing done
+    cat > "$FL/bin/git" <<EOF
+#!/bin/sh
+g="$(command -v git)"
+printf 'git %s\n' "\$*" >> "\$C/argv"
+op=; for a in "\$@"; do case \$a in clone|fetch|push|commit) op=\$a; break ;; esac; done
+[ -n "\$op" ] || exec "\$g" "\$@"
+echo "\$op" >> "\$C/gitcalls"
+f=\$(awk -v op="\$op" -v n="\$(grep -c "^\$op\\\$" "\$C/gitcalls")" '\$1 == op { print (n < NF) ? \$(n + 1) : (\$NF ~ /[+]\$/) ? \$NF : "ok" }' "\$C/faults")
+foreign() {
+    n=\$(grep -c "" "\$C/gitcalls"); export GIT_DIR="\$C/forge/owner/repo.git" GIT_INDEX_FILE="\$C/index.\$n"
+    "\$g" read-tree main && b=\$(echo x | "\$g" hash-object -w --stdin) && "\$g" update-index --add --cacheinfo "100644,\$b,foreign\$n" &&
+        c=\$("\$g" commit-tree -p main -m foreign "\$("\$g" write-tree)") && "\$g" update-ref refs/heads/main "\$c"
+    unset GIT_DIR GIT_INDEX_FILE
+}
+case \${f%+} in
+    drop) echo "fatal: unable to access 'http://forge.invalid/owner/repo.git/': Empty reply from server" >&2; exit 128 ;;
+    race) foreign ;;
+    full) echo "fatal: unable to write new index file: No space left on device" >&2; exit 128 ;;
+    landed*)
+        "\$g" "\$@" || exit 99
+        [ "\$f" = landed ] || foreign
+        echo "error: RPC failed; HTTP 504 curl 22 The requested URL returned error: 504" >&2
+        echo "fatal: the remote end hung up unexpectedly" >&2; exit 1 ;;
+esac
+exec "\$g" "\$@"
+EOF
+    chmod +x "$FL/bin/curl" "$FL/bin/sleep" "$FL/bin/git"
+    printf 'id=mod\nversion=v1.0 (100-abc-dev)\nversionCode=100\n' > "$FL/zip/module.prop"
+    (cd "$FL/zip" && zip -q "$FL/module.zip" module.prop)
+    # fl_seed <name>: a forge repo whose main has the conf read from stdin and an update feed at versionCode 90
+    fl_seed() (
+        export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+        mkdir -p "$FL/$1/.forgejo" && cat > "$FL/$1/.forgejo/module-ci.conf" && cd "$FL/$1" &&
+            printf '{"version": "v1.0-ci6", "versionCode": 90, "zipUrl": "x", "changelog": ""}\n' > .forgejo/update.json &&
+            printf 'id=mod\nversion=v0.9\nversionCode=90\nupdateJson=x\n' > module.prop &&
+            git init -q . && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm seed &&
+            git init -q --bare "$FL/$1.git" && git push -q "$FL/$1.git" HEAD:refs/heads/main
+    )
+    # fl_once <case dir>: one release job of the case
+    fl_once() (
+        unset GIT_DIR GIT_WORK_TREE GIT_CONFIG_COUNT MCI_ENV_CLEAN http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+        cd "$1/job" && env PATH="$FL/bin:$PATH" C="$1" TMPDIR="$1/tmp" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$1/gitconfig" \
+            SERVER_URL="http://${1##*/}.forge.invalid" REPOSITORY=owner/repo BASE_SHA="$(cat "$1/base")" RELEASE_TOKEN="$(cat "$FL/token")" \
+            RUN_NUMBER=7 bash "$R/.forgejo/module-ci.sh" release "$1/work" > "$1/out" 2>&1
+    )
+    fl_git() { _g=$1; shift; GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git --git-dir="$_g/forge/owner/repo.git" "$@" 2>/dev/null; }
+    # fl_job <case dir>: the job (twice with FL_TWICE, the first one's traces kept aside), then what it left, in the file res
+    fl_job() {
+        if [ -n "${FL_TWICE:-}" ]; then
+            fl_once "$1"; echo "$?" > "$1/first.rc"; for _f in out calls gitcalls; do mv "$1/$_f" "$1/first.$_f"; done; : > "$1/calls"; : > "$1/gitcalls"
+        fi
+        fl_once "$1"; _rc=$?
+        {
+            echo "fl_rc=$_rc"
+            echo "fl_feed='$(fl_git "$1" show main:.forgejo/update.json -- | sed -n 's/.*"versionCode": \([0-9]*\).*/\1/p')'"
+            echo "fl_updates=$(fl_git "$1" log --format=%s "$(cat "$1/base")..main" | grep -c '^update\.json: ')"
+            echo "fl_foreign=$(fl_git "$1" ls-tree --name-only main | grep -c '^foreign')"
+            echo "fl_leaks='$( (cat "$1/leaks" 2>/dev/null; cd "$1" && grep -rlF -f "$FL/token" argv out tmp job) | tr '\n' ' ')'"
+        } > "$1/res"
+    }
+    # fl_case <case> [<faults line>...]: starts the case in the background; FL_SEED names its forge repo
+    fl_case() {
+        _c="$FL/$1"; shift
+        mkdir -p "$_c/work/.ci-out" "$_c/job" "$_c/tmp" "$_c/forge/owner"
+        cp -R "$FL/$FL_SEED.git" "$_c/forge/owner/repo.git"; git -C "$FL/$FL_SEED" rev-parse HEAD > "$_c/base"
+        cp "$FL/module.zip" "$_c/work/.ci-out/"; echo x > "$_c/work/.ci-out/desc"
+        printf '[url "file://%s/forge/"]\n\tinsteadOf = http://%s.forge.invalid/\n' "$_c" "${_c##*/}" > "$_c/gitconfig"
+        printf '%s\n' "$@" > "$_c/faults"; : > "$_c/calls"; : > "$_c/gitcalls"; echo none > "$_c/release"
+        fl_job "$_c" > "$_c/job.log" 2>&1 &
+        fl_pids="$fl_pids $!"
+    }
+    # fl_row <row> <case> <green|red> <published|draft|none> <versionCode on main> [<what>=<n> | <what>~<n> | says:<text>]...:
+    # how the job ended, what became of the release and the feed; <what>=<n>: a request, clone, fetch, push or commit made n times (~ at
+    # most n times), updates: update.json commits on main, foreign: other people's commits there; says: a text in the job's log
+    fl_row() {
+        _n=$1; _c="$FL/$2"; _why=; fl_rc=none; fl_feed=; fl_updates=; fl_foreign=
+        [ -f "$_c/res" ] && . "$_c/res"
+        [ "$fl_rc" = 0 ] && _e=green || _e=red
+        [ "$_e" = "$3" ] && grep -q '^==> release run 7 ' "$_c/out" || _why="$_why job $_e (exit $fl_rc);"
+        [ "$(cat "$_c/release")" = "$4" ] || _why="$_why release: $(cat "$_c/release");"
+        [ "$fl_feed" = "$5" ] || _why="$_why feed: $fl_feed;"
+        shift 5
+        for _w in "$@"; do
+            case $_w in says:*) grep -qF -e "${_w#says:}" "$_c/out" || _why="$_why log lacks '${_w#says:}';"; continue ;; esac
+            _k=${_w%%[=~]*}
+            case $_k in updates) _h=$fl_updates ;; foreign) _h=$fl_foreign ;; *) _h=$(cat "$_c/calls" "$_c/gitcalls" | grep -c "^$_k\( \|\$\)") ;; esac
+            case $_w in *=*) [ "$_h" -eq "${_w#*=}" ] ;; *) [ "$_h" -le "${_w#*~}" ] ;; esac || _why="$_why $_k: $_h times;"
+        done
+        if [ -z "$_why" ]; then ok "module-ci.sh release: $_n"; else bad "module-ci.sh release: $_n:$_why"; tail -n 4 "$_c/out" | sed 's/^/     /'; fi
+    }
+    python3 -I "$FL/forge.py" "$FL" > "$FL/forge.log" 2>&1 &
+    fl_forge=$!; fl_pids=; _i=0
+    while [ ! -e "$FL/ready" ] && [ "$_i" -lt 100 ]; do sleep 0.1; _i=$((_i + 1)); done
+    echo 'ZIP_PREFIX=Mod' | fl_seed plain
+    # a fork whose module.prop on main follows the release, with one more feed file of its own
+    printf '%s\n' 'ZIP_PREFIX=Mod SYNC_ROOT_PROP=module.prop' \
+        'release_files() { printf "%s %s %s\n" "$VERSION" "$VC" "$ZIP_SHA" > extra.txt; RELEASE_FILES=extra.txt; }' | fl_seed synced
+    if [ ! -e "$FL/ready" ] || [ ! -d "$FL/plain.git" ] || [ ! -d "$FL/synced.git" ]; then
+        bad "module-ci.sh release on a bad line: no forge or no fixture repo: $(tail -n 1 "$FL/forge.log")"
+    else
+        FL_SEED=plain
+        fl_case clean
+        fl_case list5xx 'list 503'
+        fl_case asset5xx 'asset 500'
+        fl_case tag5xx 'tag 500'
+        fl_case tag5xx2 'tag 502 504'
+        fl_case state5xx 'back other+' 'state 503'
+        fl_case listdrop 'list drop'
+        fl_case listhalf 'list half'
+        fl_case assetdrop 'asset drop'
+        fl_case tagdrop 'tag drop'
+        fl_case taghalf 'tag half'
+        fl_case statedrop 'back other+' 'state drop'
+        fl_case clonedrop 'clone drop'
+        fl_case checkdrop 'relcheck drop' 'tagcheck drop'
+        fl_case check5xx 'relcheck 502' 'tagcheck 503'
+        fl_case backdrop 'back half'
+        fl_case fetchdrop 'fetch drop'
+        fl_case fetchdrop2 'fetch drop drop'
+        fl_case fetchpush 'fetch drop' 'push race'
+        fl_case landed 'push landed'
+        fl_case landedrace 'push landed-race'
+        fl_case racelanded 'push race landed'
+        fl_case landedold 'push landed' 'feed other+'
+        fl_case landedfetch 'fetch ok drop' 'push landed'
+        fl_case allonce 'list 503' 'asset drop' 'tag 500 half' 'fetch drop' 'push landed' 'anon half' 'feed drop'
+        FL_SEED=synced
+        fl_case syncrace 'push race'
+        fl_case synclanded 'push landed'
+        FL_SEED=plain
+        fl_case draft5xx 'draft 503+'
+        fl_case draftlost 'draft lost'
+        fl_case upload5xx 'upload 503+'
+        fl_case uploaddrop 'upload drop+'
+        fl_case publish5xx 'publish 503+'
+        fl_case publishlost 'publish lost'
+        fl_case delete5xx 'back other+' 'delete 503+'
+        fl_case list401 'list 401+'
+        fl_case listgone 'list drop+'
+        fl_case list5xxs 'list 503+'
+        fl_case relthere 'relcheck 200+'
+        fl_case tagthere 'tagcheck 200+'
+        fl_case check401 'relcheck 401+'
+        fl_case checkgone 'tagcheck drop+'
+        fl_case asset404 'asset 404+'
+        fl_case tag404 'tag 404+'
+        fl_case taggone 'tag drop+'
+        fl_case tag5xxs 'tag 500+'
+        fl_case tagother 'tag other+'
+        fl_case backother 'back other+'
+        fl_case back404 'back 404+'
+        fl_case anonlast 'anon drop half 503 404 ok'
+        fl_case anonother 'anon 404+'
+        fl_case feedlast 'feed drop 503 other other ok'
+        fl_case feedother 'feed other+'
+        fl_case pushlast 'push race race'
+        fl_case pushnever 'push race+'
+        fl_case fetchgone 'fetch drop+'
+        fl_case fetchpushes 'fetch drop' 'push race+'
+        fl_case commitfull 'commit full+'
+        fl_case clonegone 'clone drop+'
+        FL_TWICE=1
+        fl_case again
+        fl_case afterfail 'back other'
+        FL_TWICE=
+        # shellcheck disable=SC2086
+        wait $fl_pids
+
+        # an answer that says "try again" (5xx), then the good one: only the good one is used
+        fl_row "a 5xx answer to the release list, then the good one: released" list5xx green published 100 updates=1
+        fl_row "a 5xx answer to the read of the uploaded file's record, then the good one: released" asset5xx green published 100 updates=1
+        fl_row "a 5xx answer to the read of the new tag, then the good one: the update feed offers the release" tag5xx green published 100 updates=1
+        fl_row "two 5xx answers to the read of the new tag, then the good one: the update feed offers the release" tag5xx2 green published 100 updates=1
+        fl_row "a failure before the publish, the draft's state answered with a 5xx first: the draft is deleted" state5xx red none 90 delete=1 publish=0
+        fl_row "5xx answers to the checks for an existing release and tag, then the good ones: released" check5xx green published 100 draft=1
+        # curl before 8.6.0 ends a retry with "Failed to truncate file" when the answer before it went to /dev/null
+        grep -q -e '--retry ' "$FL/check5xx/argv" && ! grep -h -e '--retry ' "$FL"/*/argv | grep -q -e '-o /dev/null' &&
+            ok "module-ci.sh release: no request that is retried writes its answer to /dev/null" || bad "module-ci.sh release: a retried request writes to /dev/null, an older curl cannot empty that"
+        # one connection that ends without the whole answer
+        fl_row "the read of the release list dropped once: released" listdrop green published 100 updates=1
+        fl_row "the release list cut off in the middle once: released" listhalf green published 100 updates=1
+        fl_row "the read of the uploaded file's record dropped once: released" assetdrop green published 100 updates=1
+        fl_row "the read of the new tag dropped once: the update feed offers the release" tagdrop green published 100 updates=1
+        fl_row "the answer for the new tag cut off in the middle once: the update feed offers the release" taghalf green published 100 updates=1
+        fl_row "a failure before the publish, the read of the draft's state dropped once: the draft is deleted" statedrop red none 90 delete=1 publish=0
+        fl_row "the clone of main dropped once: released" clonedrop green published 100 draft=1 updates=1
+        fl_row "the checks for an existing release and tag dropped once each: released" checkdrop green published 100 draft=1
+        fl_row "the download back of the draft's zip cut off once: released" backdrop green published 100 upload=1
+        # the loop for the update feed: a fetch that fails uses up one of its three tries
+        fl_row "the fetch of main dropped once after the publish: the next try pushes the update feed" fetchdrop green published 100 fetch=2 push=1 updates=1
+        fl_row "the fetch of main dropped twice after the publish: the last try pushes the update feed" fetchdrop2 green published 100 fetch=3 push=1 updates=1
+        fl_row "one dropped fetch and one refused push after the publish: the last try pushes the update feed" fetchpush green published 100 fetch=3 push=2 updates=1 foreign=1
+        # a push of the update feed that is on main although it reported an error
+        fl_row "a push of update.json that landed with its reply lost: done at the next try, one commit on main" landed green published 100 updates=1
+        fl_row "a landed push with its reply lost and another commit on main after it: done, that commit kept" landedrace green published 100 updates=1 foreign=1
+        fl_row "a refused push, then one that landed with its reply lost: done at the last try" racelanded green published 100 updates=1 foreign=1
+        fl_row "a landed push with its reply lost, then a dropped fetch: done at the last try" landedfetch green published 100 updates=1
+        fl_row "a landed push with its reply lost, the update feed stays old: red after five reads, the release is kept" landedold \
+            red published 100 feed=5 updates=1 delete=0 "says:answers versionCode '90', expected 100"
+        fl_row "a landed push with its reply lost, with a synced module.prop and one more feed file: done at the next try" synclanded green published 100 updates=1
+        fl_row "5xx answers, cut and dropped connections and a lost push reply in one release: released, every change sent once" allonce \
+            green published 100 draft=1 upload=1 publish=1 delete=0 updates=1
+
+        # what must stay: a release without a fault, and one whose loops need all their tries
+        fl_row "without a fault: each change is sent once, one update.json commit" clean green published 100 draft=1 upload=1 publish=1 delete=0 fetch=1 push=1 updates=1
+        [ -s "$FL/clean/calls" ] && ! awk '$1 == "anon" || $1 == "feed" { if ($3 != "none") b = 1; n++; next } $3 != "token" { b = 1 } END { exit !(b || n < 2) }' "$FL/clean/calls" &&
+            ok "module-ci.sh release: the public download and the update feed are read without the token, every other request has it" ||
+            bad "module-ci.sh release: token on the wrong requests: $(tr '\n' ';' < "$FL/clean/calls")"
+        fl_row "the public download fails four times, the fifth is good: released" anonlast green published 100 updates=1
+        fl_row "the update feed is right only at the fifth read: released" feedlast green published 100 updates=1
+        fl_row "two refused pushes of update.json: the third lands on the new tip" pushlast green published 100 fetch=3 push=3 updates=1 foreign=2
+        fl_row "a refused push with a synced module.prop and one more feed file: made again" syncrace green published 100 push=2 updates=1 foreign=1
+        _s=$(for _f in module.prop extra.txt; do fl_git "$FL/syncrace" show "main:$_f" --; done | tr '\n' ' ')
+        case $_s in "id=mod version=v1.0 (100-abc-dev)-ci7 versionCode=100 updateJson=http://syncrace.forge.invalid/owner/repo/raw/branch/main/.forgejo/update.json v1.0 (100-abc-dev)-ci7 100 "*)
+            ok "module-ci.sh release: the synced module.prop and the additional feed file on main are the release's after a refused push" ;;
+        *) bad "module-ci.sh release: synced module.prop and additional feed file after a refused push: $_s" ;; esac
+        # a request that changes something is sent once, whatever comes back
+        fl_row "a 5xx answer to the draft request: sent once, named in the log" draft5xx red none 90 draft=1 upload=0 delete=0 "says:failed or its reply was lost; the forge may hold that draft"
+        fl_row "a draft made with its reply lost: sent once, named in the log" draftlost red draft 90 draft=1 upload=0 delete=0 "says:failed or its reply was lost; the forge may hold that draft"
+        fl_row "a 5xx answer to the upload: sent once, the draft is deleted" upload5xx red none 90 draft=1 upload=1 publish=0 delete=1 "says:deleting draft release 7"
+        fl_row "a dropped upload: sent once, the draft is deleted" uploaddrop red none 90 draft=1 upload=1 publish=0 delete=1 "says:deleting draft release 7"
+        fl_row "a 5xx answer to the publish: sent once, the draft is deleted" publish5xx red none 90 publish=1 delete=1 push=0 "says:deleting draft release 7"
+        fl_row "a publish that was made with its reply lost: sent once, the release is kept" publishlost red published 90 publish=1 delete=0 push=0 "says:release 7 not deleted"
+        fl_row "a 5xx answer to the deletion of the draft: sent once" delete5xx red draft 90 delete=1 "says:downloaded asset sha256 differs"
+        # a real failure before the publish: red with its reason, nothing published, no draft left
+        fl_row "the release list answers 401: nothing made" list401 red none 90 draft=0 "says:ERROR: release list unreadable"
+        fl_row "the release list never answers: nothing made" listgone red none 90 draft=0 "says:ERROR: release list unreadable"
+        fl_row "the release list answers only 5xx: nothing made" list5xxs red none 90 draft=0 "says:ERROR: release list unreadable"
+        fl_row "the release exists: nothing made" relthere red none 90 draft=0 "says:ERROR: release v1.0-100-abc-dev-ci7 exists (or the check failed)"
+        fl_row "the tag exists: nothing made" tagthere red none 90 draft=0 "says:ERROR: tag v1.0-100-abc-dev-ci7 exists (or the check failed)"
+        fl_row "the check for the release answers 401: nothing made" check401 red none 90 draft=0 "says:ERROR: release v1.0-100-abc-dev-ci7 exists (or the check failed)"
+        fl_row "the check for the tag never answers: nothing made" checkgone red none 90 draft=0 "says:ERROR: tag v1.0-100-abc-dev-ci7 exists (or the check failed)"
+        fl_row "the clone of main never works: nothing made" clonegone red none 90 list=0 draft=0 "says:Empty reply from server"
+        fl_row "the uploaded file's record is a 404: the draft is deleted" asset404 red none 90 publish=0 delete=1 "says:returned error: 404"
+        fl_row "the draft's zip comes back with other content: the draft is deleted" backother red none 90 publish=0 delete=1 "says:ERROR: downloaded asset sha256 differs"
+        fl_row "the download back of the draft's zip is a 404: the draft is deleted" back404 red none 90 publish=0 delete=1 "says:returned error: 404"
+        # a real failure after the publish: red with its reason, the release is kept
+        fl_row "the new tag is a 404: red, the release is kept" tag404 red published 90 delete=0 push=0 "says:returned error: 404"
+        fl_row "the read of the new tag never answers: red, the release is kept" taggone red published 90 delete=0 push=0 "says:Empty reply from server"
+        fl_row "the read of the new tag answers only 5xx: red, the release is kept" tag5xxs red published 90 delete=0 push=0 "says:returned error: 500"
+        fl_row "the new tag is at another commit: red, the release is kept" tagother red published 90 delete=0 push=0 "says:ERROR: published tag v1.0-100-abc-dev-ci7 points at 0000000000"
+        fl_row "the public download never works: red, the release is kept" anonother red published 90 delete=0 push=0 "says:ERROR: anonymous download of http://"
+        fl_row "the fetch of main never works after the publish: red after its three tries at most, the release is kept" fetchgone red published 90 fetch~3 push=0 delete=0 "says:Empty reply from server"
+        fl_row "the commit of update.json fails: red with its reason, no push and no wait for the update feed, the release is kept" commitfull \
+            red published 90 push=0 feed=0 delete=0 "says:No space left on device"
+        fl_row "the push of update.json is refused three times: red, the release is kept" pushnever red published 90 push=3 updates=0 delete=0 "says:ERROR: push of update.json failed 3 times"
+        fl_row "a dropped fetch and then only refused pushes: red after three tries at most, the release is kept" fetchpushes red published 90 fetch~3 push~2 updates=0 delete=0
+        fl_row "the update feed stays old: red after five reads, the release is kept" feedother red published 100 feed=5 push=1 delete=0 "says:answers versionCode '90', expected 100"
+        # the job started again
+        fl_row "a finished release started again: red, nothing sent a second time" again red published 100 draft=0 publish=0 delete=0 push=0 updates=1 "says:ERROR: release v1.0-100-abc-dev-ci7 exists (or the check failed)"
+        fl_row "started again after a failure before the publish: released" afterfail green published 100 draft=1 publish=1 delete=0 updates=1
+        # the token of all the cases above: never in arguments, in curl's environment, in the log or in a file left behind
+        _l=; for _f in "$FL"/*/res; do fl_leaks=unread; . "$_f"; [ -z "$fl_leaks" ] || { _f=${_f%/res}; _l="$_l ${_f##*/}: $fl_leaks"; }; done
+        [ -z "$_l" ] && [ -s "$FL/clean/argv" ] && [ -s "$FL/taggone/argv" ] &&
+            ok "module-ci.sh release: with and without faults the token is in no argument, output or file that stays" || bad "module-ci.sh release: the token is left in:$_l"
+        # release-check.sh reads the same forge without a token
+        : > "$FL/clean/calls"
+        fl_check() { env PATH="$FL/bin:$PATH" C="$FL/clean" TMPDIR="$FL/clean/tmp" SERVER_URL=http://clean.forge.invalid REPOSITORY=owner/repo bash "$R/.forgejo/release-check.sh" "$1" > "$FL/check.out" 2>&1; }
+        fl_check v1.0-100-abc-dev-ci7 && [ "$(grep -c '^ok ' "$FL/check.out")" = 4 ] && [ "$(cut -d' ' -f1,3 "$FL/clean/calls" | tr '\n' ' ')" = "relcheck none anon none feed none " ] &&
+            ok "release-check.sh: passes on what module-ci.sh released, without a token" || { bad "release-check.sh on a release of module-ci.sh: $(tr '\n' ';' < "$FL/clean/calls")"; cat "$FL/check.out"; }
+        ! fl_check v0.9 && grep -q '^FAIL release v0.9 not found$' "$FL/check.out" &&
+            ok "release-check.sh: a release that does not exist fails with its reason" || { bad "release-check.sh: a release that does not exist"; cat "$FL/check.out"; }
+    fi
+    rm -f "$FL/ready"; kill "$fl_forge" 2>/dev/null; wait "$fl_forge" 2>/dev/null
+else
+    skp "module-ci.sh release on a bad line (bash/python3/git/zip/unzip or a curl with --unix-socket missing)"
 fi
 
 # --- release-check.sh against an offline fake forge: a curl stub answers the release, its zip and the update feed
@@ -3054,6 +3551,219 @@ unpinned_uses() {
 }
 check "module-release.yml: every step image and action is pinned by digest or commit" unpinned_uses
 
+# --- the version text of the drivers: kernel/src/Makefile adds the number of commits it finds in the clone around it. The
+# steps of module-release.yml up to the last driver build run in order, on a local forge: a run step in bash, a docker step
+# as the runner starts its container (the entrypoint as one word, args split as a shell does, in the workspace, with the
+# variables and outputs of earlier steps) but with a PATH that has no git, or a git that refuses the folder of another owner.
+# The real nomount-lkm.sh runs whole, /opt/ddk lies in the test folder. make stands in for kbuild: it reads the real Makefile
+# as kbuild does (src, srctree, variables of the command line and the environment) and writes the version the real nomount.h
+# then has into nomount.ko. From 6.13 on kbuild runs in the module's folder and src is "./." there: the Makefile then looks
+# for a clone around the kernel, not around the module, so only a number that is handed over reaches such a driver.
+if have bash && have python3 && have git && have make && [ -n "$CC" ]; then
+    V="$W/driver-version"; mkdir -p "$V/bin" "$V/nogit" "$V/refuses" "$V/ddk" "$V/home" "$V/forge/owner"
+    vgit() { GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file git "$@"; }
+    # kb <folder with the Makefile> <src> <srctree> [VAR=value ...]: the version text of a driver built from there
+    cat > "$V/bin/kb" <<EOF
+#!/bin/sh
+dir=\$1 src=\$2 top=\$3; shift 3
+n=\$#; while [ "\$n" -gt 0 ]; do a=\$1; shift; case \$a in M=*|O=*) ;; [A-Za-z]*=*) set -- "\$@" "\$a" ;; esac; n=\$((n - 1)); done
+flags=\$(printf 'include %s/Makefile\n\$(info FLAGS \$(filter -D%%,\$(ccflags-y) \$(KCFLAGS) \$(CFLAGS_MODULE)))\nall: ;@:\n' "\$dir" |
+    '$(command -v make)' -s -f - "\$@" src="\$src" srctree="\$top" all) || exit 2
+eval "set -- \$(printf '%s\n' "\$flags" | sed -n 's/^FLAGS//p')"
+{ sed '/^#[[:space:]]*include[[:space:]]*</d' "\$dir/nomount.h"; echo 'VERSION_IS NOMOUNT_VERSION'; } |
+    '$CC' -E -P -I"\$dir" -DLINUX_VERSION_CODE=0 '-DKERNEL_VERSION(a,b,c)=1' '-DIS_ENABLED(x)=0' "\$@" -x c - |
+    sed -n 's/^VERSION_IS//p' | sed 's/"[[:space:]]*"//g; s/^[[:space:]]*"//; s/"[[:space:]]*\$//'
+EOF
+    cat > "$V/bin/make" <<EOF
+#!/bin/sh
+M= C=.
+p=; for a; do [ "\$p" = -C ] && C=\$a; p=\$a; case \$a in M=*) M=\${a#M=} ;; esac; done
+[ -n "\$M" ] || exit 0
+cd "\$C" && C=\$PWD && cd "\$M" && M=\$PWD || exit 2
+k=\${C##*/}; k=\${k%-kg*}; k=\${k##*-}
+if [ "\${k%%.*}" -gt 6 ] || { [ "\${k%%.*}" -eq 6 ] && [ "\${k#*.}" -ge 13 ]; }; then s=./.; else s=\$M; cd "\$C"; fi
+v=\$('$V/bin/kb' "\$M" "\$s" "\$C" "\$@") && [ -n "\$v" ] || exit 2
+echo "\$v" > "\$M/nomount.ko"; echo "\$v" > "\$M/nomount.o"
+EOF
+    printf '#!/bin/sh\nexit 0\n' > "$V/bin/llvm-strip"; cp "$V/bin/llvm-strip" "$V/bin/llvm-nm"
+    printf '#!/bin/sh\ncase "$1 $2" in "-F version") cat "$3" ;; esac\nexit 0\n' > "$V/bin/modinfo"; chmod +x "$V/bin/"*
+    # every command of this host but git
+    (IFS=:; for d in $PATH; do [ -d "$d" ] && ln -s "$d"/* "$V/nogit/" 2>/dev/null; done; rm -f "$V/nogit"/git "$V/nogit"/git-*)
+    printf '#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null exec "%s" "$@"\n' "$(command -v git)" > "$V/refuses/git"; chmod +x "$V/refuses/git"
+    for kmi in $(sed -n 's/^ *args: .*nomount-lkm\.sh \([^ ]*\) .*/\1/p' "$R/.forgejo/workflows/module-release.yml"); do
+        t="$V/ddk/src/${kmi%-kg*}/scripts"; mkdir -p "$t/mod" "$V/ddk/kdir/$kmi"; : > "$t/mod/modpost.c"; cp "$V/bin/llvm-strip" "$t/config"
+        printf '0x00000000\tdput\tvmlinux\tEXPORT_SYMBOL\t\n' > "$V/ddk/kdir/$kmi/Module.symvers"; : > "$V/ddk/kdir/$kmi/Makefile"
+    done
+    # the forge: the dispatched commit is a merge, main has moved on since. $V itself is a repository without an origin,
+    # where the Makefile's way up ends: one that holds the test folder is not taken
+    vgit init -q "$V" 2>/dev/null; vgit init -q "$V/seed" 2>/dev/null
+    cp -r "$R/kernel" "$R/.forgejo" "$V/seed/"; sed -i "s,/opt/ddk,$V/ddk,g" "$V/seed/.forgejo/nomount-lkm.sh"
+    (cd "$V/seed" && vgit checkout -q -b main && vgit add -A && vgit commit -qm one && vgit checkout -q -b side && vgit commit -q --allow-empty -m side &&
+        vgit checkout -q main && vgit commit -q --allow-empty -m two && vgit merge -q --no-ff -m merge side && vgit tag dispatched &&
+        vgit commit -q --allow-empty -m later && vgit clone -q --bare . "$V/forge/owner/nomount.git") > "$V/seed.log" 2>&1
+    base=$(vgit -C "$V/seed" rev-parse dispatched); bare=$(sed -n 's/^#define NOMOUNT_BASE_VERSION "\(.*\)"$/\1/p' "$R/kernel/src/nomount.h")
+    cat > "$V/steps.py" <<'PY'
+# steps.py <workflow> <job folder> <forge> <commit> <PATH of the containers> <their /opt/ddk> <their HOME> [<only this image>]
+import os, re, shlex, subprocess, sys
+wf, job, forge, commit, cpath, ddk, home = sys.argv[1:8]
+only = sys.argv[8] if len(sys.argv) > 8 else None
+
+def scalar(rest, lines, i, ind):
+    if rest[:1] in ("|", ">"):
+        body = []
+        while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > ind):
+            body.append(lines[i]); i += 1
+        cut = min([len(l) - len(l.lstrip()) for l in body if l.strip()] or [0])
+        body = [l[cut:] for l in body]
+        return ("\n" if rest[0] == "|" else " ").join(body).rstrip() + "\n", i
+    if rest[:1] in ("'", '"'):
+        return rest[1:rest.index(rest[0], 1)], i
+    return re.sub(r"\s+#.*$", "", rest), i
+
+lines, steps, i, sub = open(wf).read().split("\n"), [], 0, None
+while i < len(lines):
+    l = lines[i]; i += 1
+    if re.match(r"      - ", l):
+        steps.append({}); l = l.replace("- ", "  ", 1)
+    m = re.match(r"( *)([\w-]+):\s*(.*)$", l)
+    if not steps or not m:
+        continue
+    ind, key = len(m.group(1)), m.group(2)
+    if ind == 8 and not m.group(3):
+        sub = steps[-1].setdefault(key, {})
+        continue
+    if ind not in (8, 10):
+        continue
+    value, i = scalar(m.group(3), lines, i, ind)
+    (steps[-1] if ind == 8 else sub)[key] = value
+
+last = max(n for n, s in enumerate(steps) if s.get("uses", "").startswith("docker://"))
+github = {"workspace": job, "sha": commit, "server_url": "file://" + forge, "repository": "owner/nomount", "run_number": "7", "ref": "refs/heads/main", "ref_name": "main"}
+shared, outputs = {}, {}
+
+def keep(path, into):
+    text = open(path).read().split("\n"); n = 0
+    while n < len(text):
+        m = re.match(r"([\w-]+)(=|<<)(.*)$", text[n]); n += 1
+        if not m:
+            continue
+        if m.group(2) == "=":
+            into[m.group(1)] = m.group(3); continue
+        end = text.index(m.group(3), n); into[m.group(1)] = "\n".join(text[n:end]); n = end + 1
+
+for step in steps[:last + 1]:
+    env = dict(shared)
+    # the runner knows a step's own env: in its script only, not in the args of a docker step
+    def fill(text, known=shared):
+        def one(m):
+            e = m.group(1).split(".")
+            if e[0] == "github" and len(e) == 2 and e[1] in github: return github[e[1]]
+            if e[0] == "env" and len(e) == 2: return known.get(e[1], "")
+            if e[0] == "steps" and len(e) == 4 and e[2] == "outputs": return outputs.get(e[1], {}).get(e[3], "")
+            sys.exit("this test does not know the expression " + m.group(0))
+        return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", one, text)
+    env.update({k: fill(v) for k, v in step.get("env", {}).items()})
+    files = {"ENV": os.path.join(home, "env"), "OUTPUT": os.path.join(home, "output")}
+    for f in files.values(): open(f, "w").close()
+    for p in ("GITHUB_", "FORGEJO_"):
+        env.update({p + "WORKSPACE": job, p + "SHA": commit, p + "REPOSITORY": "owner/nomount", p + "SERVER_URL": "file://" + forge, p + "ENV": files["ENV"], p + "OUTPUT": files["OUTPUT"]})
+    if "run" in step:
+        env = {"PATH": os.environ["PATH"], "HOME": home, "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file", **env}
+        cmd = ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", fill(step["run"], env)]
+    elif step.get("uses", "").startswith("docker://"):
+        kmi = re.match(r"docker://[^@]*:([^:@]+)(@|$)", step["uses"]).group(1)
+        if only and kmi != only:
+            continue
+        env = {"PATH": cpath, "HOME": home, "KDIR": ddk + "/kdir/" + kmi, **env}
+        cmd = [e for e in [fill(step["with"].get("entrypoint", ""))] if e] + shlex.split(fill(step["with"]["args"]))
+    else:
+        continue
+    if subprocess.run(cmd, cwd=os.path.join(job, fill(step.get("working-directory", "."))), env=env, stdin=subprocess.DEVNULL).returncode:
+        sys.exit("step failed: " + step.get("name", "?"))
+    keep(files["ENV"], shared); keep(files["OUTPUT"], outputs.setdefault(step.get("id", ""), {}))
+PY
+    # v_job <name> <PATH of the containers> [<only this image>]
+    v_job() {
+        mkdir -p "$V/$1"
+        python3 -I "$V/steps.py" "$R/.forgejo/workflows/module-release.yml" "$V/$1" "$V/forge" "$base" "$2" "$V/ddk" "$V/home" ${3:+"$3"} > "$V/$1.log" 2>&1
+    }
+    # the version texts of the drivers in a folder, each once
+    v_texts() { cat "$1"/*.ko 2>/dev/null | sort -u; }
+    v_job job "$V/bin:$V/nogit"; rc=$?
+    # what a build inside the clone says: the Makefile itself, on the clone the drivers were built from
+    J="$V/job"; count=$(vgit -C "$V/seed" rev-list --count dispatched); want="$bare ($count)"
+    inside=$("$V/bin/kb" "$J/pre/kernel/src" "$J/pre/kernel/src" "$V/ddk" 2>&1)
+    if [ "$rc" -ne 0 ] || [ "$inside" != "$want" ]; then bad "module-release.yml: the driver steps do not run here (rc=$rc), a build inside the clone says '$inside', want '$want'"; tail -n 5 "$V/job.log"
+    else
+        ok "kernel/src/Makefile: a build inside the clone names the number of commits"
+        [ "$(v_texts "$J/lkm")" = "$want" ] && ok "release drivers: every one carries the version text of a build inside the clone, the images have no git" ||
+            bad "release drivers: every one carries the version text of a build inside the clone, the images have no git: want '$want', came '$(v_texts "$J/lkm" | tr '\n' ',')'"
+        v_job refused "$V/refuses:$V/bin:$V/nogit" android15-6.6; rc=$?
+        [ "$rc" -eq 0 ] && [ "$(v_texts "$V/refused/lkm")" = "$want" ] && ok "release drivers: the version text is the same when git refuses the folder of another owner" ||
+            { bad "release drivers: the version text is the same when git refuses the folder of another owner (rc=$rc): want '$want', came '$(v_texts "$V/refused/lkm" | tr '\n' ',')'"; tail -n 3 "$V/refused.log"; }
+        n=0 wrong=; for f in "$J"/lkm/*.ko; do n=$((n + 1)); grep -qE "^$bare( \([0-9]+\))?\$" "$f" && [ "$(wc -l < "$f")" -eq 1 ] || wrong="$wrong ${f##*/}: $(cat "$f")"; done
+        [ "$n" -gt 0 ] && [ -z "$wrong" ] && ok "release drivers: the version text starts with the version number, nothing but a number in brackets follows" ||
+            bad "release drivers: version text of another form ($n drivers):$wrong"
+
+        # build() takes these drivers when they are all there and from its own kernel/src, and stops otherwise
+        vgit clone -q "$V/forge/owner/nomount.git" "$J/src" 2>/dev/null; vgit -C "$J/src" checkout -q --detach "$base" 2>/dev/null
+        v_accepts() { (cd "$J/src" && HOME="$V/home" OUT="$V/home" bash -c 'set -euo pipefail; . .forgejo/module-ci.conf; fetch() { echo accepted; exit 0; }; build') > "$V/accepts" 2>&1; grep -qx accepted "$V/accepts"; }
+        v_accepts && [ "$(cat "$J/lkm/tree")" = "$(vgit -C "$V/seed" rev-parse dispatched:kernel/src)" ] &&
+            ok "module-ci.conf: build() takes the drivers the steps before it left" || bad "module-ci.conf: build() refuses the drivers the steps before it left: $(cat "$V/accepts")"
+        one=$(ls "$J"/lkm/*.ko | head -n 1); mv "$one" "$V/one"; v_accepts; less=$?; mv "$V/one" "$one"
+        cp "$one" "$J/lkm/nomount-more.ko"; v_accepts; more=$?; rm "$J/lkm/nomount-more.ko"
+        [ "$less$more" = 11 ] && ok "module-ci.conf: build() refuses one driver too few and one too many" || bad "module-ci.conf: build() with one driver too few ($less) or too many ($more), want 1 and 1"
+        (cd "$J/src" && echo '/* other */' >> kernel/src/nomount.c && vgit commit -qam other); v_accepts; rc=$?
+        [ "$rc" -eq 1 ] && grep -q 'built from another kernel/src' "$V/accepts" && ok "module-ci.conf: build() refuses drivers of another kernel/src" || bad "module-ci.conf: build() with drivers of another kernel/src (rc=$rc): $(cat "$V/accepts")"
+    fi
+
+    # nomount-lkm.sh by hand, with its three arguments: a source without a clone, no number given
+    cp -r "$R/kernel/src" "$V/plain"
+    # v_hand <kmi> <out dir> [<source> <PATH>]; v_both <kmi> <out dir> [<version text>]
+    v_hand() { env -i PATH="${4:-$V/bin:$V/nogit}" HOME="$V/home" KDIR="$V/ddk/kdir/$1" bash "$V/seed/.forgejo/nomount-lkm.sh" "$1" "${3:-$V/plain}" "$2" > "$V/hand-$1.log" 2>&1; }
+    v_both() { [ "$(cat "$2/nomount-$1.ko")" = "${3:-$bare}" ] && [ "$(cat "$2/nomount-$1-x86_64.ko")" = "${3:-$bare}" ]; }
+    # the folder still holds what a build that was ended left
+    H="$V/hand"; mkdir -p "$H/build-android15-6.6-arm64" "$H/build-android15-6.6-x86_64"; echo old | tee "$H/nomount-android15-6.6.ko" "$H/build-android15-6.6-arm64/nomount.ko" > "$H/build-android15-6.6-x86_64/nomount.ko"
+    v_hand android15-6.6 "$H"; rc=$?
+    [ "$rc" -eq 0 ] && v_both android15-6.6 "$H" && [ "$(ls "$H" | grep -c '\.ko$')" -eq 2 ] && [ -z "$(find "$H" -name 'build*')" ] &&
+        ok "nomount-lkm.sh: by hand, after a build that was ended: both drivers, the bare version" || { bad "nomount-lkm.sh by hand (rc=$rc): $(ls "$H" | tr '\n' ' ')"; tail -n 3 "$V/hand-android15-6.6.log"; }
+    # the out dir lies in a clone and git is there: the Makefile finds the number itself, "no number given" must not hide it
+    vgit clone -q "$V/forge/owner/nomount.git" "$V/clone" 2>/dev/null; H="$V/clone/out"
+    v_hand android15-6.6 "$H" "$V/clone/kernel/src" "$V/bin:$PATH"; rc=$?
+    [ "$rc" -eq 0 ] && v_both android15-6.6 "$H" "$bare ($((count + 1)))" && ok "nomount-lkm.sh: by hand into a folder of the clone: both drivers name the number of commits" ||
+        { bad "nomount-lkm.sh by hand into a folder of the clone (rc=$rc): want '$bare ($((count + 1)))', came '$(v_texts "$H" | tr '\n' ',')'"; tail -n 3 "$V/hand-android15-6.6.log"; }
+    # two images at once into one folder
+    H="$V/two"; v_hand android14-6.1 "$H" & v_hand android13-5.15 "$H"; rc=$?; wait $!; rc=$rc$?
+    [ "$rc" = 00 ] && v_both android14-6.1 "$H" && v_both android13-5.15 "$H" && ok "nomount-lkm.sh: two images at once build into one folder" ||
+        { bad "nomount-lkm.sh: two images at once (rc=$rc): $(ls "$H" 2>&1 | tr '\n' ' ')"; tail -n 3 "$V/hand-android14-6.1.log" "$V/hand-android13-5.15.log"; }
+
+    # the owners' own kernel builds: kernel/setup.sh's link in a kernel tree that is a repository of its own, with src and
+    # srctree as the kernel lines give them: <form>|<folder make runs in>|<src>|<srctree>; a module as before 6.13
+    N="$V/k"; mkdir -p "$N/fs" "$N/out"; vgit init -q "$N" 2>/dev/null; vgit -C "$N" remote add origin https://example.invalid/kernel.git
+    vgit -C "$N" commit -q --allow-empty -m kernel; vgit clone -q "$V/forge/owner/nomount.git" "$N/NoMount" 2>/dev/null; ln -s ../NoMount/kernel/src "$N/fs/nomount"
+    want="$bare ($((count + 1)))"; wrong=
+    for f in "built in|$N|fs/nomount|." "built in, src with a dot|$N|./fs/nomount|." "built in, O=out|$N/out|fs/nomount|.." "built in, O= elsewhere|$V/home|fs/nomount|$N" \
+             "built in, O= elsewhere, src from 6.10 on|$V/home|$N/fs/nomount|$N" "module|$N|$N/fs/nomount|." "module, a slash after the folder|$N/out|$N/fs/nomount/|$N"; do
+        IFS='|' read -r n d s t <<EOF
+$f
+EOF
+        got=$(cd "$d" && "$V/bin/kb" "$N/fs/nomount" "$s" "$t" 2>&1); [ "$got" = "$want" ] || wrong="$wrong $n: '$got';"
+    done
+    [ -z "$wrong" ] && ok "kernel/src/Makefile: a kernel with setup.sh's link names the number of commits of the NoMount clone, built in or as a module" ||
+        bad "kernel/src/Makefile: through setup.sh's link, want '$want':$wrong"
+    # no number to be found: the bare version, and the build goes on
+    v_bare() { [ "$rc" -eq 0 ] && [ "$got" = "$bare" ] && ok "kernel/src/Makefile: $1: the bare version" || bad "kernel/src/Makefile: $1 (rc=$rc): want '$bare', came '$got'"; }
+    got=$("$V/bin/kb" "$V/plain" "$V/plain" "$N" 2>&1); rc=$?; v_bare "a source outside a clone"
+    got=$(PATH="$V/bin:$V/nogit" "$V/bin/kb" "$N/fs/nomount" "$N/fs/nomount" "$N" 2>/dev/null); rc=$?; v_bare "a clone, no git installed"
+    rm "$N/fs/nomount"; cp -r "$R/kernel/src" "$N/fs/nomount"
+    got=$(cd "$N" && "$V/bin/kb" fs/nomount fs/nomount . 2>&1); rc=$?; v_bare "a source copied into a kernel's own repository"
+    vgit -C "$N/NoMount" remote set-url origin https://example.invalid/other.git
+    got=$("$V/bin/kb" "$N/NoMount/kernel/src" "$N/NoMount/kernel/src" "$N" 2>&1); rc=$?; v_bare "a clone of another name"
+else
+    skp "version text of the drivers (bash/python3/git/make/C compiler missing)"
+fi
+
 # this file: a check that cannot run says so. Every if block (here-documents left out) whose body runs ok or check
 # has an else or elif at its own indent, so a false test prints a skip or a failure instead of nothing
 silent_checks() {
@@ -3086,7 +3796,7 @@ fi
 # unzip) carries it in its environment, and the workflow's fetch of module-ci.sh runs without it.
 # Real: the statements from the RELEASE_TOKEN check through git_auth(), cut from module-ci.sh, and
 # the Release step's run block, cut from the workflow; stubbed: curl, git and bash, which record
-# whether RELEASE_TOKEN is in their environment.
+# whether RELEASE_TOKEN is in their environment; as the real curl, the stub makes the file of -o and prints a status with -w.
 EW="$W/release-env"; mkdir -p "$EW/bin"
 {
     echo 'set -euo pipefail'
@@ -3100,7 +3810,7 @@ awk '/- name: Release/ { r = 1; next }
      on && /^ *$/ { print ""; next }
      on { if (match($0, /^ */) && RLENGTH >= ind) { print substr($0, ind + 1); next } exit }' "$R/.forgejo/workflows/module-release.yml" > "$EW/step.sh"
 for t in curl git bash; do
-    printf '#!/bin/sh\nif [ -n "${RELEASE_TOKEN+x}${FORGEJO_TOKEN+x}${GITHUB_TOKEN+x}" ]; then echo "%s token-in-env"; else echo "%s clean"; fi >> "%s"\n' "$t" "$t" "$EW/calls" > "$EW/bin/$t"
+    printf '#!/bin/sh\nif [ -n "${RELEASE_TOKEN+x}${FORGEJO_TOKEN+x}${GITHUB_TOKEN+x}" ]; then echo "%s token-in-env"; else echo "%s clean"; fi >> "%s"\np=; for a in "$@"; do case $p in -o) : > "$a" ;; -w) printf 200 ;; esac; p=$a; done\n' "$t" "$t" "$EW/calls" > "$EW/bin/$t"
     chmod 755 "$EW/bin/$t"
 done
 REALBASH="$(command -v bash)"

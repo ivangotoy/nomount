@@ -140,13 +140,15 @@ trap 'rm -rf "$AUTH_DIR"' EXIT
 AUTH_H="$AUTH_DIR/header"
 (umask 077; printf 'Authorization: token %s\n' "$RELEASE_TOKEN" > "$AUTH_H")
 auth() { printf 'Authorization: token %s' "$RELEASE_TOKEN"; }
-# Only reads are retried: a retried POST/PATCH/DELETE can repeat a change the forge made
+# Only reads are retried: a retried POST/PATCH/DELETE can repeat a change the forge made. The answer goes
+# through a file: curl empties it before a retry, in a pipe a failed answer stays in front of the good one
 api() {
     local m="$1" p="$2" r=""; shift 2
-    case "$m" in GET|HEAD) r="--retry 3" ;; esac
-    curl -sS --connect-timeout 30 --max-time 600 --fail-with-body $r -X "$m" -H "@$AUTH_H" "$@" "$API$p"
+    case "$m" in GET|HEAD) r="--retry 3 --retry-all-errors" ;; esac
+    curl -sS --connect-timeout 30 --max-time 600 --fail-with-body $r -X "$m" -H "@$AUTH_H" -o "$AUTH_DIR/answer" "$@" "$API$p" || return
+    cat "$AUTH_DIR/answer"
 }
-http_code() { curl -sS --connect-timeout 30 --max-time 600 -o /dev/null -w '%{http_code}' -H "@$AUTH_H" "$API$1"; }
+http_code() { curl -sS --connect-timeout 30 --max-time 600 --retry 3 --retry-all-errors -o "$AUTH_DIR/answer" -w '%{http_code}' -H "@$AUTH_H" "$API$1"; }
 git_auth() {
     (n="${GIT_CONFIG_COUNT:-0}"
      export GIT_CONFIG_COUNT=$((n + 1)) "GIT_CONFIG_KEY_$n=http.extraHeader" "GIT_CONFIG_VALUE_$n=$(auth)"
@@ -155,7 +157,8 @@ git_auth() {
 
 REL="$(pwd)/rel"
 rm -rf "$REL"; mkdir -p "$REL"
-git_auth clone -q --branch main "$SERVER_URL/$REPOSITORY.git" "$REL/repo"
+git_auth clone -q --branch main "$SERVER_URL/$REPOSITORY.git" "$REL/repo" ||
+    { sleep 5; git_auth clone -q --branch main "$SERVER_URL/$REPOSITORY.git" "$REL/repo"; }
 cd "$REL/repo"
 git cat-file -e "$BASE_SHA^{commit}" && git merge-base --is-ancestor "$BASE_SHA" HEAD || die "base $BASE_SHA not in main"
 git show "$BASE_SHA:.forgejo/module-ci.conf" > "$REL/module-ci.conf"
@@ -306,7 +309,7 @@ log "draft release $RELEASE_ID, uploading $ZIP_NAME"
 ASSET_ID="$(api POST "/releases/$RELEASE_ID/assets?name=$ZIP_NAME" -F "attachment=@$ZIP" | jget id)"
 ASSET_URL="$(api GET "/releases/$RELEASE_ID/assets/$ASSET_ID" | jget browser_download_url)"
 log "downloading back $ASSET_URL"
-curl -sSL --connect-timeout 30 --max-time 600 --fail-with-body -H "@$AUTH_H" -o "$REL/back.zip" "$ASSET_URL"
+curl -sSL --connect-timeout 30 --max-time 600 --retry 3 --retry-all-errors --fail-with-body -H "@$AUTH_H" -o "$REL/back.zip" "$ASSET_URL"
 [ "$(sha "$REL/back.zip")" = "$ZIP_SHA" ] || die "downloaded asset sha256 differs"
 unzip -tq "$REL/back.zip" >/dev/null || die "downloaded asset fails zip test"
 
@@ -323,7 +326,10 @@ log "published $TAG"
 # update.json (and the fork-owned module.prop) in main; a push refused because main moved after the
 # fetch (a push to main while the release ran) fetches again and makes the commit on the new tip
 for try in 1 2 3; do
-    git_auth fetch -q origin main
+    git_auth fetch -q origin main || {
+        [ "$try" -lt 3 ] || die "fetch of main failed (try $try of 3)"
+        log "fetch of main failed (try $try of 3)"; sleep 5; continue
+    }
     git checkout -q -B main FETCH_HEAD
     mkdir -p "$(dirname "$UPDATE_JSON_PATH")"
     python3 -I - "$UPDATE_JSON_PATH" "$VERSION" "$VC" "$ZIP_URL" "$CHANGELOG_URL" <<'PY'
@@ -342,6 +348,8 @@ PY
         sed -i -E "s|^version=.*|version=$(sedq "$VERSION")|; s|^versionCode=.*|versionCode=$VC|; s|^updateJson=.*|updateJson=$(sedq "$UPDATE_URL")|" "$SYNC_ROOT_PROP"
         git add -- "$SYNC_ROOT_PROP"
     fi
+    # nothing to commit: the push before landed although it reported an error
+    git diff --cached --quiet && break
     git commit -q -m "update.json: $VERSION (versionCode $VC)"
     git_auth push -q origin HEAD:refs/heads/main && break
     [ "$try" -lt 3 ] || die "push of update.json failed 3 times"

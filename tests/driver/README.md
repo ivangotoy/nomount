@@ -31,10 +31,10 @@ CASE(file_rule, "file rule: the text of the module's file is read")
 - `load()`, `unload()` (`-EAGAIN` while in use); `stays_loaded = true` for a case that must end without the unload
 - `cat(uid, path)`, `look(uid, path)` ("file", "folder", "link to x", "ENOENT"), `ls(uid, path)`, `ls_with(uid, path, buffer size, 32-bit)` (both sort the names; `sys_getdents` has the order), `file_path(file)`
 - `as(uid)`, `as_process(uid, nr)`, `as_init()`: the task that makes the next calls (the old one comes back); `current->compat`: a 32-bit program
-- `sys_open sys_close sys_read sys_pread sys_write sys_lseek sys_getdents sys_mmap read_mapping sys_mprotect_write sys_munmap sys_ioctl sys_fsync sys_setfl sys_fallocate sys_ftruncate sys_splice_read sys_splice_write sys_fstat`: with an open file
-- `sys_stat sys_lstat sys_statfs sys_access sys_exec sys_readlink sys_chdir sys_chmod sys_chown sys_utimes sys_truncate sys_getxattr sys_listxattr sys_setxattr sys_name_to_handle sys_mkdir sys_symlink sys_link sys_unlink sys_rmdir sys_rename sys_rename2 sys_sync`: with a path; a negative error comes back
+- `sys_open sys_close sys_read sys_pread sys_write sys_lseek sys_getdents sys_mmap read_mapping sys_mprotect_write sys_munmap sys_ioctl sys_fsync sys_setfl sys_fallocate sys_ftruncate sys_splice_read sys_splice_write sys_copy_file_range sys_fstat`: with an open file
+- `sys_stat sys_lstat sys_statfs sys_access sys_exec sys_readlink sys_chdir sys_chmod sys_chown sys_utimes sys_truncate sys_getxattr sys_listxattr sys_setxattr sys_name_to_handle sys_mkdir sys_mkfifo sys_symlink sys_link sys_unlink sys_rmdir sys_rename sys_rename2 sys_sync`: with a path; a negative error comes back
 - `drop_caches()`: memory pressure; `settle()`: waiting work and RCU callbacks run; `work_run()`, `rcu_run()`: one round of them
-- `start_until(place, uid, function, argument)`: a call that stops at its first `point("place")` (see the headers: `kmalloc`, `mutex_lock`, `iget5_locked`, `lookup`, `readdir`, ...), `finish(flow)`: it goes on to its end; `start()`: it stops only to wait
+- `start_until(place, uid, function, argument)`: a call that stops at its first `point("place")` (see the headers: `kmalloc`, `mutex_lock`, `iget5_locked`, `lookup`, `readdir`, ..., or the `s_id` of a filesystem: there the driver is about to drop its unused names), `finish(flow)`: it goes on to its end; `start()`: it stops only to wait
 - `fail_alloc_at = n`: the driver's n-th allocation from now fails; `user_pages_mapped = n`: the rest of the request is not mapped; `kernel_log`: what the driver printed
 - `fuse_no_timeout`, `fuse_plain_readdir`: FUSE entries never stay valid; its listing brings no attributes; `sb->s_writers.frozen`: a frozen filesystem
 

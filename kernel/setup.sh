@@ -54,6 +54,12 @@ perform_cleanup() {
 }
 
 setup_nomount() {
+    # ln would put the link inside a real folder, and the kernel would still build the old copy
+    if [ -d "$FS_DIR/nomount" ] && [ ! -L "$FS_DIR/nomount" ]; then
+        echo "[ERROR] $FS_DIR/nomount is a folder, not the symlink of this script. Remove it and run the script again."
+        exit 1
+    fi
+
     echo "[+] Setting up NoMount..."
 
     if [ ! -d "$REPO_DIR" ]; then
