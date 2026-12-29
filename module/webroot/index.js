@@ -121,7 +121,12 @@ async function setAppLocale(locale, refreshView = true) {
 
     renderLanguagePicker();
     if (typeof renderThemePicker === 'function') renderThemePicker();
-    const activeViewId = document.querySelector('.view-content.active')?.id;
+    const activeView = document.querySelector('.view-content.active');
+    const activeViewId = activeView?.id;
+    if (typeof updateTopAppBar === 'function') {
+        currentActiveViewTitle = activeView?.querySelector('.header-title')?.textContent?.trim() || '';
+        updateTopAppBar();
+    }
 
     for (const id in viewLoadState) viewLoadState[id] = id === activeViewId;
     if (refreshView && activeViewId && activeViewId !== 'view-options') refreshCurrentView();
@@ -549,7 +554,7 @@ function scheduleSystemProbe() {
     _nmSystemProbeInFlight = true;
     tryGetMonetSeedFromSystem().then(s => {
         _nmSystemProbeInFlight = false;
-        if (s && _nmSeedSource === 'default') {
+        if (s && (_nmSeedSource === 'default' || _nmSeedSource === 'cache')) {
             setSeed(s, 'probe');
             cacheSeed(s);
             applyAppearance();
@@ -571,6 +576,8 @@ function getSeedColor() {
     const cached = readCachedSeed();
     if (cached) {
         setSeed(cached, 'cache');
+        // the wallpaper may have changed since
+        scheduleSystemProbe();
         return _nmSeed;
     }
 
@@ -634,7 +641,9 @@ async function syncThemeToDisk() {
     const config = { theme: activeTheme, material: isMaterial, color: customColor, expressive: useExpressivePalette, seed: _nmSeed || null };
     const jsonStr = JSON.stringify(config);
     const b64 = btoa(unescape(encodeURIComponent(jsonStr)));
-    await exec(`mkdir -p ${NM_DATA} && echo ${shellQuote(b64)} | base64 -d > ${FILES.theme}.tmp && mv -f ${FILES.theme}.tmp ${FILES.theme} || { rm -f ${FILES.theme}.tmp; false; }`);
+    const r = await exec(`mkdir -p ${NM_DATA} && echo ${shellQuote(b64)} | base64 -d > ${FILES.theme}.tmp && mv -f ${FILES.theme}.tmp ${FILES.theme} || { rm -f ${FILES.theme}.tmp; false; }`);
+    // the old file wins over localStorage at the next opening
+    if (r.errno !== 0) showToast(translate('save_failed'));
 }
 
 async function restoreThemeFromDisk() {
@@ -646,10 +655,9 @@ async function restoreThemeFromDisk() {
         try { config = JSON.parse(stdout.trim()); } catch { return; }
 
         if (nmThemeDirty) return;
-        if (!_nmSeed && typeof config.seed === 'string' && /^#[0-9a-f]{6}$/i.test(config.seed)) {
-            _nmSeed = config.seed;
-            applyAppearance();
-        }
+        // only stored: as _nmSeed it would hide the colours of the manager and of a new wallpaper
+        if (!_nmSeed && !readCachedSeed() && typeof config.seed === 'string' && /^#[0-9a-f]{6}$/i.test(config.seed))
+            cacheSeed(config.seed);
 
         const diskTheme = (config.theme && config.theme in THEME_NAMES) ? config.theme : activeTheme;
         const diskMaterial = config.material !== undefined ? Boolean(config.material) : isMaterial;
@@ -1849,7 +1857,9 @@ function initOptionsUI() {
                 };
             }
 
-            updateLive();
+            // not updateLive(): the sliders round, the saved colour would change
+            preview.style.backgroundColor = customColor;
+            if (hexInp) hexInp.value = customColor.substring(1).toUpperCase();
         };
         nmDialogClosers.presets = () => { dialogPresets.classList.remove('show'); };
         nmDialogClosers.advanced = () => {
@@ -2505,7 +2515,7 @@ function initDelegationAndAttach() {
                         if (persistResult.errno !== 0) throw new Error(persistResult.stderr || 'Failed to save exclusion metadata');
                         return await blockUids([...uidsBash]);
                     });
-                    showToast(!blocked ? translate('blocked_saved') : `${appsToSave.size} apps added`);
+                    showToast(!blocked ? translate('blocked_saved') : translate('apps_added', { count: appsToSave.size }));
                 } catch { showToast(translate('error_blocking') || 'Error'); }
                 await loadExclusions();
             }
