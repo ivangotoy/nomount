@@ -100,11 +100,11 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         const bin = path.join(tmp, 'bin'), data = path.join(tmp, 'data');
         fs.mkdirSync(bin);
         fs.writeFileSync(path.join(bin, 'base64'), '#!/bin/sh\nprintf half\nexit 1\n', { mode: 0o755 });
-        const writers = new Function('exec', 'activeTheme', 'isMaterial', 'customColor', 'useExpressivePalette', '_nmSeed', 'nmThemeDirty',
-            [pick(/const NM_DATA = .*\n/), pick(/const FILES = .*\n/), pick(/const shellQuote = .*\n/),
-             extract('writeExclusionsJson'), extract('syncThemeToDisk'), 'return { writeExclusionsJson, syncThemeToDisk };'].join('\n'));
+        const writers = new Function('exec', 'activeTheme', 'isMaterial', 'customColor', 'useExpressivePalette', '_nmSeed', 'nmThemeDirty', 'showToast', 'translate',
+            withHelpers([pick(/const NM_DATA = .*\n/), pick(/const FILES = .*\n/), pick(/const shellQuote = .*\n/),
+             extract('writeExclusionsJson'), extract('syncThemeToDisk')].join('\n'), ['showToast', 'translate', 'exec']) + '\nreturn { writeExclusionsJson, syncThemeToDisk };');
         const written = [];
-        const w = writers(async (c) => { written.push(c); return { errno: 0 }; }, 'dark', true, '#000000', true, null, false);
+        const w = writers(async (c) => { written.push(c); return { errno: 0 }; }, 'dark', true, '#000000', true, null, false, () => {}, (k) => k);
         await w.writeExclusionsJson([{ uid: '10123' }]);
         await w.syncThemeToDisk();
         if (written.length !== 2) fail(`writers built ${written.length} commands`);
@@ -135,12 +135,11 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         fail(`translate fallback: only_en=${tr('only_en')} only_here=${tr('only_here')} nowhere=${tr('nowhere')}`);
 
     // a state write whose result is dropped shows a change that was not made: every exec() and
-    // writeExclusionsJson() statement uses its result (allowed: a .then() chain, a Promise.all() member, and
-    // syncThemeToDisk, whose values localStorage keeps as well)
-    const lines = src.split('\n'), theme = extract('syncThemeToDisk') || '';
+    // writeExclusionsJson() statement uses its result (allowed: a .then() chain and a Promise.all() member)
+    const lines = src.split('\n');
     lines.forEach((line, n) => {
         if (!/(^|[{;]|=>)\s*(await\s+)?(exec|writeExclusionsJson)\(/.test(line)) return;
-        if (line.includes('.then(') || (n && lines[n - 1].includes('Promise.all(')) || theme.includes(line)) return;
+        if (line.includes('.then(') || (n && lines[n - 1].includes('Promise.all('))) return;
         fail(`result of a state write dropped at line ${n + 1}: ${line.trim().slice(0, 80)}`);
     });
     // removeExclusion: a failed write of the exclusion list is reported and the entry stays
@@ -1250,7 +1249,19 @@ exit 0
                 const all = () => this.className.split(/\s+/).filter(Boolean), put = (a) => { this.className = [...new Set(a)].join(' '); };
                 this.classList = { contains: (c) => all().includes(c), add: (...c) => put([...all(), ...c]), remove: (...c) => put(all().filter((x) => !c.includes(x))),
                     toggle: (c, on = !all().includes(c)) => { put(on ? [...all(), c] : all().filter((x) => x !== c)); return on; } };
-                if (tag === 'input') { this.value = ''; this.placeholder = ''; }
+                if (tag === 'input') {
+                    let v = '';
+                    Object.defineProperty(this, 'value', { get: () => (this.attrs.type === 'range' ? this.slider(v) : v), set: (x) => { v = String(x ?? ''); } });
+                    this.placeholder = '';
+                }
+            }
+            // a slider never holds what it cannot show: a browser puts the value between min and max and on a step, which is 1
+            // unless the page says otherwise (HTML standard, input type=range); without a number it stands in the middle
+            slider(v) {
+                const { min = 0, max = 100, step = 1 } = this.attrs, low = Number(min), high = Number(max), by = step === 'any' ? 0 : Number(step) || 1;
+                const n = Math.min(high, Math.max(low, v.trim() === '' || Number.isNaN(Number(v)) ? (low + high) / 2 : Number(v)));
+                const on = by ? low + Math.round((n - low) / by) * by : n;
+                return String(on > high ? on - by : on);
             }
             get childNodes() { return this.children; }
             get lastChild() { return this.children[this.children.length - 1] || null; }
@@ -1357,13 +1368,17 @@ exit 0
 
         // list: what the manager tells the page, [user, package, uid, label, system]; it may be older than what pm says.
         // legacy: a manager without ksu.pm(), which names an app once for each user that has it, but knows only the uid of the
-        // last of them; late: whose list is empty until lateFor(ms) have passed
-        function openPage({ list, store = {}, legacy = false, late = false }) {
+        // last of them; late: whose list is empty until lateFor(ms) have passed.
+        // look: a row about colours, theme and texts; its commands about them run each time, those about apps and exclusions
+        // only with apps. colors: what the manager's colors.css sets; night: the system is dark; files(url): how a file of the
+        // page fails ('missing', 'error', 'cut') or how many ms it takes; lost, slow: a command whose answer never comes or
+        // takes three seconds; during(page): what the user does one second after the page was opened
+        function openPage({ list = [], store = {}, legacy = false, late = false, look = null }) {
             const root = parse(html), document = new Node('#document'), timers = [], stack = [{ s: null }], onWindow = {};
             let now = 1.7e12, seq = 0;
             const born = now;
             let ready = late ? Infinity : 0; // an older manager answers with an empty list until it has read the apps
-            const page = { list, store, toasts: [], left: Infinity };
+            const page = { list, store, toasts: [], left: Infinity, painted: [], cmds: [], night: !!look?.night }, nights = [];
             const later = (fn, ms = 0, ...a) => { timers.push({ at: now + Math.max(0, Number(ms) || 0), id: ++seq, fn: () => fn(...a) }); return seq; };
             const cancel = (id) => { const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); };
             document.appendChild(root); root.clientHeight = 800;
@@ -1373,11 +1388,14 @@ exit 0
             // commands; after `left` of them the page is closed: nothing runs and nothing answers any more
             const exec = (cmd, _options, key) => {
                 if (page.left-- <= 0) return;
-                let r = others.get(cmd);
+                const own = look && !look.apps ? /theme|^getprop|overlay/.test(cmd) : /uid|exclusion|\bpm\b|package/.test(cmd) || (look && /theme/.test(cmd));
+                let r = own ? null : others.get(cmd);
                 if (!r) r = spawnSync('sh', ['-c', cmd.split('/data/adb').join(at('adb'))], { encoding: 'utf8', cwd: T, env: { ...process.env, T, PATH: `${at('bin')}:${process.env.PATH}` } });
-                if (!/uid|exclusion|\bpm\b|package/.test(cmd)) others.set(cmd, r);
+                if (!own) others.set(cmd, r);
+                page.cmds.push(cmd);
                 now += 5;
-                later(() => ctx[key]?.(r.status, r.stdout.replace(/\n$/, ''), r.stderr.replace(/\n$/, '')), 1);
+                if (look?.lost?.test(cmd)) return;
+                later(() => ctx[key]?.(r.status, r.stdout.replace(/\n$/, ''), r.stderr.replace(/\n$/, '')), look?.slow?.test(cmd) ? 3000 : 1);
             };
             const entries = (n) => page.list.filter((a) => a[1] === n).map(([userId, packageName, uid, appLabel, isSystem]) => ({ packageName, appLabel, uid, userId, isSystem: !!isSystem }));
             const info = (json, one) => JSON.stringify(JSON.parse(json).flatMap((n) => {
@@ -1388,14 +1406,23 @@ exit 0
             const eachUser = () => page.list.map((a) => a[1]).sort(), names = () => JSON.stringify([...new Set(eachUser())]);
             const history = { replaceState: (s) => { stack[stack.length - 1] = { s }; }, pushState: (s) => stack.push({ s }), back: () => history.go(-1),
                 go: (n) => later(() => { while (n++ < 0 && stack.length > 1) stack.pop(); for (const f of onWindow.popstate || []) f({ state: stack[stack.length - 1].s }); }, 1) };
+            // a colour as the page sees it: what it set itself, else styles.css, else colors.css, which styles.css imports
+            const colour = (n) => (look ? root.style[n] ?? { '--md-sys-color-primary': '#6750a4' }[n] ?? look.colors?.[n] ?? '' : '');
+            const paint = () => { const c = root.style['--md-sys-color-primary']; if (c !== page.painted[page.painted.length - 1]) page.painted.push(c); };
+            const file = async (u) => {
+                const how = look?.files?.(u), f = path.join(webroot, u);
+                if (how === 'error') throw new TypeError('Failed to fetch');
+                if (how > 0) await new Promise((r) => later(r, how));
+                return { ok: how !== 'missing' && fs.existsSync(f), json: async () => JSON.parse(fs.readFileSync(f, 'utf8').slice(0, how === 'cut' ? 200 : undefined)) };
+            };
             class PageDate extends Date { constructor(...a) { if (a.length) super(...a); else super(now); } static now() { return now; } }
             const ctx = vm.createContext({
                 document, history, console: { log() {}, warn() {}, error() {} }, setTimeout: later, clearTimeout: cancel, btoa, atob, Intl, Date: PageDate,
                 performance: { now: () => now - born }, navigator: { language: 'en-US' }, Node, HTMLElement: Node, HTMLImageElement: Node, customElements: { define() {} },
                 innerHeight: 800, IntersectionObserver: class { observe() {} disconnect() {} }, requestAnimationFrame: (f) => later(() => f(now - born), 16), cancelAnimationFrame: cancel,
-                matchMedia: () => ({ matches: false, addEventListener() {} }), getComputedStyle: () => ({ getPropertyValue: () => '' }),
+                matchMedia: () => ({ get matches() { return page.night; }, addEventListener: (t, f) => nights.push(f) }), getComputedStyle: () => ({ getPropertyValue: colour }),
                 localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); }, removeItem: (k) => { delete store[k]; } },
-                fetch: async (u) => { const f = path.join(webroot, u); return { ok: fs.existsSync(f), json: async () => JSON.parse(fs.readFileSync(f, 'utf8')) }; },
+                fetch: file,
                 addEventListener: (t, f) => (onWindow[t] ||= []).push(f),
                 ksu: { exec, toast: (t) => page.toasts.push(String(t)),
                     listPackages: () => (now < ready ? '[]' : js(eachUser())), getPackagesInfo: (j) => info(j, true),
@@ -1411,6 +1438,7 @@ exit 0
                 now = Math.max(now, t.at);
                 t.fn();
                 await settled();
+                paint();
                 return true;
             };
             page.wait = async (ms) => { const end = now + ms; while (await page.step(end)); now = Math.max(now, end); };
@@ -1420,6 +1448,8 @@ exit 0
             page.$$ = (s) => document.querySelectorAll(s);
             page.start = async () => {
                 script.runInContext(ctx);
+                paint();
+                if (look?.during) later(() => look.during(page), 1000);
                 for (const f of document.listeners.DOMContentLoaded || []) f();
                 await page.idle();
                 page.$$('.nav-item').find((n) => n.dataset.target === 'view-exclusions').fire('click');
@@ -1451,6 +1481,12 @@ exit 0
             page.cards = () => page.$$('#exclusions-list .setting-item').map((n) => n.dataset.uid).sort();
             page.card = (uid) => page.$$('#exclusions-list .setting-item').find((n) => n.dataset.uid === uid);
             page.del = (uid) => page.card(uid).querySelector('.btn-delete').fire('click');
+            // the settings: a choice in a menu, a switch, a code typed into the colour dialog, light or dark of the system
+            page.tab = async (view) => { page.$$('.nav-item').find((n) => n.dataset.target === view).fire('click'); await page.idle(); };
+            page.choose = (menu, text) => page.$$(`${menu} .custom-select-option`).find((n) => n.textContent === text).fire('click');
+            page.flip = (id, on) => { const sw = page.$(`${id} input`); sw.checked = on; sw.fire('change'); };
+            page.hex = (text) => { const i = page.$('#adv-hex-input'); i.value = text; i.fire('input'); i.fire('blur'); };
+            page.setNight = (on) => { page.night = on; for (const f of nights) f({ matches: on }); };
             // one app, and several by a long press on the first
             page.add = async (...a) => { await page.picker(); page.toasts.length = 0; page.tap(...a); await page.idle(); };
             page.mark = async (first, ...more) => { await page.picker(); page.toasts.length = 0; await page.hold(...first); for (const a of more) page.tap(...a); };
@@ -1954,6 +1990,480 @@ exit 0
                 const missing = Object.keys(en).filter((k) => !loc[k] && !['loading', 'save_failed'].includes(k));
                 if (missing.length) fail(`texts missing from locales/${f}: ${missing.join(' ')}`);
             }
+
+            // --------------------------------------------------------------------------------------------------------
+            // The look of the page: the colour of the wallpaper, the stored theme, the language and the colour dialog.
+            // Each row looks at what a person sees (colours painted one after the other, texts, messages) and at what the
+            // next opening finds (theme.json and the storage of the page).
+            // cmd overlay lookup (OverlayManagerShellCommand.runLookup) prints a colour as #aarrggbb; a resource that is not
+            // there, as before Android 12, is an error on stderr with status 1, a service that does not run ends cmd with 20.
+            // The wallpaper has the same colour in every shade, so it does not matter which one the page asks for
+            fs.writeFileSync(at('bin/getprop'), '#!/bin/sh\nx=; [ "$1" != ro.build.version.sdk ] || read -r x < "$T/sdk"\necho "$x"\n', { mode: 0o755 });
+            fs.writeFileSync(at('bin/cmd'), `#!/bin/sh
+[ "$1" = package ] && { shift; exec pm "$@"; }
+[ "$1 $2" = "overlay lookup" ] || exit 20
+read -r c < "$T/wallpaper"
+case $c in
+stopped) echo "cmd: Can't find service: overlay" >&2; exit 20 ;;
+unknown) echo "Error: failed to get the resource $4" >&2; exit 1 ;;
+esac
+echo "$c"
+`, { mode: 0o755 });
+            const THEME = at('adb/nomount/theme.json'), BLUE = '#ff1e88e5', GREEN = '#ff2e7d32';
+            const wallpaper = (colour, sdk = 34) => { fs.writeFileSync(at('wallpaper'), `${colour}\n`); fs.writeFileSync(at('sdk'), `${sdk}\n`); };
+            const fresh = (colour = BLUE) => { phone.reset({ packages: now(LIST) }); wallpaper(colour); };
+            const visit = (look = {}, store = {}) => openPage({ list: LIST, store, look });
+            const last = (p) => p.$('html').style['--md-sys-color-primary'], attr = (p, k) => p.$('html').attrs[k];
+            const asked = (p) => p.cmds.filter((c) => c.includes('overlay lookup')).length;
+            const inFile = () => (fs.existsSync(THEME) ? JSON.parse(fs.readFileSync(THEME, 'utf8')) : null);
+            const low = (s) => String(s ?? '').toLowerCase();
+
+            // what a page that never saw another colour looks like
+            const looks = {};
+            for (const [name, themes, colour, options] of [['blue', ['light', 'dark', 'amoled'], BLUE, {}], ['green', ['light', 'dark', 'amoled'], GREEN, {}], ['built-in', ['light', 'dark'], 'stopped', {}],
+                ['manager', ['light'], BLUE, { colors: { '--primary': '#8e24aa' } }], ['manager, other', ['light'], BLUE, { colors: { '--primary': '#e64a19' } }]]) {
+                looks[name] = {};
+                for (const theme of themes) { fresh(colour); looks[name][theme] = last(await visit(options, { nm_theme: theme })); }
+            }
+            if (new Set(Object.values(looks).map((l) => l.light)).size !== 5) fail(`the colours of fresh pages: ${js(looks)}`);
+
+            // --- Material You: the colour of the wallpaper when the manager gives the page none
+            for (const theme of ['light', 'dark', 'amoled']) await row(`new wallpaper, theme ${theme}: the next opening starts with the stored colour and ends with the new one`, async (want) => {
+                fresh(BLUE);
+                const { store } = await visit({}, { nm_theme: theme });
+                wallpaper(GREEN);
+                const p = await visit({}, store);
+                want(p.painted, [looks.blue[theme], looks.green[theme]], 'colours shown');
+                want(p.toasts, [], 'messages');
+            });
+            await row('new wallpaper: the opening after the one that found it has it from the first moment on, even when Android does not answer', async (want) => {
+                fresh(BLUE);
+                const { store } = await visit();
+                wallpaper(GREEN);
+                await visit({}, store);
+                wallpaper('stopped');
+                want((await visit({}, store)).painted, [looks.green.light], 'colours shown');
+            });
+            await row('new wallpaper while the page is open and Material You switched off and on: the next opening has the new colour', async (want) => {
+                fresh(BLUE);
+                const p = await visit();
+                wallpaper(GREEN);
+                await p.tab('view-options');
+                p.flip('#setting-material', false); await p.idle();
+                p.flip('#setting-material', true); await p.idle();
+                want(last(await visit({}, p.store)), looks.green.light, 'colour shown');
+            });
+            await row('manager that gives no colours any more: the colour of the wallpaper is taken over', async (want) => {
+                fresh(GREEN);
+                const { store } = await visit({ colors: { '--primary': '#8e24aa' } });
+                want(last(await visit({}, store)), looks.green.light, 'colour shown');
+            });
+            await row('first opening without any setting: the colour of the wallpaper, system theme, no message', async (want) => {
+                fresh(BLUE);
+                const p = await visit();
+                want([last(p), attr(p, 'data-theme'), attr(p, 'data-material'), p.toasts], [looks.blue.light, 'system', 'true', []], 'colour, theme, Material You and messages');
+            });
+            await row('same wallpaper as before: the stored colour from the first moment on and no other', async (want) => {
+                fresh(BLUE);
+                const { store } = await visit();
+                want((await visit({}, store)).painted, [looks.blue.light], 'colours shown');
+            });
+            const silent = { 'overlay service not running': ['stopped'], 'Android before the colour resources': ['unknown', 30], 'resource not there': ['unknown'], 'empty answer': [''],
+                'gray wallpaper': ['#ff7f8081'], 'black': ['#ff000000'], 'white': ['#ffffffff'], 'answer that never comes': [GREEN, 34, /overlay lookup/] };
+            for (const [name, [answer, sdk, lost]] of Object.entries(silent)) await row(`no colour from Android (${name}): the stored one stays, without one the built-in; the theme can be changed`, async (want) => {
+                for (const [store, colour] of [[{ nm_seed_cache: '#1e88e5' }, 'blue'], [{}, 'built-in']]) {
+                    fresh(); wallpaper(answer, sdk);
+                    const p = await visit({ lost }, store);
+                    want([p.painted, p.toasts], [[looks[colour].light], []], 'colours shown and messages');
+                    need(asked(p) <= 4, `Android was asked ${asked(p)} times`);
+                    p.choose('#theme-select-menu', en.theme_dark); await p.idle();
+                    want([last(p), inFile()?.theme, p.toasts], [looks[colour].dark, 'dark', []], 'colour, saved theme and messages after a change of the theme');
+                }
+            });
+            await row('stored colour that is none: the colour of the wallpaper is taken', async (want) => {
+                for (const text of ['red', '', '#12345', '#1234567']) {
+                    fresh(GREEN);
+                    want(last(await visit({}, { nm_seed_cache: text })), looks.green.light, `colour shown with "${text}" stored`);
+                }
+            });
+            await row('manager that gives colours: they are shown from the first moment on, whatever is stored and on the wall, and Android is not asked', async (want) => {
+                fresh(GREEN);
+                const store = { nm_seed_cache: '#1e88e5' };
+                const p = await visit({ colors: { '--primary': '#8e24aa' } }, store);
+                want([p.painted, asked(p)], [[looks.manager.light], 0], 'colours shown and questions to Android');
+                const q = await visit({ colors: { '--primary': '#e64a19' } }, store);
+                want([q.painted, asked(q)], [[looks['manager, other'].light], 0], 'colours shown and questions after the manager changed its colour');
+            });
+            await row('Material You off: the own colour from the first moment on, a new wallpaper changes nothing and Android is not asked', async (want) => {
+                fresh(GREEN);
+                const p = await visit({}, { nm_material: 'false', nm_custom_color: '#3a7bd5', nm_seed_cache: '#1e88e5' });
+                want([p.painted.length, asked(p), p.$('html').style['--nm-custom-color']], [1, 0, '#3a7bd5'], 'number of colours, questions to Android and own colour');
+            });
+            for (const [name, stored] of [['first opening', {}], ['new wallpaper', { nm_seed_cache: '#1e88e5' }]]) {
+                await row(`Material You switched off before Android has answered (${name}): the own colour stays`, async (want) => {
+                    fresh(GREEN);
+                    const p = await visit({ slow: /overlay lookup/, during: (page) => page.flip('#setting-material', false) }, { ...stored, nm_custom_color: '#3a7bd5' });
+                    const own = await visit({}, { nm_material: 'false', nm_custom_color: '#3a7bd5' });
+                    want([attr(p, 'data-material'), last(p), inFile()?.material], ['false', last(own), false], 'Material You, colour shown and saved switch');
+                });
+                await row(`theme changed before Android has answered (${name}): it stays, and it is saved`, async (want) => {
+                    fresh(BLUE);
+                    const p = await visit({ slow: /overlay lookup/, during: (page) => page.choose('#theme-select-menu', en.theme_dark) }, { ...stored });
+                    want([attr(p, 'data-theme'), last(p), inFile()?.theme], ['dark', looks.blue.dark, 'dark'], 'theme, colour shown and saved theme');
+                });
+            }
+            await row('the system goes dark and light again while the page is open: the colour of the wallpaper in both', async (want) => {
+                fresh(BLUE);
+                const p = await visit();
+                p.setNight(true); await p.idle();
+                want([attr(p, 'data-scheme'), last(p)], ['dark', looks.blue.dark], 'at night');
+                p.setNight(false); await p.idle();
+                want([attr(p, 'data-scheme'), last(p)], ['light', looks.blue.light], 'by day');
+            });
+            await row('storage of the page lost, theme file of an older version there: its theme, and the colour the wallpaper has now', async (want) => {
+                fresh(GREEN);
+                fs.writeFileSync(THEME, js({ theme: 'dark', material: true, color: '#6750a4', expressive: true, seed: '#1e88e5' }));
+                const p = await visit();
+                want([attr(p, 'data-theme'), last(p)], ['dark', looks.green.dark], 'theme and colour shown');
+            });
+            await row('opened with a full disk and a new wallpaper: no message, nobody changed anything', async (want) => {
+                fresh(GREEN); phone.full();
+                want((await visit({}, { nm_seed_cache: '#1e88e5' })).toasts, [], 'messages');
+            });
+
+            // --- the theme is saved in a file, which wins at the next opening
+            const dialog = async (p) => { p.press('#custom-color-card'); await p.idle(); p.press('#btn-adv-color-open'); await p.idle(); };
+            const done = async (p) => { p.press('#btn-adv-color-accept'); await p.idle(); p.press('#btn-color-presets-close'); await p.idle(); };
+            const OWN = { nm_material: 'false', nm_custom_color: '#ff0000' };
+            const changes = {
+                'theme': [(p) => p.choose('#theme-select-menu', en.theme_dark), { theme: 'dark' }],
+                'Material You': [(p) => p.flip('#setting-material', true), { material: true }],
+                'expressive palette': [(p) => p.flip('#setting-expressive', false), { expressive: false }],
+                'preset colour': [async (p) => { p.press('#custom-color-card'); await p.idle(); p.$('#color-presets-grid .preset-swatch').fire('click'); }, { color: '#ba1a1a' }],
+                'typed colour': [async (p) => { await dialog(p); p.hex('008000'); await done(p); }, { color: '#008000' }],
+            };
+            const settings = async (store, look) => { const p = await visit(look, store); await p.tab('view-options'); p.toasts.length = 0; return p; };
+            for (const [name, [change]] of Object.entries(changes)) await row(`${name} changed with a full disk: the page says that it was not saved`, async (want) => {
+                fresh();
+                const p = await settings({ ...OWN });
+                phone.full();
+                await change(p); await p.idle();
+                want(says(p, 'save_failed'), true, `"${en.save_failed}" among ${js(p.toasts)}`);
+            });
+            // whether a change that was not saved is kept or taken back: the settings show what the page looks like
+            for (const [name, [change]] of Object.entries(changes)) await row(`${name} changed with a full disk: the switches, the menu and the colour beside the setting still fit the look of the page`, async (want) => {
+                fresh();
+                const p = await settings({ ...OWN });
+                phone.full();
+                await change(p); await p.idle();
+                const material = attr(p, 'data-material') === 'true', [r, g, b] = [1, 3, 5].map((i) => p.$('html').style['--md-sys-color-surface'].slice(i, i + 2));
+                want([p.$('#setting-material input').checked, p.$('#custom-color-card').style.display === 'none'], [material, material], 'Material You: switch on, own colour hidden');
+                want(p.$('#setting-expressive input').checked, !(r === g && g === b), 'expressive palette: switch on');
+                want(p.$('#theme-select-value').textContent, en[`theme_${attr(p, 'data-theme')}`], 'theme in the menu');
+                if (!material) want(low(p.$('#custom-color-indicator').style.backgroundColor), low(p.$('html').style['--nm-custom-color']), 'colour beside the setting');
+            });
+            await row('theme changed while the data folder cannot be made: the page says that it was not saved', async (want) => {
+                fresh();
+                const p = await settings({});
+                fs.rmSync(at('adb/nomount'), { recursive: true }); fs.writeFileSync(at('adb/nomount'), '');
+                p.choose('#theme-select-menu', en.theme_dark); await p.idle();
+                want(says(p, 'save_failed'), true, `"${en.save_failed}" among ${js(p.toasts)}`);
+            });
+            for (const [name, [change, saved]] of Object.entries(changes)) await row(`${name} changed: saved without a message, and the next opening shows it even without the storage of the page`, async (want) => {
+                fresh();
+                const p = await settings({ ...OWN });
+                await change(p); await p.idle();
+                want(p.toasts, [], 'messages');
+                want(inFile(), { ...inFile(), theme: 'system', material: false, color: '#ff0000', expressive: true, ...saved }, 'theme file');
+                const q = await visit();
+                want([attr(q, 'data-theme'), attr(q, 'data-material'), last(q)], [attr(p, 'data-theme'), attr(p, 'data-material'), last(p)], 'theme, Material You and colour');
+            });
+            await row('theme change that failed: the old file stays whole, and the next change with space again is saved without a message', async (want) => {
+                fresh();
+                const p = await settings({});
+                p.choose('#theme-select-menu', en.theme_dark); await p.idle();
+                const before = fs.readFileSync(THEME, 'utf8');
+                phone.full();
+                p.choose('#theme-select-menu', en.theme_light); await p.idle();
+                want([fs.readFileSync(THEME, 'utf8'), fs.readdirSync(at('adb/nomount'))], [before, ['theme.json']], 'theme file and files in the folder');
+                fs.rmSync(at('bin/base64')); p.toasts.length = 0;
+                p.choose('#theme-select-menu', en.theme_amoled); await p.idle();
+                want([inFile().theme, attr(p, 'data-theme'), p.toasts], ['amoled', 'amoled', []], 'saved theme, theme shown and messages');
+            });
+            await row('two theme changes right after each other: the last one is shown and saved', async (want) => {
+                fresh();
+                const p = await settings({});
+                p.choose('#theme-select-menu', en.theme_dark); p.choose('#theme-select-menu', en.theme_amoled); await p.idle();
+                want([inFile().theme, attr(p, 'data-theme'), p.toasts], ['amoled', 'amoled', []], 'saved theme, theme shown and messages');
+            });
+            await row('page closed right after a theme change: the next opening shows it', async (want) => {
+                fresh();
+                const p = await settings({});
+                p.choose('#theme-select-menu', en.theme_dark); p.left = 0;
+                want(attr(await visit({}, p.store), 'data-theme'), 'dark', 'theme');
+            });
+            await row('theme changed before the stored one was read: the change stays and is saved', async (want) => {
+                fresh();
+                fs.writeFileSync(THEME, js({ theme: 'light', material: false, color: '#ff0000', expressive: true, seed: null }));
+                const p = await visit({ slow: /cat .*theme\.json/, during: (page) => page.choose('#theme-select-menu', en.theme_dark) });
+                want([attr(p, 'data-theme'), inFile().theme], ['dark', 'dark'], 'theme shown and saved');
+            });
+            for (const [name, text, theme, colour] of [
+                ['file without the newer settings', js({ theme: 'dark', material: false, color: '#ff8800' }), 'dark', '#ff8800'],
+                ['no file, only the storage of the page', null, 'amoled', '#ff0000'],
+                ['file with a theme this version does not know', js({ theme: 'sepia', material: false }), 'amoled', '#ff0000'],
+                ['file that was cut off', '{"theme": "da', 'amoled', '#ff0000'],
+                ['empty file', '', 'amoled', '#ff0000']]) await row(`theme of an older version, ${name}: it is kept, without a message and without a change of the file`, async (want) => {
+                fresh();
+                if (text !== null) fs.writeFileSync(THEME, text);
+                const p = await settings({ ...OWN, nm_theme: 'amoled' });
+                want([attr(p, 'data-theme'), attr(p, 'data-material'), p.$('html').style['--nm-custom-color'], p.toasts], [theme, 'false', colour, []], 'theme, Material You, own colour and messages');
+                want(fs.existsSync(THEME) ? fs.readFileSync(THEME, 'utf8') : null, text, 'theme file');
+            });
+
+            // --- the language
+            const NAMES = new Function(pick(/const LOCALE_NAMES = [\s\S]*?\n};\n/) + 'return LOCALE_NAMES;')();
+            const texts = Object.fromEntries(Object.keys(NAMES).map((l) => [l, JSON.parse(fs.readFileSync(path.join(webroot, 'locales', `${l}.json`), 'utf8'))]));
+            const speak = async (p, l) => { p.choose('#lang-select-menu', NAMES[l]); await p.idle(); };
+            const title = (p) => p.$('#top-app-bar-title').textContent;
+            // the bar is only seen once the page is scrolled, which draws it again
+            const scrolled = async (p) => { p.$('.page-container').scrollTop = 100; p.$('.page-container').fire('scroll'); await p.idle(); return title(p); };
+            const nav = (p, view) => p.$$('.nav-item').find((n) => n.dataset.target === view).querySelector('span').textContent;
+            await row('language changed in the settings: the title bar is in the new language at once, also when the page is scrolled then', async (want) => {
+                fresh();
+                const p = await settings({}), order = [...Object.keys(NAMES).filter((l) => l !== 'en'), 'en'], got = [], bar = [];
+                for (const l of order) { await speak(p, l); got.push(title(p)); bar.push(await scrolled(p)); }
+                const names = order.map((l) => texts[l].nav_options);
+                want(got, names, 'titles at once');
+                want(bar, names, 'titles after scrolling');
+            });
+            for (const [how, name] of [['missing', 'is not there'], ['error', 'cannot be fetched'], ['cut', 'is cut off']]) {
+                await row(`changed to a language whose file ${name}: the title bar is in English at once`, async (want) => {
+                    fresh();
+                    const p = await settings({ nm_locale: 'de' }, { files: (u) => (u.includes('es.json') ? how : 0) });
+                    want(title(p), texts.de.nav_options, 'title before');
+                    await speak(p, 'es');
+                    want(title(p), en.nav_options, 'title');
+                });
+                await row(`opened in a language whose file ${name}: the page works and is in English`, async (want) => {
+                    fresh();
+                    const p = await settings({ nm_locale: 'de' }, { files: (u) => (u.includes('de.json') ? how : 0) });
+                    want([title(p), nav(p, 'view-modules'), p.$('#theme-select-value').textContent], [en.nav_options, en.nav_modules, en.theme_system], 'title, tab and theme');
+                    const [name, about] = ['h3', 'p'].map((t) => p.$(`#expressive-palette-card ${t}`).textContent);
+                    need([name, about].every((t) => /^[A-Z][a-z]+ [^_{]+$/.test(t)), `the expressive palette is called ${js([name, about])}`);
+                });
+                await row(`no language file can be read (each ${name}): the page works with the texts it has itself`, async (want) => {
+                    fresh();
+                    const own = parse(html), p = await settings({ nm_locale: 'de' }, { files: () => how });
+                    want([title(p), nav(p, 'view-modules')], [own.querySelector('#view-options .header-title').textContent, 'Modules'], 'title and tab');
+                    want(p.$$('#view-options h3').map((n) => n.textContent), own.querySelectorAll('#view-options h3').map((n) => n.textContent), 'names of the settings');
+                    p.choose('#theme-select-menu', 'Dark'); await p.idle();
+                    want([attr(p, 'data-theme'), inFile()?.theme], ['dark', 'dark'], 'theme shown and saved');
+                });
+            }
+            await row('language changed while no language file can be read: the title bar keeps the text of the page, also when the page is scrolled then', async (want) => {
+                const text = parse(html).querySelector('#view-options .header-title').textContent;
+                for (const how of ['missing', 'error', 'cut']) {
+                    fresh();
+                    const p = await settings({ nm_locale: 'de' }, { files: () => how });
+                    await speak(p, 'es');
+                    want([title(p), await scrolled(p)], [text, text], `titles at once and after scrolling, each file ${how}`);
+                }
+            });
+            await row('tabs opened after a change of the language: title, list and tab names are in the new one, home has no title', async (want) => {
+                fresh();
+                const p = await settings({ nm_locale: 'de', nm_theme: 'dark' });
+                want(title(p), texts.de.nav_options, 'title before');
+                await speak(p, 'es');
+                want([nav(p, 'view-home'), p.$('#theme-select-value').textContent, p.$('#lang-select-value').textContent], [texts.es.nav_home, texts.es.theme_dark, NAMES.es], 'tab name, theme and language shown');
+                await p.tab('view-exclusions');
+                want(title(p), texts.es.nav_exclusions, 'title of the exclusions');
+                need(p.$('#exclusions-list').textContent.includes(texts.es.no_exclusions_yet), `the list shows ${js(p.$('#exclusions-list').textContent)}`);
+                await p.tab('view-modules');
+                want(title(p), texts.es.nav_modules, 'title of the modules');
+                await p.tab('view-home');
+                want(title(p), '', 'title at home');
+                await p.tab('view-options');
+                want(title(p), texts.es.nav_options, 'title of the settings');
+            });
+            for (const [stored, l, dir] of [['ar-dz', 'ar-dz', 'rtl'], ['ar', 'ar', 'rtl'], ['zh', 'zh', 'ltr'], ['fr', 'en', 'ltr'], [null, 'en', 'ltr']])
+                await row(`opened with ${stored ? `the stored language ${stored}` : 'no stored language'}: the page and its titles are in ${NAMES[l]}`, async (want) => {
+                    fresh();
+                    const p = await settings(stored ? { nm_locale: stored } : {});
+                    want([attr(p, 'lang') ?? p.$('html').lang, p.$('html').dir, title(p), nav(p, 'view-home')], [l, dir, texts[l].nav_options, texts[l].nav_home], 'language, direction, title and tab name');
+                });
+            await row('two languages chosen right after each other, the first file comes last: the page is in the last one and stays so', async (want) => {
+                fresh();
+                const p = await settings({}, { files: (u) => (u.includes('es.json') ? 500 : 0) });
+                p.choose('#lang-select-menu', NAMES.es); await p.wait(50);
+                p.choose('#lang-select-menu', NAMES.de); await p.idle();
+                await p.tab('view-modules');
+                want([title(p), nav(p, 'view-options'), p.$('html').lang], [texts.de.nav_modules, texts.de.nav_options, 'de'], 'title, tab name and language');
+                const q = await settings(p.store);
+                want(title(q), texts.de.nav_options, 'title after opening again');
+            });
+
+            // --- texts that were only in English: the expressive palette and the message after several apps were added
+            await row('every text that index.html names is in every language file', async () => {
+                const keys = [...new Set(parse(html).querySelectorAll('[data-i18n]').map((n) => n.dataset.i18n))];
+                const missing = keys.filter((k) => Object.values(texts).some((t) => !t[k]));
+                need(!missing.length, `missing from language files: ${missing.join(' ')}`);
+            });
+            const LETTERS = { ar: /\p{Script=Arabic}/u, 'ar-dz': /\p{Script=Arabic}/u, bn: /\p{Script=Bengali}/u, ru: /\p{Script=Cyrillic}/u, zh: /\p{Script=Han}/u,
+                ja: /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u };
+            // the text with the number in it; a number is written as the language writes it, or in latin digits
+            const digits = (l, n) => [...new Set([String(n), new Intl.NumberFormat(l).format(n)])];
+            const times = (text, l, n) => digits(l, n).reduce((sum, d) => sum + (text.match(new RegExp(`(?<!\\p{N})${d}(?!\\p{N})`, 'gu')) || []).length, 0);
+            const addThree = async (p) => {
+                fresh();
+                await p.addAll(['p.bank'], ['p.two'], ['p.three']);
+                need(phone.driver().length === 3, `excluded in the driver: ${phone.driver()}`);
+                return p.toasts[p.toasts.length - 1] ?? '';
+            };
+            // one page that goes from one language to the next
+            let many = null;
+            for (const l of Object.keys(NAMES).filter((x) => x !== 'en')) {
+                await row(`expressive palette in ${NAMES[l]}: the switch and its description are in this language`, async () => {
+                    const p = many ??= await settings({}, { apps: true }), own = parse(html);
+                    await speak(p, l);
+                    for (const tag of ['h3', 'p']) {
+                        const text = p.$(`#expressive-palette-card ${tag}`).textContent;
+                        need(text !== own.querySelector(`#expressive-palette-card ${tag}`).textContent && Object.values(texts[l]).includes(text), `not from the language file: ${js(text)}`);
+                        need((LETTERS[l] || /\p{L}/u).test(text), `not in this language: ${js(text)}`);
+                    }
+                });
+                await row(`several apps added in ${NAMES[l]}: the message is in this language, with the number in its place`, async () => {
+                    const p = many ??= await settings({}, { apps: true });
+                    await speak(p, l);
+                    const text = await addThree(p);
+                    need(times(text, l, 3) === 1, `the number is not in ${js(text)} once`);
+                    need(!/apps added/i.test(text) && (LETTERS[l] || /\p{L}/u).test(text), `not in this language: ${js(text)}`);
+                    need(Object.entries(texts[l]).some(([k, t]) => !k.startsWith('modules_') && digits(l, 3).some((d) => /{{.*}}/.test(t) && t.replace(/{{[^}]*}}/, d) === text)), `not from the language file: ${js(text)}`);
+                });
+            }
+            await row('one, two and three marked apps added in English: the message names the number', async () => {
+                const p = await visit({ apps: true });
+                for (const n of [1, 2, 3]) {
+                    fresh();
+                    await p.addAll(...[['p.bank'], ['p.two'], ['p.three']].slice(0, n));
+                    const text = p.toasts[p.toasts.length - 1] ?? '';
+                    need(times(text, 'en', n) === 1 && /\bapps?\b/i.test(text) && !/[{}_]/.test(text), `${n} added: ${js(p.toasts)}`);
+                }
+            });
+            await row('several apps added while the file of the language cannot be read: the message is in English and names the number', async () => {
+                for (const how of ['missing', 'error', 'cut']) {
+                    const text = await addThree(await visit({ apps: true, files: (u) => (u.includes('de.json') ? how : 0) }, { nm_locale: 'de' }));
+                    need(times(text, 'en', 3) === 1 && /\bapps\b/i.test(text) && !/[{}_]/.test(text), `${how}: ${js(text)}`);
+                }
+            });
+            await row('a text with a value in it has the same value in every language', async () => {
+                const values = (t) => [...String(t).matchAll(/{{\s*(.*?)\s*}}/g)].map((m) => m[1]).sort().join(' ');
+                const wrong = Object.entries(texts).flatMap(([l, t]) => Object.keys(t).filter((k) => k in en && values(t[k]) !== values(en[k])).map((k) => `${l} ${k}`));
+                need(!wrong.length, `other values than in English: ${wrong.join(', ')}`);
+            });
+
+            // --- the colour dialog
+            const field = (p) => low(p.$('#adv-hex-input').value), own = (p) => low(p.$('html').style['--nm-custom-color']);
+            const kept = (p) => [low(p.store.nm_custom_color), low(inFile()?.color), low(p.$('#custom-color-indicator').style.backgroundColor), own(p)];
+            const four = (c) => [c, c, c, c], WHERE = 'colour in the storage, in the file, beside the setting and of the page';
+            for (const [name, code] of [['a blue', '3a7bd5'], ['a dark blue', '123456'], ['almost black', '010101'], ['almost white', 'fefefe']]) await row(`colour code typed (${name}), dialog opened again and confirmed: the code stays as it is`, async (want) => {
+                fresh();
+                const p = await settings({ ...OWN });
+                await dialog(p); p.hex(code); await done(p);
+                want(kept(p), four(`#${code}`), `after typing, ${WHERE}`);
+                for (let i = 0; i < 2; i++) {
+                    await dialog(p);
+                    want(field(p), code, 'code in the dialog');
+                    await done(p);
+                    want(kept(p), four(`#${code}`), `after confirming, ${WHERE}`);
+                }
+            });
+            const OLDER = { nm_material: 'false', nm_custom_color: '#3A7BD5' };
+            const older = async () => { fresh(); fs.writeFileSync(THEME, js({ theme: 'light', material: false, color: '#3A7BD5' })); return settings({ ...OLDER }); };
+            await row('colour stored by an older version, dialog opened and confirmed: it stays as it is, also at the next opening', async (want) => {
+                const p = await older();
+                await dialog(p); await done(p);
+                want(kept(p), four('#3a7bd5'), WHERE);
+                want(own(await visit({}, p.store)), '#3a7bd5', 'own colour at the next opening');
+            });
+            await row('preset colour picked, dialog opened and confirmed: it stays as it is', async (want) => {
+                fresh();
+                const p = await settings({ ...OWN });
+                await changes['preset colour'][0](p); await p.idle();
+                p.press('#btn-adv-color-open'); await p.idle(); await done(p);
+                want(kept(p), four('#ba1a1a'), WHERE);
+            });
+            await row('colour dialog opened: it shows the saved colour, and the page keeps its look', async (want) => {
+                const p = await older(), before = last(p);
+                await dialog(p);
+                want([own(p), field(p), low(p.$('#adv-color-preview').style.backgroundColor), last(p)], ['#3a7bd5', '3a7bd5', '#3a7bd5', before], 'own colour, code, preview and colour of the page');
+            });
+            await row('black, white, gray and red, dialog opened again and confirmed: they stay as they are', async (want) => {
+                fresh();
+                const p = await settings({ ...OWN });
+                for (const code of ['000000', 'ffffff', '808080', 'ff0000']) {
+                    await dialog(p); p.hex(code); await done(p);
+                    await dialog(p); want(field(p), code, 'code in the dialog'); await done(p);
+                    want(kept(p), four(`#${code}`), WHERE);
+                }
+            });
+            await row('codes of every length: three and six digits are taken, any other leaves the colour as it was', async (want) => {
+                fresh();
+                const p = await settings({ ...OWN });
+                for (const [text, colour] of [['', 'ff0000'], ['3A', 'ff0000'], ['F80', 'ff8800'], ['3A7B', 'ff0000'], ['3A7BD', 'ff0000'], ['3A7BD5', '3a7bd5'], ['#3a7bd5', '3a7bd5'], ['3A7BD51', 'ff0000'], ['xyz', 'ff0000']]) {
+                    await dialog(p); p.hex('FF0000'); await done(p);
+                    await dialog(p); p.hex(text);
+                    want([field(p), own(p)], [colour, `#${colour}`], `code shown and colour of the page after "${text}"`);
+                    await done(p);
+                    want(kept(p), four(`#${colour}`), `"${text}" confirmed, ${WHERE}`);
+                }
+            });
+            const slide = (id, v) => (p) => { p.$(id).value = v; p.$(id).fire('input'); };
+            for (const [name, act] of [['nothing done', () => {}], ['a code typed', (p) => p.hex('00FF00')], ['a slider moved', slide('#adv-slider-h', 120)]])
+                for (const [way, leave] of [['Cancel', (p) => p.press('#btn-adv-color-cancel')], ['the back key', (p) => p.back()]]) await row(`colour dialog left with ${way}, ${name}: the colour from before is back, nothing is saved`, async (want) => {
+                    const p = await older(), before = last(p), file = fs.readFileSync(THEME, 'utf8');
+                    await dialog(p); act(p); leave(p); await p.idle();
+                    want([own(p), last(p), low(p.store.nm_custom_color), fs.readFileSync(THEME, 'utf8'), p.toasts], ['#3a7bd5', before, '#3a7bd5', file, []], 'own colour, colour of the page, storage, file and messages');
+                    want(p.$('#dialog-adv-color').classList.contains('show'), false, 'dialog open');
+                });
+            await row('code typed, then a slider moved away and back: the colour follows the slider and stays as dark as the typed one', async (want) => {
+                fresh();
+                const p = await settings({ ...OWN });
+                await dialog(p); p.hex('800000');
+                for (const [hue, at] of [[120, 1], [0, 0]]) {
+                    slide('#adv-slider-h', hue)(p);
+                    const got = [1, 3, 5].map((i) => parseInt(own(p).slice(i, i + 2), 16));
+                    need(got.every((c, i) => Math.abs(c - (i === at ? 128 : 0)) <= 3) && field(p) === own(p).slice(1), `hue ${hue}: colour of the page ${own(p)}, code ${field(p)}`);
+                }
+                const shown = own(p);
+                await done(p);
+                want(kept(p), four(shown), WHERE);
+            });
+            await row('code typed and left with Cancel, dialog opened again and confirmed: the colour from before stays', async (want) => {
+                fresh();
+                const p = await settings({ ...OWN });
+                await dialog(p); p.hex('008000'); p.press('#btn-adv-color-cancel'); await p.idle();
+                p.press('#btn-adv-color-open'); await p.idle();
+                want(field(p), 'ff0000', 'code in the dialog');
+                await done(p);
+                want(kept(p), four('#ff0000'), WHERE);
+            });
+            await row('sliders: they stand at the saved colour, and a moved one gives the colour that the dialog shows and Done saves', async (want) => {
+                const rgb = (c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16));
+                const p = await older();
+                await dialog(p);
+                need(Math.abs(p.$('#adv-slider-h').value - 215) <= 1 && Math.abs(p.$('#adv-slider-s').value - 65) <= 1, `sliders at ${p.$('#adv-slider-h').value} and ${p.$('#adv-slider-s').value}`);
+                slide('#adv-slider-h', 120)(p);
+                const shown = `#${field(p)}`, [r, g, b] = rgb(shown);
+                need(g > r + 100 && Math.abs(r - b) <= 2, `hue moved to green: ${shown}`);
+                await done(p);
+                want(kept(p), four(shown), WHERE);
+                await dialog(p); slide('#adv-slider-s', 0)(p);
+                const gray = rgb(`#${field(p)}`);
+                need(Math.max(...gray) - Math.min(...gray) <= 1, `saturation moved to nothing: ${field(p)}`);
+                await done(p);
+                want(kept(p), four(`#${field(p)}`), WHERE);
+            });
         } finally { fs.rmSync(T, { recursive: true, force: true }); }
     }
 
