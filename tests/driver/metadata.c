@@ -519,6 +519,30 @@ CASE(real_unchanged, "a file behind a rule that nobody changed keeps its inode: 
         sys_close(f);
     }
 }
+CASE(real_chmod_path, "chmod and chown of the real file: a file that is open keeps its path, it is not shown as deleted")
+{
+    struct file *f;
+    tool(0644);
+    f = open_as_uid(2000, "/system/etc/tool", O_RDONLY);
+    must(sys_chmod(TOOL, 0755));
+    expect_ok("execute after chmod", run(2000, "/system/etc/tool"));
+    expect_str("the open file after chmod", file_path(f), "/system/etc/tool");
+    must(sys_chown(TOOL, 0, 2000));
+    expect_str("read after chown", cat(10001, "/system/etc/tool"), "module");
+    expect_str("the open file after chown", file_path(f), "/system/etc/tool");
+    sys_close(f);
+}
+CASE(real_chmod_mounted, "chmod of the real file: a bind mount on the redirected name stays in force and can be taken off")
+{
+    tool(0644);
+    expect_str("before", cat(2000, "/system/etc/tool"), "module");
+    make_file("/data/other", "mounted");
+    bind_mount("/data/other", "/system/etc/tool");
+    must(sys_chmod(TOOL, 0600));
+    expect_str("the text at the name", cat(2000, "/system/etc/tool"), "mounted");
+    expect_ok("umount", sys_umount("/system/etc/tool"));
+    expect_str("without the mount", cat(2000, "/system/etc/tool"), "EACCES");
+}
 /* execve() takes setuid and setgid from the inode of the open file, not from stat */
 CASE(real_chmod_setuid, "chmod u+s and g+s of the real file: a program started through the rule does not get the rights of its owner")
 {

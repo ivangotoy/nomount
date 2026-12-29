@@ -284,8 +284,16 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
         return false;
     if (unlikely(!(r_inode = READ_ONCE(info->r_inode)) || !r_inode->i_nlink || !(d = READ_ONCE(info->r_path.dentry))))
         return false;
-    if (likely(d == READ_ONCE(rule->r_path.dentry)))
-        return nm_inode_matches_attrs(inode, r_inode);
+    if (likely(d == READ_ONCE(rule->r_path.dentry))) {
+        if (likely(nm_inode_matches_attrs(inode, r_inode))) return true;
+        if (!nm_inode_flags_match(inode, r_inode)) return false;
+        /* a chmod or chown of the backing goes into the inode in use: a new one would show open files as deleted and
+         * take a mount off the name */
+        WRITE_ONCE(inode->i_mode, nm_visible_mode(r_inode->i_mode));
+        inode->i_uid = r_inode->i_uid;
+        inode->i_gid = r_inode->i_gid;
+        return true;
+    }
     if (unlikely(!(rd = READ_ONCE(rule->r_path.dentry)) || d->d_parent != rd->d_parent ||
               d->d_name.len != rd->d_name.len || memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len)))
         return false;
