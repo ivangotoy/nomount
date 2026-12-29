@@ -130,6 +130,8 @@ struct nm_args {
 #ifndef NM_MODULES_DIR
 #define NM_MODULES_DIR "/data/adb/modules"
 #endif
+/* a hot install of KernelSU moves the old folder of a module to <id>.<nanoseconds> in here */
+#define NM_TRASH_DIR "/data/adb/ksu/hot_install_trash"
 
 /* the partitions a module walk looks at without --targets (a test build of nm sets its own) */
 #ifndef NM_DEFAULT_TARGETS
@@ -164,9 +166,19 @@ struct nm_catalog {
     int nmaps, maps_cap;
 };
 
+/* a rule in the driver's list, read for an unload */
+struct nm_listed {
+    struct nm_listed *next;
+    struct nm_rule_hdr hdr;
+    int mine;                    /* goes with the module that is unloaded */
+    char *real;
+    char vpath[];
+};
+
 struct nm_walk {
     struct nm_payload *payload;
     struct nm_catalog *catalog;
+    struct nm_listed *listed;
     int module_index;
     size_t root_len;
     int has_injectable;
@@ -695,9 +707,12 @@ static noinline int nm_collect_mapping(struct nm_walk *ctx, unsigned flags) {
                                    (flags & NM_FLAG_VIRTUAL_DIR) ? 1 : 0);
 }
 
+static int nm_mark_listed(struct nm_walk *ctx, unsigned flags);
+
 static void nm_emit(struct nm_walk *ctx, unsigned flags) {
     static const struct nm_args global_rule;
     int rc;
+    if (ctx->listed && nm_mark_listed(ctx, flags)) return;
     if (ctx->catalog) {
         if (!(flags & NM_FLAG_WHITEOUT)) return;
         rc = nm_collect_mapping(ctx, flags);
@@ -824,14 +839,136 @@ static int nm_skip_partition_symlink(struct nm_walk *ctx)
     return nm_dir_exists(dev) > 0;
 }
 
-/* is the folder of ctx->path one of the module, and not one of the device that a link led to? */
-static noinline int nm_in_module(struct nm_walk *ctx)
+/* is the folder of path (dir: path itself) one of the module, and not one outside of it that a link led to? */
+static noinline int nm_in_module(char *path, size_t root_len, int dir)
 {
-    char real[PATH_MAX], *name = strrchr(ctx->path, '/');
-    *name = '\0';
-    int in = realpath(ctx->path, real) && nm_path_prefix(real, strlen(real), ctx->path, ctx->root_len);
+    char real[PATH_MAX], *name = strrchr(path, '/');
+    if (!dir) *name = '\0';
+    int in = realpath(path, real) && nm_path_prefix(real, strlen(real), path, root_len);
     *name = '/';
     return in;
+}
+
+/* --- module unload: which rules are the module's --- */
+
+/* Has the module in the folder root something at vpath? With linked, only what a link out of that folder leads to:
+ * the driver lists it by its real path, so its rule names another module. */
+static noinline int nm_module_has(const char *root, const char *vpath, int linked, int dir)
+{
+    char path[PATH_MAX];
+    struct stat st;
+    if (!realpath(root, path)) return 0;
+    size_t len = strlen(path);
+    for (int i = 0; i < 2; i++)
+        if (!nm_path_join(path + len, sizeof(path) - len, i ? "/system" : "", vpath + 1) && !lstat(path, &st) &&
+            (!linked || !nm_in_module(path, len, dir))) return 1;
+    return 0;
+}
+
+/* 1: real lies in the module of ctx, now or before a hot install; -1: in another one, its folder is put into dir */
+static int nm_real_owner(const struct nm_walk *ctx, const char *real, char *dir)
+{
+    size_t len = strlen(real), n = sizeof(NM_TRASH_DIR), base = sizeof(NM_MODULES_DIR);
+    if (nm_path_prefix(real, len, ctx->path, ctx->root_len)) return 1;
+    int trash = !strncmp(real, NM_TRASH_DIR "/", n);
+    if (!trash && strncmp(real, NM_MODULES_DIR "/", n = base)) return 0;
+    const char *id = real + n, *end = strchr(id, '/');
+    size_t id_len = end ? (size_t)(end - id) : len - n;
+    if (trash) {
+        while (id_len && id[id_len - 1] >= '0' && id[id_len - 1] <= '9') id_len--;
+        if (!id_len || id[--id_len] != '.') return 0;
+    }
+    if (id_len > NAME_MAX) return 0;
+    memcpy(dir, NM_MODULES_DIR "/", base);
+    memcpy(dir + base, id, id_len);
+    dir[base + id_len] = '\0';
+    return base + id_len == ctx->root_len && !memcmp(dir, ctx->path, ctx->root_len) ? 1 : -1;
+}
+
+/* a rule for all UIDs to a file of this module can be there through a folder link of another one */
+static noinline int nm_other_links(const char *vpath, int dir)
+{
+    char path[PATH_MAX];
+    struct dirent *e;
+    int found = 0;
+    DIR *d = opendir(NM_MODULES_DIR);
+    while (d && !found && (e = readdir(d)))
+        found = e->d_name[0] != '.' && !nm_path_join(path, sizeof(path), NM_MODULES_DIR, e->d_name) &&
+                nm_module_has(path, vpath, 1, dir);
+    if (d) closedir(d);
+    return found;
+}
+
+static noinline int nm_in_targets(const char *vpath, const char *targets)
+{
+    char part[PATH_MAX];
+    while (nm_next_partition(&targets, part) > 0)
+        if (nm_path_prefix(vpath + 1, strlen(vpath + 1), part, strlen(part))) return 1;
+    return 0;
+}
+
+/* read the driver's rules and mark those to files of the module, also to files that it no longer has */
+static noinline int nm_read_listed(struct nm_walk *ctx, const char *targets)
+{
+    struct nm_payload *p = ctx->payload;
+    size_t size = sizeof(*p);
+    char dir[PATH_MAX];
+    p->cmd = NM_CMD_GET_LIST;
+    p->arg1 = 0;
+    for (;;) {
+        int rc = nm_send_payload(p, size);
+        if (rc) return rc;
+        for (unsigned int pos = 0; pos < p->data_size; ) {
+            struct nm_rule_hdr *h = (void *)(p->buffer + pos);
+            size_t vlen = h->v_len, rlen = h->r_len;
+            pos += sizeof(*h) + vlen + rlen;
+            if (h->flags & NM_FLAG_VIRTUAL_DIR) continue;
+            struct nm_listed *r = malloc(sizeof(*r) + vlen + rlen + 2);
+            if (!r) return -ENOMEM;
+            r->hdr = *h;
+            r->real = r->vpath + vlen + 1;
+            memcpy(r->vpath, h + 1, vlen);
+            memcpy(r->real, (char *)(h + 1) + vlen, rlen);
+            r->vpath[vlen] = r->real[rlen] = '\0';
+            r->next = ctx->listed;
+            ctx->listed = r;
+            r->mine = nm_real_owner(ctx, r->real, dir) > 0 && (!targets || nm_in_targets(r->vpath, targets)) &&
+                      (h->uid || h->uid_end || nm_module_has(ctx->path, r->vpath, 0, 0) ||
+                       !nm_other_links(r->vpath, h->flags & NM_FLAG_OPAQUE));
+        }
+        if (p->arg1 == ~0U || !p->data_size) return 0;
+        size = nm_next_list_size(p, size);
+    }
+}
+
+/* The walk of an unload stands at a path with a rule for all UIDs: mark it, but not one of another module that has the
+ * path itself, or that this module does not reach through a link. Without such a rule: 0. */
+static noinline int nm_mark_listed(struct nm_walk *ctx, unsigned flags)
+{
+    const char *vpath = nm_vpath(ctx);
+    struct nm_listed *r = ctx->listed;
+    char dir[PATH_MAX];
+    while (r && (r->hdr.uid || r->hdr.uid_end || strcmp(r->vpath, vpath))) r = r->next;
+    if (r && !r->mine)
+        r->mine = nm_real_owner(ctx, r->real, dir) >= 0 ||
+                  (!nm_module_has(dir, vpath, 0, 0) && !nm_in_module(ctx->path, ctx->root_len, flags != 0));
+    return r != NULL;
+}
+
+/* The shortest path first: the driver gives a replaced folder back only when no rule above it hides the stock one. */
+static void nm_queue_listed(struct nm_walk *ctx)
+{
+    for (unsigned int len = 0, more = 1; more; len++) {
+        more = 0;
+        for (struct nm_listed *r = ctx->listed; r; r = r->next) {
+            if (!r->mine || r->hdr.v_len < len) continue;
+            if (r->hdr.v_len > len) { more = 1; continue; }
+            struct nm_args scope = { .target_uid = r->hdr.uid, .target_uid_end = r->hdr.uid_end,
+                                     .deny_start = r->hdr.deny_start, .deny_end = r->hdr.deny_end };
+            int rc = nm_queue_rule(ctx->payload, &scope, 0, NULL, r->vpath, NULL);
+            if (!ctx->error) ctx->error = rc;
+        }
+    }
 }
 
 /* --- module traversal --- */
@@ -918,7 +1055,7 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
             if (errno != ENOENT && errno != ENOTDIR) return -errno;
             /* The target may be a rule still queued in this batch. */
             ctx->retry = 1;
-            ctx->dead += nm_in_module(ctx);
+            ctx->dead += nm_in_module(ctx->path, ctx->root_len, 0);
             return 0;
         }
         type = st.st_mode >> 12;
@@ -1028,6 +1165,11 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
     if (!realpath(mod_path, ctx.path)) rc = -errno;
     else if ((rc = nm_dir_exists(ctx.path)) > 0) {
         ctx.root_len = strlen(ctx.path);
+        if (!is_load) {
+            /* the folder of all modules, or one above it, is no module ("$MODULES/$ID" with an empty ID) */
+            if (nm_path_prefix(NM_MODULES_DIR, sizeof(NM_MODULES_DIR) - 1, ctx.path, ctx.path[1] ? ctx.root_len : 0)) return 0;
+            if ((rc = nm_read_listed(&ctx, targets))) goto out;
+        }
         payload->cmd = is_load ? NM_CMD_ADD_RULE : NM_CMD_DEL_RULE;
         for (int pass = 0; ; pass++) {
             int flush, queue, dup;
@@ -1039,8 +1181,14 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
              * pass the first rules are the ones already added (-EEXIST): one rule per request keeps a refused rule
              * from hiding behind them. */
             ctx.per_rule = pass && !nm_enable_multipage(payload);
-            rc = nm_walk_partitions(&ctx, targets);
-            if (rc) break;
+            rc = nm_walk_partitions(&ctx, targets ? targets : NM_DEFAULT_TARGETS);
+            if (is_load) {
+                if (rc) break;
+            } else {
+                /* what is listed goes also when the walk ended with an error */
+                if (!ctx.error) ctx.error = rc;
+                nm_queue_listed(&ctx);
+            }
             flush = nm_flush_rules(payload);
             queue = ctx.error;
             dup = is_load && (flush == -EEXIST || queue == -EEXIST);
@@ -1065,11 +1213,17 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             set = ctx.set;
         }
     } else if (!rc) rc = -ENOTDIR;
+out:
+    while (ctx.listed) {
+        struct nm_listed *next = ctx.listed->next;
+        free(ctx.listed);
+        ctx.listed = next;
+    }
     return rc;
 }
 
 static int cmd_module_load_or_unload(struct nm_workspace *ws, struct nm_args *args, int is_load) {
-    const char *targets = args->mod_targets ? args->mod_targets : NM_DEFAULT_TARGETS;
+    const char *targets = args->mod_targets;
     int rc = 0;
 
     if (args->mod_refused) {
