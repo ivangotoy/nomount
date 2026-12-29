@@ -455,6 +455,18 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
             await nm.try('unloadExternalModule');
             await nm.try('loadExternalModule');
             if (nm.list() !== `/nm rule add '/system/a' '${A}/a'`) fail(`external snapshot, replaced backing file: ${nm.list()}`);
+
+            // a range comes back with its exclusion: without it the driver refuses it beside the rule of the excluded uid
+            const scoped = [rule('a', `${A}/range`, { uid: 10000, uid_end: 19999, deny_start: 10123, deny_end: 10123 }), rule('a', `${A}/own`, { uid: 10123, uid_end: 10123 }),
+                rule('b', `${A}/most`, { uid: 0, uid_end: 4294967295, deny_start: 10050, deny_end: 10060 })], added = [];
+            nm = hot(scoped);
+            nm.after = (c) => { if (c.startsWith('/nm rule add ')) added.push(c); };
+            await nm.try('unloadExternalModule');
+            if (nm.list()) fail(`external unload, ranges with an exclusion: left ${nm.list()}`);
+            err = await nm.try('loadExternalModule');
+            const wantAdded = [`/nm rule add --uid-range 10000-19999 --uid-excluded 10123-10123 '/system/a' '${A}/range'`, `/nm rule add --uid 10123 '/system/a' '${A}/own'`,
+                `/nm rule add --uid-range 0-4294967295 --uid-excluded 10050-10060 '/system/b' '${A}/most'`];
+            if (err || added.sort().join('\n') !== wantAdded.sort().join('\n')) fail(`external load, ranges with an exclusion: ${added.join('; ')} (${err})`);
         } finally { fs.rmSync(root, { recursive: true, force: true }); }
     }
 
