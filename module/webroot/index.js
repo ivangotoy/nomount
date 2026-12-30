@@ -1100,13 +1100,16 @@ async function getExternalRules(modId) {
 }
 
 async function unloadExternalModule(modId) {
+    // a load that still runs ends once its list is not the saved one any more
+    const before = externalSnapshots.get(modId);
+    if (before) externalSnapshots.set(modId, new Map(before));
     const rules = await getExternalRules(modId);
     if (!rules.length) throw new Error('No active rules found for this module');
-    // by its del command, so a rule is in it once; what an unload that failed half way removed stays in it
-    const saved = externalSnapshots.get(modId) || new Map();
     for (const r of rules) {
         const { errno, stderr } = await exec(ruleDelCmd(r));
         if (errno) throw new Error(stderr || `Failed to remove rule: ${r.virtual}`);
+        // by its del command, so a rule is in it once; what an unload that failed half way removed stays in it
+        const saved = externalSnapshots.get(modId) || new Map();
         externalSnapshots.set(modId, saved.set(ruleDelCmd(r), r));
     }
 }
@@ -1114,12 +1117,18 @@ async function unloadExternalModule(modId) {
 async function loadExternalModule(modId) {
     const rules = externalSnapshots.get(modId);
     if (!rules) throw new Error('No saved rules for this module (reload lost the snapshot)');
+    let error;
     for (const [key, r] of rules) {
         const { errno, stderr } = await exec(`if [ -f ${FILES.disable} ]; then echo 'Safe Mode is on' >&2; false; else ${ruleAddCmd(r)}; fi`);
-        if (errno) throw new Error(stderr || `Failed to add rule: ${r.virtual}`);
-        rules.delete(key);
+        if (errno && /^Safe Mode is on/.test(stderr)) throw new Error(stderr);
+        // a refused rule stays saved and does not keep the others out; the first error is the one to show
+        if (errno) error ||= new Error(stderr || `Failed to add rule: ${r.virtual}`);
+        else rules.delete(key);
+        // an unload meanwhile has put a list of its own there: what it takes out stays out
+        if (externalSnapshots.get(modId) !== rules) break;
     }
-    externalSnapshots.delete(modId);
+    if (!rules.size && externalSnapshots.get(modId) === rules) externalSnapshots.delete(modId);
+    if (error) throw error;
 }
 
 async function loadModule(modId) {
