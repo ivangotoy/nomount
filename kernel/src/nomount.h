@@ -134,6 +134,7 @@ struct nm_rule {
     unsigned int deny_end;
     u16 flags;
     u8 d_type;
+    bool same_name; /* the real file had the name of the virtual one when the rule came */
 };
 
 struct nm_rule_array {
@@ -168,6 +169,7 @@ struct nm_node {
 struct nm_rule_info {
     u16 flags;
     bool backing_child;
+    bool same_name;
     unsigned long v_ino;
     unsigned long key;
     struct path r_path;

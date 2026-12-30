@@ -635,6 +635,84 @@ CASE(real_replaced, "the real file is replaced by a rename: the new text, size a
     expect_int("the old file is still read", sys_read(f, buf, sizeof(buf)), 6);
     sys_close(f);
 }
+/* an editor saves by renaming the file to a backup and writing a new one with the name */
+static void save(const char *path, const char *content)
+{
+    struct file *f = sys_open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    must(IS_ERR(f) ? PTR_ERR(f) : 0);
+    expect_int("written", sys_write(f, content, strlen(content)), strlen(content));
+    sys_close(f);
+}
+static void edited(const char *when, uid_t uid, const char *want) { expect_str(when, cat(uid, "/system/etc/tool"), want); }
+CASE(real_saved_by_editor, "the real file is renamed to a backup and written anew, as vim does: the new file is there, also when the backup goes")
+{
+    struct file *f;
+    char buf[16] = "";
+    tool(0644);
+    f = open_as_uid(2000, "/system/etc/tool", O_RDONLY);
+    must(sys_rename(TOOL, TOOL "~"));
+    edited("while only the backup is there", 2000, "module");
+    save(TOOL, "new text");
+    edited("with the new file", 2000, "new text");
+    edited("another app", 10001, "new text");
+    expect_int("the size", stat_of("/system/etc/tool").size, 8);
+    must(sys_unlink(TOOL "~"));
+    edited("without the backup", 2000, "new text");
+    expect_int("the old file is still read", sys_read(f, buf, sizeof(buf)), 6);
+    sys_close(f);
+    for (int round = 0; round < 3; round++) {
+        must(sys_rename(TOOL, TOOL "~"));
+        save(TOOL, text("round %d", round));
+        edited("saved again", 2000, text("round %d", round));
+    }
+    must(rule_del("/system/etc/tool"));
+    edited("without the rule", 2000, "stock");
+}
+CASE(real_saved_unseen, "the real file is renamed, written anew and the backup deleted before anybody opens it again: the new file is there")
+{
+    tool(0644);
+    must(sys_rename(TOOL, TOOL "~"));
+    save(TOOL, "new text");
+    must(sys_unlink(TOOL "~"));
+    edited("the first open", 2000, "new text");
+    expect_str("the listing", ls(2000, "/system/etc"), "hosts passwd tool");
+}
+CASE(real_renamed_only, "the real file is only renamed: it is still used, one inode and the same open file, until it is deleted")
+{
+    tool(0644);
+    edited("before", 2000, "module");
+    must(sys_rename(TOOL, TOOL ".off"));
+    for (int i = 0; i < 3; i++) edited("renamed", 2000, "module");
+    must(sys_rename(TOOL ".off", TOOL));
+    edited("back again", 2000, "module");
+    must(sys_rename(TOOL, "/data/mod/dir-moved"));
+    save("/data/mod/tool.other", "other");
+    edited("another new file beside it", 2000, "module");
+    must(sys_unlink("/data/mod/dir-moved"));
+    expect_str("deleted", cat(2000, "/system/etc/tool"), "ENOENT");
+    save(TOOL, "made again");
+    edited("made again", 2000, "made again");
+}
+CASE(real_other_name, "a real file whose name is not that of the path: a file with the name of the path beside it is not taken")
+{
+    boot();
+    make_file("/data/mod/real", "module");
+    make_file("/data/mod/hosts", "not this one");
+    must(rule("/system/etc/hosts", "/data/mod/real"));
+    expect_str("the text", cat(2000, "/system/etc/hosts"), "module");
+    must(sys_rename("/data/mod/real", "/data/mod/real~"));
+    expect_str("renamed", cat(2000, "/system/etc/hosts"), "module");
+    save("/data/mod/new", "edited");
+    must(sys_rename("/data/mod/new", "/data/mod/real~"));
+    expect_str("replaced by a rename", cat(2000, "/system/etc/hosts"), "edited");
+}
+CASE(real_new_type, "the real file is renamed and a folder or a link has its name now: the file of the rule stays")
+{
+    tool(0644);
+    must(sys_rename(TOOL, TOOL "~"));
+    make_dir(TOOL, 0755);
+    edited("a folder with the name", 2000, "module");
+}
 static void read_tool(void *out) { *(const char **)out = cat(2000, "/system/etc/tool"); }
 CASE(real_chmod_race, "the real file is made private while another process opens the redirected one")
 {
