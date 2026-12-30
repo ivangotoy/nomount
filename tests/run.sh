@@ -3747,6 +3747,8 @@ fi
 # build step (module-ci.sh build): whatever the build user started is killed after the build,
 # failed or not. setpriv and chown are stubs: the stub records a kill and never runs it (here the
 # test user may well be the build uid, and `kill -9 -1` would end this session).
+# This run may itself be a step of a runner: the build steps below never see that runner's command files.
+for k in ENV PATH OUTPUT STATE STEP_SUMMARY ACTIONS; do unset "GITHUB_$k" "FORGEJO_$k"; done
 if ! command -v bash >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
     skp "module-ci.sh build step (bash/git missing)"
 else
@@ -3841,6 +3843,259 @@ EOF
     check "module-ci.sh build step: an upstream ahead of the dispatched commit is not merged into the build" build_upstream
 fi
 
+# --- the command files of the runner. Before each step forgejo-runner (act/runner/step.go, v13.3.0) makes the files behind
+# GITHUB_ENV, GITHUB_PATH, GITHUB_OUTPUT, GITHUB_STATE and GITHUB_STEP_SUMMARY (FORGEJO_* names the same ones) with mode 0666,
+# always at the same place, and gives all later steps what they say: a build user who can write them runs his code in the
+# Release step, as root and with the token. The build step locks them before the build user starts and looks after his end
+# whether they are still the same.
+# Real: module-ci.sh and the run blocks of module-release.yml. Stand-ins: the runner's folder (0755, the files 0666, reached
+# through a linked /var/run as in the images), chown, and setpriv: one user owns all here, so a build user who keeps to his
+# rights asks for the permission bits of others, and one who got past the lock (sudo in the image, a socket of a
+# service) just writes. A kill is logged and never run; what a process left behind does until then stands in at-kill.sh.
+if have bash && have git && have timeout && have sha256sum; then
+    CF="$W/cmdfiles"; CFK="ENV PATH OUTPUT STATE STEP_SUMMARY"; cf_dir=run/act/workflow
+    mkdir -p "$CF/tpl/tree/.forgejo" "$CF/tpl/bin" "$CF/tpl/var" "$CF/tpl/$cf_dir"
+    ln -s ../run "$CF/tpl/var/run"; chmod 755 "$CF/tpl/run" "$CF/tpl/run/act" "$CF/tpl/$cf_dir"
+    cp "$R/.forgejo/module-ci.sh" "$CF/tpl/tree/.forgejo/"
+    cat > "$CF/tpl/tree/.forgejo/module-ci.conf" <<'EOF'
+build() {
+    : > "$PWD/../started"
+    [ ! -e "$PWD/../hook.sh" ] || . "$PWD/../hook.sh"
+    echo zip > "$OUT/module.zip"
+}
+EOF
+    cat > "$CF/tpl/bin/setpriv" <<'EOF'
+#!/bin/sh
+d=${0%/*}/..
+case " $* " in *" kill "*) echo "$*" >> "$d/kills"; [ ! -e "$d/at-kill.sh" ] || (cd "$d/tree" && sh ../at-kill.sh); exit 0 ;; esac
+tr '\0' '\n' < /proc/$$/environ | sed 's/=.*//' | sort > "$d/names"; ls -l /proc/$$/fd > "$d/fds"
+while [ $# -gt 0 ]; do case $1 in --*) shift ;; *) break ;; esac; done
+exec "$@"
+EOF
+    printf '#!/bin/sh\nexit 0\n' > "$CF/tpl/bin/chown"; chmod 755 "$CF/tpl/bin/setpriv" "$CF/tpl/bin/chown"
+    (cd "$CF/tpl/tree" && git init -q && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm t) > "$CF/git.log" 2>&1
+    cf_base=$(git -C "$CF/tpl/tree" rev-parse HEAD 2>/dev/null)
+
+    cf_file() { case $1 in ENV) echo envs.txt ;; PATH) echo pathcmd.txt ;; OUTPUT) echo outputcmd.txt ;; STATE) echo statecmd.txt ;; *) echo SUMMARY.md ;; esac; }
+    # cf_new <case>: a job at the start of its build step; the step has written a line into each file already
+    cf_new() {
+        c=$CF/$1; cf_act="GITHUB_ACTIONS=true FORGEJO_ACTIONS=true"; cf_key=; cf_val=
+        cp -a "$CF/tpl" "$c"
+        for _k in $CFK; do echo SEEN=1 > "$c/$cf_dir/$(cf_file "$_k")"; chmod 666 "$c/$cf_dir/$(cf_file "$_k")"; done
+    }
+    # cf_run: the build step in $c. $cf_act: what says that this is a runner; the names in $cf_key get the value $cf_val
+    # in place of their file, - for no such variable. Sets cf_rc (124: it hung)
+    cf_run() {
+        if [ -z "$cf_base" ] || [ "$(PATH="$c/bin:$PATH" command -v setpriv)" != "$c/bin/setpriv" ]; then
+            echo "no fixture repo, or the setpriv stub is not first on PATH: not run" > "$c/log"; cf_rc=99; return
+        fi
+        # shellcheck disable=SC2086
+        set -- PATH="$c/bin:$PATH" SERVER_URL=https://forge.invalid REPOSITORY=owner/repo BASE_SHA="$cf_base" $cf_act
+        for _k in $CFK; do
+            _v=$c/var/run/act/workflow/$(cf_file "$_k")
+            case " $cf_key " in *" $_k "*) _v=$cf_val ;; esac
+            [ "$_v" = - ] || set -- "$@" "GITHUB_$_k=$_v" "FORGEJO_$_k=$_v"
+        done
+        cf_rc=0
+        (cd "$c/tree" && env "$@" timeout -k 5 20 bash .forgejo/module-ci.sh build "$c/tree") > "$c/log" 2>&1 < /dev/null || cf_rc=$?
+    }
+    cf_died() { [ "$cf_rc" -ne 0 ] && [ "$cf_rc" -ne 99 ] && [ "$cf_rc" -ne 124 ] && [ "$cf_rc" -ne 137 ]; }
+    cf_built() { [ "$cf_rc" -eq 0 ] && [ -f "$c/tree/.ci-out/module.zip" ] && [ -s "$c/kills" ]; }
+    # cf_say <name> <what went wrong>
+    cf_say() { if [ -z "$2" ]; then ok "module-ci.sh build in a runner: $1"; else bad "module-ci.sh build in a runner: $1:$2"; fi; }
+
+    # the build user finds no file that others or his group may read or write
+    cf_new locked; cf_why=
+    echo 'for f in envs.txt pathcmd.txt outputcmd.txt statecmd.txt SUMMARY.md; do echo "$f $(stat -c %a "$PWD/../run/act/workflow/$f" 2>/dev/null || echo 0)"; done > "$PWD/../modes"' > "$c/hook.sh"
+    cf_run
+    cf_built || cf_why=" rc=$cf_rc $(tail -n 1 "$c/log")"
+    [ "$(wc -l < "$c/modes" 2>/dev/null)" = 5 ] || cf_why="$cf_why modes not seen"
+    while read -r _f _m; do [ $((0$_m & 077)) -eq 0 ] || cf_why="$cf_why $_f=$_m"; done < "$c/modes"
+    cf_say "the build user may neither read nor write a command file" "$cf_why"
+
+    # cf_change <hook|at-kill> <name> <commands on "$f">: each of the five files is changed alone, while the build user runs or by
+    # what he left behind, just before the kill
+    cf_change() {
+        cf_why=
+        for k in $CFK; do
+            cf_new "$1-$(echo "$2" | tr -c 'a-z0-9\n' -)-$k"
+            printf 'f=$PWD/../%s/%s\n%s\n: > "$PWD/../changed"\n' "$cf_dir" "$(cf_file "$k")" "$3" > "$c/$1.sh"
+            cf_run
+            cf_died && [ -s "$c/kills" ] || cf_why="$cf_why GITHUB_$k(rc=$cf_rc$([ -e "$c/changed" ] || echo ', not reached'))"
+        done
+        cf_say "a command file $2 fails the step" "$cf_why"
+    }
+    cf_change hook "with one byte more" 'printf x >> "$f"'
+    cf_change hook "with other text of the same size and time" 't=$(stat -c %y "$f"); echo SEEN=2 > "$f"; touch -d "$t" "$f"'
+    cf_change hook "that was emptied" ': > "$f"'
+    cf_change hook "with another mode" 'chmod 644 "$f"'
+    cf_change hook "that is another file with the same text and mode" 'cp -p "$f" "$f.new"; mv -f "$f.new" "$f"'
+    cf_change hook "that became a link to itself under another name" 'mv "$f" "$f.real"; ln -s "$f.real" "$f"'
+    cf_change hook "that is gone" 'rm -f "$f"'
+    cf_change at-kill "changed by a process left behind, after the build and before the kill," 'echo BASH_ENV=/x >> "$f"'
+
+    # cf_refuse <name> <commands that prepare "$f", the file of $k>: the step fails before the build user starts, and nothing is
+    # done to what a link names ($c/target)
+    cf_refuse() {
+        cf_why=
+        for k in $CFK; do
+            cf_new "refuse-$(echo "$1" | tr -c 'a-z0-9\n' -)-$k"; f=$c/$cf_dir/$(cf_file "$k")
+            echo SEEN=1 > "$c/target"; chmod 644 "$c/target"; _t=$(stat -c '%i %a %s' "$c/target")
+            eval "$2" || cf_why="$cf_why (no fixture)"
+            cf_run
+            cf_died && [ ! -e "$c/started" ] && [ "$(stat -c '%i %a %s' "$c/target")" = "$_t" ] ||
+                cf_why="$cf_why GITHUB_$k(rc=$cf_rc$([ ! -e "$c/started" ] || echo ', the build ran')$([ "$(stat -c '%i %a %s' "$c/target")" = "$_t" ] || echo ', target changed'))"
+        done
+        cf_say "$1 is refused before the build user starts" "$cf_why"
+    }
+    cf_refuse "a command file that is a link" 'rm "$f"; ln -s "$c/target" "$f"'
+    cf_refuse "a command file that is a link to nothing" 'rm "$f"; ln -s "$c/none" "$f"'
+    cf_refuse "a folder in place of a command file" 'rm "$f"; mkdir "$f"'
+    cf_refuse "a pipe in place of a command file" 'rm "$f"; mkfifo "$f"'
+    # a file of somebody else: without root only one that is there already
+    if [ "$(stat -c %u /etc/passwd)" != "$(id -u)" ]; then cf_other='cf_key=$k; cf_val=/etc/passwd'; else cf_other='chown 1000 "$f"'; fi
+    cf_refuse "a command file of another user" "$cf_other"
+    for m in 777 775 1777; do
+        cf_refuse "a command file in a folder of mode $m" "cf_key=\$k; cf_val=\$c/open/file; mkdir \"\$c/open\" && mv \"\$f\" \"\$c/open/file\" && chmod $m \"\$c/open\""
+    done
+
+    # cf_missing <name> <value>: GITHUB_ENV or GITHUB_PATH without a file, where one of the two names says that this is a runner
+    cf_missing() {
+        cf_why=
+        for a in GITHUB_ACTIONS FORGEJO_ACTIONS; do for k in ENV PATH; do
+            cf_new "missing-$(echo "$1" | tr -c 'a-z0-9\n' -)-$a-$k"; cf_act="$a=true"; cf_key=$k; cf_val=$2
+            cf_run
+            cf_died && [ ! -e "$c/started" ] || cf_why="$cf_why GITHUB_$k with $a=true(rc=$cf_rc$([ ! -e "$c/started" ] || echo ', the build ran'))"
+        done; done
+        cf_say "GITHUB_ENV or GITHUB_PATH $1 is refused before the build user starts" "$cf_why"
+    }
+    cf_missing "not set" -
+    cf_missing "empty" ""
+    cf_missing "naming a file that is not there" "$CF/none"
+
+    # what stays. The runner reads the files after the step: what the step wrote before the build is still in them
+    cf_kept() {
+        cf_built || cf_why="$cf_why $1: rc=$cf_rc $(tail -n 1 "$c/log")"
+        for k in $CFK; do
+            f=$c/$cf_dir/$(cf_file "$k")
+            [ -f "$f" ] && [ ! -L "$f" ] && [ "$(cat "$f")" = SEEN=1 ] || cf_why="$cf_why $1: GITHUB_$k lost its text"
+        done
+    }
+    cf_why=; cf_new good; cf_run; cf_kept "folder 755"
+    cf_run; cf_kept "the same files a second time"
+    cf_new good-700; chmod 700 "$c/$cf_dir"; cf_run; cf_kept "folder 700"
+    cf_new good-600; chmod 600 "$c/$cf_dir"/*; cf_run; cf_kept "files 600, as a build that was cut off leaves them"
+    cf_new good-empty; for k in $CFK; do : > "$c/$cf_dir/$(cf_file "$k")"; done; cf_run
+    cf_built && [ -z "$(cat "$c/$cf_dir"/*)" ] || cf_why="$cf_why empty files: rc=$cf_rc"
+    cf_say "builds with the files as the runner makes them, their text stays" "$cf_why"
+
+    cf_why=
+    for a in "" "GITHUB_ACTIONS= FORGEJO_ACTIONS=" "GITHUB_ACTIONS=false FORGEJO_ACTIONS=false"; do for v in - ""; do
+        cf_new "local-$(echo "$a$v" | tr -c 'a-zA-Z\n' -)"; cf_act=$a; cf_key=$CFK; cf_val=$v; cf_run
+        cf_built || cf_why="$cf_why '$a' '$v': rc=$cf_rc $(tail -n 1 "$c/log")"
+    done; done
+    if [ -z "$cf_why" ]; then ok "module-ci.sh build outside of a runner: works without command files"
+    else bad "module-ci.sh build outside of a runner without command files:$cf_why"; fi
+
+    cf_why=
+    for h in 'true' 'echo X=1 >> "$PWD/../run/act/workflow/envs.txt"'; do
+        cf_new "failed-$(echo "$h" | cksum | tr -d ' ')"; printf '%s\necho "stub build failed" >&2; return 1\n' "$h" > "$c/hook.sh"; cf_run
+        cf_died && [ -s "$c/kills" ] && grep -q '^stub build failed$' "$c/log" && grep -q '^ERROR: ' "$c/log" || cf_why="$cf_why after '$h': rc=$cf_rc"
+    done
+    cf_say "a failed build fails the step and the build user is killed, also when a command file changed with it" "$cf_why"
+
+    # what setpriv is started with is what the build user gets: the same names in and outside of a runner, no open command file
+    cf_why=
+    for a in "GITHUB_ACTIONS=true FORGEJO_ACTIONS=true" ""; do
+        cf_new "env-${a:+runner}"; cf_act=$a; [ -n "$a" ] || { cf_key=$CFK; cf_val=-; }
+        echo 'echo "$HOME $OUT" > "$PWD/../values"' > "$c/hook.sh"
+        cf_run
+        cf_built && [ "$(grep -vxE 'PWD|OLDPWD|SHLVL|_' "$c/names" | tr '\n' ' ')" = "BASE_SHA HOME LANG OUT PATH REPOSITORY SERVER_URL " ] &&
+            [ "$(cat "$c/values")" = "$c/tree/.ci-home $c/tree/.ci-out" ] && ! grep -q '/act/workflow/' "$c/fds" ||
+            cf_why="$cf_why '$a': rc=$cf_rc, $(cat "$c/names" "$c/values" 2>&1 | tr '\n' ' ')$(grep '/act/workflow/' "$c/fds" 2>&1)"
+    done
+    cf_say "the build user gets the seven variables made for him, none of the runner and no open command file" "$cf_why"
+
+    # the job as the runner runs it: the run blocks of the workflow in order, the command files made new before each step (0666),
+    # read after it and given to the later steps; a step that fails ends the job. The forge is a local bare repo, curl
+    # hands out module-ci.sh and nothing else, so the release ends at the zip, which is none; the token is made up.
+    if have python3; then
+        cat > "$CF/runner.py" <<'PY'
+import os, re, subprocess, sys
+wf, c, tools, sha, token = sys.argv[1:]
+act, job = c + "/var/run/act/workflow", c + "/job"
+known = {"github.server_url": "file://" + c + "/forge", "github.repository": "owner/repo", "github.sha": sha,
+         "github.run_number": "7", "secrets.MODULE_RELEASE_TOKEN": token}
+fill = lambda t: re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda m: known[m.group(1)], t)
+steps, part = [], None
+for l in open(wf).read().split("\n"):
+    if re.match(r"      - name: ", l):
+        steps.append({"name": l[14:], "env": {}, "run": []}); part = None
+    elif steps and re.match(r" {0,8}\S", l):
+        part = l.strip() if l.strip() in ("env:", "run: |") else None
+    elif part == "env:" and re.match(r"          [A-Z_]+: ", l):
+        k, v = l.strip().split(": ", 1); steps[-1]["env"][k] = v
+    elif part == "run: |":
+        steps[-1]["run"].append(l[10:])
+shared, paths = {}, []
+for n, s in enumerate(s for s in steps if s["run"]):
+    env = dict(os.environ, HOME=c + "/home", TMPDIR=c, GITHUB_ACTIONS="true", FORGEJO_ACTIONS="true")
+    env.update(shared); env.update({k: fill(v) for k, v in s["env"].items()})
+    env["PATH"] = ":".join(paths + [tools, env["PATH"]])
+    files = {}
+    for k, f in (("ENV", "envs.txt"), ("PATH", "pathcmd.txt"), ("OUTPUT", "outputcmd.txt"), ("STATE", "statecmd.txt"), ("STEP_SUMMARY", "SUMMARY.md")):
+        f = files[k] = act + "/" + f
+        if os.path.lexists(f): os.remove(f)
+        open(f, "w").close(); os.chmod(f, 0o666)
+        env["GITHUB_" + k] = env["FORGEJO_" + k] = f
+    script = "%s/%d" % (act, n)
+    with open(script, "w") as f: f.write(fill("\n".join(s["run"])))
+    p = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", script], cwd=job, env=env, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+    print(p.stdout + "step %s: exit %d" % (s["name"].split(" ")[0], p.returncode), flush=True)
+    for l in open(files["ENV"]).read().split("\n"):
+        if "=" in l: k, v = l.split("=", 1); shared[k] = v
+    paths = [l for l in open(files["PATH"]).read().split("\n") if l] + paths
+    if p.returncode: break
+PY
+        # cf_job <case> <what the build user does>: his code takes the token to $c/loot as soon as it sees it
+        cf_job() {
+            cf_new "$1"; mkdir -p "$c/job" "$c/home" "$c/forge/owner" "$c/seed/kernel/src" "$c/evil"
+            printf '#!/bin/sh\no=; p=; for a; do [ "$p" = -o ] && o=$a; p=$a; done\ncase $a in */.forgejo/module-ci.sh) cp "%s" "$o" ;; *) exit 22 ;; esac\n' "$R/.forgejo/module-ci.sh" > "$c/bin/curl"
+            printf '[ -z "${RELEASE_TOKEN:-}" ] || echo "$RELEASE_TOKEN" > "%s/loot"\n' "$c" > "$c/evil/start"
+            { echo "#!$(command -v bash)"; cat "$c/evil/start"; printf 'exec "%s" "$@"\n' "$(command -v bash)"; } > "$c/evil/bash"
+            chmod 755 "$c/bin/curl" "$c/evil/bash"
+            cp -r "$R/.forgejo" "$c/seed/"; echo x > "$c/seed/kernel/src/f"
+            printf 'to() { [ $((0$(stat -c %%a "%s/$1") & 2)) -eq 0 ] || echo "$2" >> "%s/$1"; }\nbuild() { : > "%s/started"; %s; echo zip > "$OUT/module.zip"; }\n' \
+                "$c/$cf_dir" "$c/$cf_dir" "$c" "$2" > "$c/seed/.forgejo/module-ci.conf"
+            (cd "$c/seed" && git init -q -b main && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm t &&
+                git clone -q --bare . "$c/forge/owner/repo.git") > "$c/git.log" 2>&1
+            (unset BASH_ENV MCI_ENV_CLEAN; GIT_ALLOW_PROTOCOL=file python3 -I "$CF/runner.py" "$R/.forgejo/workflows/module-release.yml" "$c" "$c/bin" \
+                "$(git -C "$c/seed" rev-parse HEAD)" "$(printf 'made-%s' up)") > "$c/log" 2>&1
+            cf_why=
+            [ -e "$c/started" ] || cf_why=" the build was not reached: $(tail -n 1 "$c/log")"
+        }
+        cf_released() { grep -q '^==> release run 7 of owner/repo' "$c/log"; }
+        for k in "ENV|to envs.txt BASH_ENV=@/evil/start|a start file for bash in GITHUB_ENV" "PATH|to pathcmd.txt @/evil|a folder with his own bash in GITHUB_PATH"; do
+            _h=${k#*|}; _h=${_h%|*}
+            cf_job "job-${k%%|*}" "$(echo "$_h" | sed "s|@|$CF/job-${k%%|*}|")"
+            [ ! -e "$c/loot" ] || cf_why="$cf_why the build user's code got the token"
+            # the lock held and the release ran, or the build step failed and it did not
+            cf_released || { grep -q '^step Build: exit [1-9]' "$c/log" && ! grep -q '^step Release' "$c/log"; } || cf_why="$cf_why $(tail -n 1 "$c/log")"
+            if [ -z "$cf_why" ]; then ok "module-release.yml: ${k##*|} does not reach the Release step"
+            else bad "module-release.yml: ${k##*|} and the Release step:$cf_why"; fi
+        done
+        cf_job job-good true
+        cf_released && grep -q '^step Build: exit 0' "$c/log" || cf_why="$cf_why $(tail -n 1 "$c/log")"
+        if [ -z "$cf_why" ]; then ok "module-release.yml: after a good build in a runner the Release step starts with its token"
+        else bad "module-release.yml: good build in a runner:$cf_why"; fi
+    else
+        skp "module-release.yml with the command files of the runner (python3 missing)"
+    fi
+else
+    skp "module-ci.sh build in a runner (bash/git/timeout/sha256sum missing)"
+fi
+
 # --- release mode end to end against an offline fake forge: the versionCode it ships must exceed the one main's
 # update.json and the published releases already offer. The forge repo is a local bare repo (file://), the
 # API is a curl stub that logs every call and its argv; nothing leaves the test dir.
@@ -3916,6 +4171,12 @@ EOF
     rel_vc normal ""
     [ "$rv_rc" -eq 0 ] && [ "$rv_shipped" = 105 ] && [ "$rv_token" = clean ] && ok "module-ci.sh release: versionCode = built + offset when nothing newer is published" ||
         { bad "release normal (rc=$rv_rc shipped=$rv_shipped token=$rv_token)"; tail -n 3 "$RV/normal/out"; }
+    # the Release step in a runner: the command files are there, new and 0666; it neither needs them nor writes to them
+    mkdir "$RV/act"; for k in ENV PATH; do : > "$RV/act/$k"; chmod 666 "$RV/act/$k"; done
+    rel_vc runner "" GITHUB_ACTIONS=true FORGEJO_ACTIONS=true GITHUB_ENV="$RV/act/ENV" FORGEJO_ENV="$RV/act/ENV" GITHUB_PATH="$RV/act/PATH" FORGEJO_PATH="$RV/act/PATH"
+    [ "$rv_rc" -eq 0 ] && [ "$rv_shipped" = 105 ] && [ "$rv_token" = clean ] && [ -f "$RV/act/ENV" ] && [ -f "$RV/act/PATH" ] && [ -z "$(cat "$RV/act/ENV" "$RV/act/PATH")" ] &&
+        ok "module-ci.sh release: releases in a runner as outside of one, nothing in the command files" ||
+        { bad "release in a runner (rc=$rv_rc shipped=$rv_shipped token=$rv_token)"; tail -n 3 "$RV/runner/out"; }
     rel_vc seeded '{"version": "v1.0-ci6", "versionCode": 105}'
     [ "$rv_rc" -eq 0 ] && [ "$rv_shipped" = 106 ] && [ "$rv_token" = clean ] && ok "module-ci.sh release: main's update.json already at built + offset -> one more" ||
         { bad "release seeded update.json (rc=$rv_rc shipped=$rv_shipped)"; tail -n 3 "$RV/seeded/out"; }

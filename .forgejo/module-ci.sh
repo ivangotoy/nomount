@@ -63,6 +63,8 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 # under pipefail on a key with many lines: status 141, no error line)
 prop_get() { sed -n "s/^$1=//p" "$2" | sed -n 1p | tr -d '\r'; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
+# device, inode, type and mode, owner, size and sha256 of a regular file that is no link
+file_state() { [ -f "$1" ] && [ ! -L "$1" ] && stat -c '%d %i %f %u:%g %s' "$1" && sha "$1"; }
 sedq() { printf '%s' "$1" | sed 's/[\\|&]/\\&/g'; }  # text for the replacement of a s|...|...| command
 jget() { python3 -I -c 'import json,sys;d=json.load(sys.stdin)
 for k in sys.argv[1].split("."): d=d[int(k)] if k.isdigit() else d[k]
@@ -88,6 +90,24 @@ if [ "$MODE" = build ]; then
     printf '.ci-out/\n.ci-home/\n' >> .git/info/exclude
     DESC=""
     mkdir -p "$WORK/.ci-home"
+    # The runner makes these files with mode 0666 and gives every later step what they say, the Release step with
+    # its token too (FORGEJO_* names the same files): closed to the build user, and compared after his end
+    CMD_FILES=() CMD_STATES=()
+    for k in ENV PATH OUTPUT STATE STEP_SUMMARY; do
+        k="GITHUB_$k"; f="${!k:-}"
+        if [ -z "$f" ]; then
+            case "$k:${GITHUB_ACTIONS:-}:${FORGEJO_ACTIONS:-}" in
+                GITHUB_ENV:*true*|GITHUB_PATH:*true*) die "$k is not set in a runner" ;;
+            esac
+            continue
+        fi
+        [ -f "$f" ] && [ ! -L "$f" ] && [ -O "$f" ] || die "$k: $f is not a regular file of the user of this step"
+        d="$(dirname "$f")"
+        [ -O "$d" ] && [ $((0$(stat -L -c %a "$d") & 022)) -eq 0 ] || die "$k: others can write to $d"
+        chmod 0600 "$f"
+        s="$(file_state "$f")" || die "$k: $f is unreadable"
+        CMD_FILES+=("$f"); CMD_STATES+=("$s")
+    done
     chown -R "$BUILD_UID:$BUILD_UID" "$WORK" "$OUT"
     log "building $BASE_SHA as uid $BUILD_UID"
     # The build user gets exactly the variables below (no cache dir that outlives the run, no secrets):
@@ -109,6 +129,9 @@ if [ "$MODE" = build ]; then
     # nothing the build user started outlives the build, whether it failed or not
     setpriv --reuid="$BUILD_UID" --regid="$BUILD_UID" --clear-groups kill -9 -1 2>/dev/null || true
     [ "${build_rc:-0}" = 0 ] || die "build failed"
+    for i in "${!CMD_FILES[@]}"; do
+        [ "$(file_state "${CMD_FILES[i]}")" = "${CMD_STATES[i]}" ] || die "${CMD_FILES[i]} was changed during the build"
+    done
     # OUT belonged to the build user until the kill above: a link left in it would turn the read
     # and the write below into root's read or write of any file (a hard link as well). Only a real
     # directory and, for each name, nothing or a regular file with one link are used.
