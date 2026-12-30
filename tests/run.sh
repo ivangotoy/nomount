@@ -2277,6 +2277,10 @@ EOF
         done
     done
     rt_end "nm rule list: a rule with a line break in a name is one line, whatever kind of rule it is"
+    printf '%s\n' '0 0 0 0 0 /etc/a~b~ /data/~~c' '4 0 0 0 0 /etc/~ -' | rt_rules; rt_list rule list
+    [ "$(sed '1d;$d' "$RT/text")" = '/etc/a\u000ab\u000a -> /data/\u000a\u000ac
+/etc/\u000a (whiteout)' ] || rt_bad=" $(cat "$RT/text")"
+    rt_end "nm rule list: a line break in a name is written as \\u000a, as README.md says"
     # a name across the end of nm's output buffer of 4096 bytes: the line break is the last byte in it, the first one behind it ...
     for t in 4094 4095 4096 4097 4098; do
         # in front of it stand "/etc/plain -> /data/plain" (26 bytes with its end), whole lines "/v<n> -> /r" (n + 9) and "/etc/a"
@@ -2403,6 +2407,23 @@ EOF
         rt_end "hot install of another module: a name with an empty line in it, made by an app, sets no rule$rt_in"
         at='the module with the link'; rt_new; rt_evil "$RTL"; rt_load one link two; rt_before; rt_install link; rt_none link; rt_kept one two
         rt_end "hot install of the module that links to the folder of an app: a name with a line break in it sets no rule$rt_in"
+        # a rule made by hand has nothing to do with the names of the app
+        at='rules made by hand'; rt_new; for t in "a${RTL}b" "a$RTL${RTL}b" "a$RTL"; do rt_file "$RP/$t" x; done
+        for t in hand gone dir/f; do rt_file "$RM/one/etc/nmrt-$t" one; done; : > "$RM/one/etc/nmrt-dir/.replace"; rt_file "$RT/hand.d/g" hand; rt_load link one two
+        rt_nm rule add /etc/nmrt-hand "$RT/hand.d/g"; rt_nm rule add --whiteout /etc/nmrt-gone; rt_nm rule add --opaque /etc/nmrt-dir "$RT/hand.d"; rt_before
+        [ "$(grep -cxF -e "0 0 0 0 0 /etc/nmrt-hand $RT/hand.d/g" -e '4 0 0 0 0 /etc/nmrt-gone -' -e "8 0 0 0 0 /etc/nmrt-dir $RT/hand.d" "$RT/before")" -eq 3 ] || rt_bad=" [$at: they are not there]"
+        rt_install one; rt_sorted "$RT/state" > "$RT/after"; cmp -s "$RT/before" "$RT/after" || rt_bad="$rt_bad [$at: $(rt_short "$(diff "$RT/before" "$RT/after")")]"
+        rt_end "hot install of another module while an app has names with a line break: the rules made by hand are as before$rt_in"
+        # the module's file is in a folder that the system does not have
+        export NM_FAKE_FOLDERS=1
+        for at in 'folder stays' 'folder goes'; do
+            rt_new; rt_file "$RM/one/etc/nmrt-new/sub/f" one; rt_load link one two; rt_before
+            : > "$RT/out"; rt_nm rule list
+            [ "$(grep -cxF -e '/etc/nmrt-new (virtual dir)' -e '/etc/nmrt-new/sub (virtual dir)' "$RT/out")" -eq 2 ] || rt_bad="$rt_bad [$at: the driver lists no virtual folder]"
+            rt_update one; [ "$at" = 'folder stays' ] || rm -r "$RT/update/one/etc/nmrt-new"; rt_install one; rt_none one; rt_kept one two
+        done
+        unset NM_FAKE_FOLDERS
+        rt_end "hot install: a folder that the driver made for the files of the module gets no rule$rt_in"
         # files that come and go while the install runs, between the old rules and the new ones; the module's own script does it here
         at='names that come'; rt_new; rt_load link one two; rt_before; rt_update link
         printf 'cd "%s" || exit\nn="\n\n"\nmkdir -p "r$n/system/bin/nmrt -> $PWD" "w$n/system/etc"; : > "r$n/system/bin/nmrt -> $PWD/payload"; : > "w$n/system/etc/nmrt-hidden (whiteout)"\n' "$RP" > "$RT/update/link/hot.sh"

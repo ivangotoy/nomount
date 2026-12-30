@@ -4,7 +4,7 @@
  *   d_weak_revalidate  complete_walk(), never in RCU mode: open("/proc/self/fd/N"), "." and ".."; the entry only
  *   d_revalidate       lookup_fast() in RCU mode: nothing, but it is inside rcu_read_lock(), and nothing may sleep;
  *                      ovl_revalidate_real(): the entry only up to 6.12, from 6.14 on the folder too and a copy of the name
- * A call stops at each of its steps in turn, and the other side does everything there. The names that change are of one length.
+ * A call stops at each of its steps in turn, and the other side does everything there.
  */
 #include <sys/wait.h>
 #include <unistd.h>
@@ -18,6 +18,12 @@
 static int step_at;                 /* the call of another task stops at this step from now on; 0: nowhere */
 static int locks_taken, refs_taken; /* by the driver */
 static void step(void) { if (step_at && flow != &main_flow && !--step_at) hand_over(flow->resumer); }
+/* lockref_get(), lockref_get_not_zero() (lib/lockref.c): a reference is taken without the d_lock only as long as nobody has it */
+static struct dentry *lockref(struct dentry *d)
+{
+    if (d && d->d_lock.lock.owner) { spin_lock(&d->d_lock); spin_unlock(&d->d_lock); }
+    return d;
+}
 
 #pragma push_macro("READ_ONCE")
 #pragma push_macro("d_inode")
@@ -39,13 +45,15 @@ static void step(void) { if (step_at && flow != &main_flow && !--step_at) hand_o
 #define rcu_read_unlock() (current->rcu_depth--, step())
 #define spin_lock(l) (locks_taken++, (void)lock_take(&(l)->lock, (l)->lock.name, false, false, __func__), (void)current->spins++, step())
 #define spin_unlock(l) (current->spins--, lock_give(&(l)->lock, false, __func__), step())
-#define dget(d) (refs_taken++, dget(d))
-#define dget_parent(d) ({ struct dentry *held_ = (refs_taken++, dget_parent(d)); step(); held_; })
+#define dget(d) (refs_taken++, dget(lockref(d)))
+#define dget_parent(d) ({ struct dentry *of_ = (d), *held_ = (refs_taken++, lockref(of_->d_parent), dget_parent(of_)); step(); held_; })
 #define path_get(p) (refs_taken++, path_get(p))
 #define dput(d) (dput(d), step())
 #define igrab(i) (refs_taken++, igrab(i))
 #define ihold(i) (refs_taken++, ihold(i))
 #define iput(i) (iput(i), step())
+/* the task can lose the processor when it has the address and has not read there yet */
+#define memcpy(to, from, size) ({ void *to_ = (to); const void *from_ = (from); size_t size_ = (size); step(); (memcpy)(to_, from_, size_); })
 #if FROM(6, 16)
 #undef lookup_one_unlocked
 #define lookup_one_unlocked(ns, q, dir) ({ const struct qstr *q_ = (q); struct dentry *in_ = (dir); (void)(ns); step(); lookup_one(q_->name, in_, q_->len); })
@@ -61,6 +69,7 @@ static void step(void) { if (step_at && flow != &main_flow && !--step_at) hand_o
 #undef igrab
 #undef ihold
 #undef iput
+#undef memcpy
 #pragma pop_macro("READ_ONCE")
 #pragma pop_macro("d_inode")
 #pragma pop_macro("d_backing_inode")
@@ -141,15 +150,16 @@ static const char *again(uid_t uid, struct file *f)
 }
 
 /* ---- one call, stopped at each step of it: every step is a process with a system of its own ---- */
-enum call { WEAK, REF, RCU };
+enum call { WEAK, REF, RCU, WEAK_ONCE }; /* WEAK_ONCE: d_weak_revalidate alone, without the second try after ESTALE */
 static struct file *held; /* the file or folder whose entry is asked */
+static int said;          /* the answer to the last call but WEAK */
 static void do_call(void *call)
 {
     struct dentry *d = held->f_path.dentry;
     if (*(enum call *)call == WEAK) {
         struct file *f = sys_reopen(held);
         if (!IS_ERR(f)) sys_close(f);
-    } else ask(d, *(enum call *)call == RCU ? LOOKUP_RCU : 0);
+    } else said = *(enum call *)call == WEAK_ONCE ? ask_weak(d, LOOKUP_FOLLOW) : ask(d, *(enum call *)call == RCU ? LOOKUP_RCU : 0);
 }
 struct race { void (*before)(void), (*meanwhile)(void), (*after)(void); };
 static void at_every_step(struct race r, enum call call)
@@ -195,6 +205,7 @@ static void app_renames(const char *from, const char *to)
     must(sys_rename(from, to));
     current = was;
 }
+static const char *old_name = "f", *new_name = "g"; /* in /box/b/dir and in /box/b */
 static void file_in_folder(void)
 {
     boot();
@@ -207,7 +218,7 @@ static void file_in_folder(void)
     must(rule("/box/a/f", "/data/mod/f"));
     must(uid_exclude(APP));
     held = opened(APP, "/box/a/f", O_RDONLY);
-    app_renames("/box/a/f", "/box/b/dir/f");
+    app_renames("/box/a/f", text("/box/b/dir/%s", old_name));
 }
 static void file_moves_in_cache(void) { app_renames("/box/b/dir/f", "/box/b/g"); }
 static void file_moves(void)
@@ -218,7 +229,7 @@ static void file_moves(void)
 }
 static void folder_goes(void)
 {
-    app_renames("/box/b/dir/f", "/box/b/g");
+    app_renames(text("/box/b/dir/%s", old_name), text("/box/b/%s", new_name));
     must(sys_rmdir("/box/b/dir"));
     drop_caches();
     settle();
@@ -226,8 +237,8 @@ static void folder_goes(void)
 static void file_moved(void)
 {
     expect_str("the open file", again(APP, held), "own");
-    expect_str("its path", file_path(held), "/box/b/g");
-    expect_str("the new name", cat(APP, "/box/b/g"), "own");
+    expect_str("its path", file_path(held), text("/box/b/%s", new_name));
+    expect_str("the new name", cat(APP, text("/box/b/%s", new_name)), "own");
     expect_str("the rule", cat(OTHER, "/box/a/f"), "module");
 }
 static const struct race moved_away = { file_in_folder, folder_goes, file_moved },
@@ -250,6 +261,8 @@ static void exchanged(void)
     expect_str("the other file", cat(APP, "/box/b/dir/f"), "two");
 }
 static const struct race exchange = { beside_another, both_exchanged, exchanged };
+static void said_valid(void) { expect_int("the answer (1: valid)", said, 1); }
+static const struct race moved_valid = { file_in_folder, file_moves_in_cache, said_valid }, exchanged_valid = { beside_another, both_exchanged, said_valid };
 
 /* ---- a folder of a module is made again while a program stands in its subfolder: d_splice_alias() moves the entry of the
  * subfolder, so its old folder and the memory of its old name go ---- */
@@ -326,6 +339,39 @@ CASE(overlay_folder_unused, "overlayfs asks for the entry of a layer while the f
 CASE(overlay_subfolder_moves, "overlayfs asks for the subfolder of a module's folder that is made again") { made_again_on(FS_F2FS, 0, REF); }
 CASE(overlay_subfolder_moves_casefold, "overlayfs asks for the subfolder of a module's folder that is made again, its files on a filesystem with case folding") { made_again_on(FS_F2FS, CASEFOLD, REF); }
 CASE(overlay_name_goes, "overlayfs asks for a subfolder: the memory of its name goes while the name is looked up in the module's folder") { name_is_looked_up(REF); }
+CASE(other_length, "the file gets a longer or a shorter name during the call and its old folder is removed")
+{
+    static const char *const names[] = { "f", "a_name_that_is_too_long_to_be_kept_in_the_entry_itself" };
+    for (int i = 0; i < 2; i++) {
+        old_name = names[i];
+        new_name = names[!i];
+        for (enum call c = WEAK; c <= REF; c++) at_every_step(moved_away, c);
+    }
+}
+CASE(still_valid, "the file moves, or changes places with another one, during the call: d_revalidate and d_weak_revalidate say that its entry is valid")
+{
+    static const enum call calls[] = { WEAK_ONCE, REF };
+    for (int i = 0; i < 2; i++) { at_every_step(moved_valid, calls[i]); at_every_step(exchanged_valid, calls[i]); }
+}
+static void read_rule(void *arg) { cat(OTHER, "/system/etc/x"); done(0); }
+CASE(backing_name_goes, "the module's file gets another name while its old one is looked up in the module's folder")
+{
+    struct flow *f;
+    struct path real;
+    boot();
+    mount_fs(FS_FUSE, "/mod", 0);
+    make_file("/mod/other", "module");
+    must(rule("/system/etc/x", "/mod/other"));
+    must(kern_path("/mod/other", 0, &real));
+    d_inode(real.dentry)->i_nlink = 0; /* FUSE takes the number from its server; the driver looks for another file of that name */
+    f = start_until("lookup_one_len", OTHER, read_rule, NULL);
+    must(sys_rename("/mod/other", "/mod/newer"));
+    settle();
+    finish(f);
+    d_inode(real.dentry)->i_nlink = 1;
+    path_put(&real);
+    expect_str("the file of the rule", cat(OTHER, "/system/etc/x"), "module");
+}
 
 /* ---- what stays ---- */
 CASE(rcu_folder_goes, "a path walk in RCU mode asks for the entry while the file moves away and its old folder is removed: nothing sleeps, nothing freed is read") { at_every_step(moved_away, RCU); }

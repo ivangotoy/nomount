@@ -38,6 +38,8 @@
  *     as the driver's (nm_list_rules() copies them, d_path() escapes nothing).
  *   NM_FAKE_DPATH=1: an add keeps the real path as the driver lists it, by d_path(): the links in it are resolved, a link at
  *     its end is the file itself (an opaque rule follows that one too); -ENOENT when there is no such file
+ *   NM_FAKE_FOLDERS=1 (with NM_FAKE_STATE): the list also has the folders above a rule that are neither there nor have a rule, with
+ *     the flag 2, as the driver makes them for a rule and takes them away with the last one (nm_generate_virtual_topology())
  *   NM_FAKE_NESTED=1 (with NM_FAKE_STATE): a del of a replaced folder below one that a rule for all uids replaces or
  *     hides answers -ENOENT, as the driver does when the inner folder has a stock one (tests/driver/rule_list.c)
  *   NM_FAKE_CLEAR_SLOW=1 (with NM_FAKE_STATE): a clear of the rules takes effect when <dir>/go is there, else after
@@ -186,6 +188,37 @@ static int folder_covered(const char *path, size_t len)
     }
     if (in) fclose(in);
     return replaced && above;
+}
+
+/* the kept rules and behind them the folders that the driver makes for them */
+static const char *with_folders(const char *rules)
+{
+    static char has[4096][512];
+    const char *listed = state_file("listed");
+    char line[1200], *s;
+    struct stat st;
+    int n = 0, own, k;
+    FILE *in = fopen(rules, "r"), *out = fopen(listed, "w");
+    if (!out) exit(99);
+    for (; in && n < 2048 && fgets(line, sizeof(line), in); n++) {
+        fputs(line, out);
+        sscanf(line, "%*u %*u %*u %*u %*u %511[^\n]", has[n]);
+        for (s = has[n]; (s = strchr(s, ' ')) && !strchr("/-", s[1]); s++);
+        if (s) *s = 0;
+    }
+    own = n;
+    for (int i = 0; i < own; i++) {
+        strcpy(line, has[i]);
+        while ((s = strrchr(line, '/')) > line) {
+            *s = 0;
+            for (k = 0; k < n && strcmp(has[k], line); k++);
+            if (k < n || n == 4096 || !lstat(line, &st)) continue;
+            fprintf(out, "2 0 0 0 0 %s -\n", strcpy(has[n++], line));
+        }
+    }
+    if (in) fclose(in);
+    fclose(out);
+    return listed;
 }
 
 /* the second fields of a state file, joined by spaces */
@@ -417,6 +450,7 @@ long nm_test_syscall(long nr, ...)
         break;
     case 9: { /* NM_CMD_GET_LIST: rule k is line k of NM_FAKE_RULE_FILE, else /v<k> -> /r<k> */
         const char *rule_file = getenv("NM_FAKE_STATE") ? state_file("rules") : getenv("NM_FAKE_RULE_FILE");
+        if (getenv("NM_FAKE_STATE") && getenv("NM_FAKE_FOLDERS")) rule_file = with_folders(rule_file);
         FILE *rf = rule_file ? fopen(rule_file, "r") : NULL;
         unsigned int total = rf ? ~0U : env_uint("NM_FAKE_RULES", 0), k = p->arg1, idx = 0;
         char line[1024];
