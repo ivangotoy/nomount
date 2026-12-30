@@ -1756,6 +1756,58 @@ static const struct dentry_operations nm_dops = {
     .d_delete = nm_d_delete,
 };
 
+static bool nm_prepend(char *buf, char **at, const char *s, size_t len)
+{
+    if ((size_t)(*at - buf) < len) return false;
+    *at -= len;
+    memcpy(*at, s, len);
+    return true;
+}
+
+/* the path of a dropped dentry for /proc, from the names up to a folder of the rules; "(deleted)" only when the file is */
+static char *nm_dname(struct dentry *dentry, char *buf, int len)
+{
+    struct inode *inode = d_inode(dentry);
+    struct nm_inode_info *info;
+    struct nm_node *node = NULL;
+    struct dentry *d, *parent;
+    char *at = buf + len;
+    bool fits, gone;
+
+    rcu_read_lock();
+    info = inode && nm_inode_is_virtual(inode) ? rcu_dereference(inode->i_private) : NULL;
+    gone = !inode || (info ? info->r_path.dentry && nm_backing_gone(info->r_path.dentry) : !inode->i_nlink);
+    fits = len > 0 && nm_prepend(buf, &at, "", 1) && (!gone || nm_prepend(buf, &at, " (deleted)", 10));
+    for (d = dentry; fits && !node && !IS_ROOT(d); d = parent) {
+        char *end = at;
+        unsigned int seq;
+        do {
+            at = end;
+            seq = raw_seqcount_begin(&d->d_seq);
+            parent = READ_ONCE(d->d_parent);
+            fits = nm_prepend(buf, &at, READ_ONCE(d->d_name.name), READ_ONCE(d->d_name.len)) && nm_prepend(buf, &at, "/", 1);
+        } while (read_seqcount_retry(&d->d_seq, seq));
+        if (!(inode = READ_ONCE(parent->d_inode))) continue;
+        if (nm_inode_is_virtual(inode)) {
+            info = rcu_dereference(inode->i_private);
+            if (info && !info->backing_child) node = info->node;
+        } else {
+            struct nm_dir_ops *ops = nm_get_dir_ops(inode);
+            if (ops) node = READ_ONCE(ops->node);
+        }
+    }
+    if (node && fits && !(node->path_len == 1 && node->path[0] == '/')) fits = nm_prepend(buf, &at, node->path, node->path_len);
+    rcu_read_unlock();
+    return fits ? at : ERR_PTR(-ENAMETOOLONG);
+}
+
+static const struct dentry_operations nm_dropped_dops = {
+    .d_revalidate = nm_d_revalidate_fn,
+    .d_weak_revalidate = nm_d_revalidate_wrapper,
+    .d_delete = nm_d_delete,
+    .d_dname = nm_dname,
+};
+
 /** Ops tables **/
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
 static const struct file_operations nm_file_fops_mmap_prepare = {
@@ -2052,6 +2104,8 @@ static const struct dentry_operations *nm_sb_fake_dops(struct super_block *sb, c
     if (!(n = kmalloc(sizeof(*n), GFP_KERNEL))) return NULL;
     n->fake = *orig;
     n->fake.d_revalidate = nm_d_revalidate_fn;
+    n->dropped = n->fake;
+    if (!orig->d_dname) n->dropped.d_dname = nm_dname;
     n->orig = orig;
     rcu_read_lock();
     if (!(nm_sop = nm_get_nm_sop(smp_load_acquire(&sb->s_op)))) {
@@ -2125,8 +2179,7 @@ static void nm_clear_dops_sb(struct super_block *sb)
             spin_lock(&dentry->d_lock);
             dop = dentry->d_op;
             if (dop && dop->d_revalidate == nm_d_revalidate_fn) {
-                if (dop != &nm_dops)
-                    orig = container_of(dop, struct nm_fake_dops, fake)->orig;
+                orig = nm_dops_orig(dop);
                 if (orig) {
                     dentry->d_op = orig;
                     if (!orig->d_revalidate)

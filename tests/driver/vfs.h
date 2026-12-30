@@ -374,6 +374,7 @@ struct dentry_operations {
     void (*d_prune)(struct dentry *);
     void (*d_iput)(struct dentry *, struct inode *);
     struct dentry *(*d_real)(struct dentry *, const struct inode *);
+    char *(*d_dname)(struct dentry *, char *, int);
 };
 struct super_operations {
     struct inode *(*alloc_inode)(struct super_block *);
@@ -1159,6 +1160,7 @@ static char *d_path(const struct path *p, char *buf, int len)
     struct mount *m = real_mount(p->mnt);
     bool gone = d_unlinked(d);
 
+    if (d->d_op && d->d_op->d_dname && (!IS_ROOT(d) || d != p->mnt->mnt_root)) return d->d_op->d_dname(d, buf, len);
     if (len < 1) return ERR_PTR(-ENAMETOOLONG);
     *--s = 0;
     if (gone) {

@@ -86,6 +86,7 @@ struct nm_dir_ops {
 /* the d_op NoMount gives a real dentry: its original table with nm_d_revalidate, one per table and superblock */
 struct nm_fake_dops {
     struct dentry_operations fake;
+    struct dentry_operations dropped; /* the same with nm_dname */
     const struct dentry_operations *orig;
     struct nm_fake_dops *next;
 };
@@ -223,7 +224,7 @@ static const struct file_operations nm_file_fops;
 static const struct inode_operations nm_file_iops;
 static const struct file_operations nm_dir_fops;
 static const struct inode_operations nm_dir_iops;
-static const struct dentry_operations nm_dops;
+static const struct dentry_operations nm_dops, nm_dropped_dops;
 
 /* inode flags a virtual inode takes from its backing inode (nm_init_prealloc_inode, compared by nm_inode_flags_match) */
 #define NM_BACKING_IFLAGS (S_IMMUTABLE | S_SYNC | S_DIRSYNC | S_APPEND | S_VERITY)
@@ -482,12 +483,20 @@ static inline struct nm_sop *nm_get_nm_sop(const struct super_operations *sop) {
 }
 
 /* the dentry's own table where it has a copy: one folder of proc holds entries of several tables (kernel files, pids) */
+/* the original table behind one that NoMount gave a dentry, NULL when it had none */
+static inline const struct dentry_operations *nm_dops_orig(const struct dentry_operations *dop)
+{
+    if (dop == &nm_dops || dop == &nm_dropped_dops) return NULL;
+    return dop->d_dname == nm_dropped_dops.d_dname ? container_of(dop, struct nm_fake_dops, dropped)->orig
+                                                   : container_of(dop, struct nm_fake_dops, fake)->orig;
+}
+
 static inline const struct dentry_operations *nm_get_orig_dops(struct nm_dir_ops *iop, const struct dentry *dentry)
 {
     const struct dentry_operations *dop = READ_ONCE(dentry->d_op);
 
     if (!iop) return NULL;
-    if (dop && dop != &nm_dops && dop->d_revalidate == nm_dops.d_revalidate) return container_of(dop, struct nm_fake_dops, fake)->orig;
+    if (dop && dop->d_revalidate == nm_dops.d_revalidate && (dop = nm_dops_orig(dop))) return dop;
     return smp_load_acquire(&iop->orig_dops);
 }
 
@@ -537,7 +546,7 @@ static inline bool nm_inode_is_virtual(struct inode *inode) {
 }
 
 static bool nm_is_our_dops(struct nm_dir_ops *iop, const struct dentry_operations *dop) {
-    return dop == &nm_dops || (iop && dop && dop->d_revalidate == nm_dops.d_revalidate);
+    return dop == &nm_dops || dop == &nm_dropped_dops || (iop && dop && dop->d_revalidate == nm_dops.d_revalidate);
 }
 
 static inline umode_t nm_visible_mode(umode_t mode) {
@@ -643,10 +652,26 @@ static bool nm_is_kernfs(struct super_block *sb)
     }
 }
 
+/* one name has one cache entry: an excluded app and another one that take turns with a path drop each other's. Whoever has
+ * the file open would see it as "(deleted)" in /proc: a dropped file gets the table that names it */
+static inline void nm_name_dropped(struct dentry *dentry)
+{
+    const struct dentry_operations *dop;
+
+    if (!d_inode(dentry) || d_is_dir(dentry)) return;
+    spin_lock(&dentry->d_lock);
+    dop = dentry->d_op;
+    if (dop == &nm_dops) WRITE_ONCE(dentry->d_op, &nm_dropped_dops);
+    else if (dop && dop->d_revalidate == nm_dops.d_revalidate && !dop->d_dname)
+        WRITE_ONCE(dentry->d_op, &container_of(dop, struct nm_fake_dops, fake)->dropped);
+    spin_unlock(&dentry->d_lock);
+}
+
 static inline int nm_drop_dentry(struct dentry *dentry, unsigned int flags)
 {
     if (flags & LOOKUP_RCU) return -ECHILD;
     d_drop(dentry);
+    nm_name_dropped(dentry);
     return 0;
 }
 

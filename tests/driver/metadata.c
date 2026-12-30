@@ -575,6 +575,80 @@ CASE(chmod_through_rule, "chmod and chown through the rule reach the real file a
     expect_str("the open file", file_path(f), "/disk/tool");
     sys_close(f);
 }
+/* /proc/<pid>/maps and fd: the cache entry of a path goes when an excluded app and another one take turns with it */
+CASE(turns_open_path, "an excluded app and another one take turns with a path: the open files of both keep their path, without (deleted)")
+{
+    struct file *a, *b, *c;
+    boot();
+    make_file("/data/m/hosts", "module");
+    must(rule("/system/etc/hosts", "/data/m/hosts"));
+    must(uid_exclude(10256));
+    for (int round = 0; round < 2; round++) {
+        a = open_as_uid(10100, "/system/etc/hosts", O_RDONLY);
+        expect_str("the app, alone", file_path(a), "/system/etc/hosts");
+        b = open_as_uid(10256, "/system/etc/hosts", O_RDONLY);
+        c = open_as_uid(10101, "/system/etc/hosts", O_RDONLY);
+        expect_str("the app", file_path(a), "/system/etc/hosts");
+        expect_str("the excluded app", file_path(b), "/system/etc/hosts");
+        expect_str("another app", file_path(c), "/system/etc/hosts");
+        expect_str("the content for the excluded app", cat(10256, "/system/etc/hosts"), "stock hosts");
+        sys_close(a); sys_close(b); sys_close(c);
+    }
+    a = open_as_uid(10100, "/system/etc/hosts", O_RDONLY);
+    must(rule_del("/system/etc/hosts"));
+    expect_str("stock again", cat(10100, "/system/etc/hosts"), "stock hosts");
+    expect_str("open since before the rule went", file_path(a), "/system/etc/hosts");
+    sys_close(a);
+}
+CASE(turns_folder, "the same in an injected folder and its subfolder, and in one on another mount")
+{
+    struct file *f[3];
+    static const char *const at[] = { "/system/etc/new/a", "/system/etc/new/sub/b", "/vendor/etc/c" };
+    boot();
+    mount_fs(FS_EXT4, "/vendor", 0);
+    make_file("/data/m/new/a", "a"); make_file("/data/m/new/sub/b", "b"); make_file("/data/m/c", "c"); make_dir("/vendor/etc", 0755); make_file("/vendor/etc/c", "stock c");
+    must(rule("/system/etc/new", "/data/m/new"));
+    must(rule("/vendor/etc/c", "/data/m/c"));
+    must(uid_exclude(10256));
+    for (int i = 0; i < 3; i++) f[i] = open_as_uid(10100, at[i], O_RDONLY);
+    for (int i = 0; i < 3; i++) cat(10256, at[i]);
+    for (int i = 0; i < 3; i++) { expect_str("the open file", file_path(f[i]), at[i]); sys_close(f[i]); }
+}
+CASE(turns_deleted, "a real file that is deleted while it is open is shown as deleted, also after an excluded app had its turn")
+{
+    struct file *a, *b;
+    boot();
+    mount_fs(FS_EXT4, "/vendor", 0);
+    make_file("/data/m/c", "c"); make_dir("/vendor/etc", 0755); make_file("/vendor/etc/c", "stock c");
+    must(rule("/vendor/etc/c", "/data/m/c"));
+    must(uid_exclude(10256));
+    a = open_as_uid(10100, "/vendor/etc/c", O_RDONLY);
+    b = open_as_uid(10256, "/vendor/etc/c", O_RDONLY);
+    cat(10100, "/vendor/etc/c");
+    must(sys_unlink("/data/m/c"));
+    expect_str("the real file is gone", file_path(a), "/vendor/etc/c (deleted)");
+    expect_str("the stock one is not", file_path(b), "/vendor/etc/c");
+    sys_close(a); sys_close(b);
+}
+CASE(turns_short_buffer, "the path of such an open file does not fit into the buffer: an error, nothing outside it is written")
+{
+    struct file *a;
+    char buf[64];
+    boot();
+    make_file("/data/m/hosts", "module");
+    must(rule("/system/etc/hosts", "/data/m/hosts"));
+    must(uid_exclude(10256));
+    a = open_as_uid(10100, "/system/etc/hosts", O_RDONLY);
+    cat(10256, "/system/etc/hosts");
+    for (int len = 0; len < 30; len++) {
+        char *p;
+        memset(buf, 'x', sizeof(buf));
+        p = d_path(&a->f_path, buf + 8, len);
+        expect_str("the answer", IS_ERR(p) ? error_name(PTR_ERR(p)) : p, len < 18 ? "ENAMETOOLONG" : "/system/etc/hosts");
+        for (int i = 0; i < 64; i++) if ((i < 8 || i >= 8 + len) && buf[i] != 'x') expect_int("written outside at", i, -1);
+    }
+    sys_close(a);
+}
 CASE(real_chmod_excluded, "chmod of the real file changes nothing for an excluded uid")
 {
     const char *stock;
