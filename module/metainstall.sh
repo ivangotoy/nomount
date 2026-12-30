@@ -2,7 +2,27 @@ ui_print "- Using NoMount metainstall"
 install_module
 ui_print "- Installation complete"
 
-nm_rules() { "$NM_INTERNAL" rule list 2>/dev/null; }
+# the rules, one in each line: <path>//<file>//<kind>, from the JSON: an app can have any name in a folder that a module links to,
+# also one that reads like rules in the text. No path has "//" in it. A rule with a line break in a name is left out.
+# No pattern is used on a name: awk of BusyBox does not match one that is not valid UTF-8
+nm_rules() {
+	"$NM_INTERNAL" rule list --json 2>/dev/null | awk '
+		function name(    rest, text, i, c) {
+			rest = substr($0, index($0, ": \"") + 3)
+			while (i = index(rest, "\\")) {
+				c = substr(rest, i + 1, 1)
+				text = text substr(rest, 1, i - 1)
+				if (c == "u") c = sprintf("%c", substr(rest, i + 4, 1) * 16 + index("0123456789abcdef", substr(rest, i + 5, 1)) - 1)
+				text = text c
+				rest = substr(rest, i + (substr(rest, i + 1, 1) == "u" ? 6 : 2))
+			}
+			return text substr(rest, 1, index(rest, "\"") - 1)
+		}
+		$1 == "\"virtual\":" { path = name(); file = kind = "" }
+		$1 == "\"real\":" { file = name() }
+		$1 ~ /^"(whiteout|opaque|virtual_dir|uid)":$/ { kind = substr($1, 2, length($1) - 3) }
+		($1 == "}" || $1 == "},") && !index(path file, "\n") { print path "//" file "//" kind }'
+}
 
 # a full second copy of the module in $1 for modules_update, made in $2 and moved in one step. Hard links need no space,
 # only module.prop is a file of its own: the manager writes the live one
@@ -76,14 +96,13 @@ nm_put_back() {
 		while IFS= read -r rule; do
 			opaque=
 			case $rule in
-				*" [UID: "*|*" (virtual dir)") continue ;;
-				*" (whiteout)") path=${rule%" (whiteout)"}; real= ;;
-				*) path=${rule%%" -> "*}; real=${rule#*" -> "} ;;
+				*"//uid"|*"//virtual_dir") continue ;;
+				*"//opaque") opaque=--opaque ;;
 			esac
-			case $real in *" (opaque)") opaque=--opaque; real=${real%" (opaque)"} ;; esac
+			path=${rule%%"//"*}; real=${rule#*"//"}; real=${real%"//"*}
 			if [ -n "$2" ]; then
 				nm_of_earlier "$path" "$real" before || continue
-				! nm_rules | NM_PATH=$path awk 'index($0, ENVIRON["NM_PATH"] " ") == 1 { found = 1 } END { exit !found }' || continue
+				! nm_rules | NM_PATH=$path awk 'index($0, ENVIRON["NM_PATH"] "//") == 1 { found = 1 } END { exit !found }' || continue
 			else
 				nm_of_earlier "$path" "$real" && continue
 			fi
@@ -143,9 +162,9 @@ metamodule_hot_install() {
 	had=$(nm_rules)
 	taken=
 	if [ -n "$driver" ] && { [ ! -f "$MODDIR_INTERNAL/skip_mount" ] && [ ! -f "$NMDATA_INTERNAL/disable" ] ||
-		printf '%s\n' "$had" | grep -qF -- " -> $MODDIR_INTERNAL/"; }; then
+		printf '%s\n' "$had" | grep -qF -- "//$MODDIR_INTERNAL/"; }; then
 		"$NM_INTERNAL" module unload "$MODDIR_INTERNAL" >/dev/null 2>&1 || injected=false
-		taken=$(printf '%s\n' "$had" | grep -vF -- " -> $MODDIR_INTERNAL/")
+		taken=$(printf '%s\n' "$had" | grep -vF -- "//$MODDIR_INTERNAL/")
 		nm_put_back "$taken" || injected=false
 	fi
 

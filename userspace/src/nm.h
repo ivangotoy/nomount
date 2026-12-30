@@ -444,6 +444,14 @@ static noinline void list_print_json_strn(struct nm_output *out, const char *s, 
 #define list_print_literal(out, s) list_print_strn((out), (s), sizeof(s) - 1)
 #define list_print_literal_offset(out, s, offset) list_print_strn((out), (s) + (offset), sizeof(s) - 1 - (offset))
 
+/* a name in the text of a list: a line break as in the JSON, so that a rule stays one line */
+static noinline void list_print_line_strn(struct nm_output *out, const char *s, unsigned long len) {
+    for (; len--; s++) {
+        if (*s == '\n') list_print_literal(out, "\\u000a");
+        else list_print_strn(out, s, 1);
+    }
+}
+
 static inline void list_print_str(struct nm_output *out, const char *s) {
     list_print_strn(out, s, strlen(s));
 }

@@ -279,11 +279,11 @@ int main(int argc, char **argv) {
                             }
                             list_print_literal(&output, "\n  }");
                         } else {
-                            list_print_strn(&output, v, vlen);
+                            list_print_line_strn(&output, v, vlen);
                             if (is_white_flag) list_print_literal(&output, " (whiteout)");
                             else if (is_virtual_dir) list_print_literal(&output, " (virtual dir)");
                             else {
-                                list_print_literal(&output, " -> "); list_print_strn(&output, r, rlen);
+                                list_print_literal(&output, " -> "); list_print_line_strn(&output, r, rlen);
                                 if (is_opaque) list_print_literal(&output, " (opaque)");
                             }
                             if (uid || uid_end) {
