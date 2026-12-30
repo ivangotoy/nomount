@@ -20,18 +20,40 @@ nm_stage_copy() {
 	busybox mv "$2" "$MODPATH_INTERNAL"
 }
 
-# true when a module that is injected before this one at boot has the file $2, or without $2 a hidden file, for the path $1
+# true when the file or folder $1 of a module hides its path (nm module load: a 0/0 device, .remove, .replace alone)
+nm_hides() {
+	[ ! -L "$1" ] || return 1
+	[ ! -c "$1" ] || return 0
+	[ -d "$1" ] || return 1
+	[ ! -e "$1/.remove" ] || return 0
+	case $(ls -A "$1") in
+		.replace) return 0 ;;
+		"") [ "$(/system/bin/toybox getfattr -n trusted.overlay.opaque --only-values "$1" 2>/dev/null)" = y ] ;;
+		*) return 1 ;;
+	esac
+}
+
+# true when a rule for the path $1 with the file $2, or without $2 a rule that hides it, is one that the boot gives to this module
+# or takes for it: from this module, or from one that is injected before it
 nm_of_earlier() {
 	earlier=1
 	before=true
 	for dir in /data/adb/modules/*; do
-		if [ "$dir" = "$MODDIR_INTERNAL" ]; then before=false; continue; fi
+		# a rule with a file of a module that the boot does not inject was set by hand or by a script
+		injects=true
+		for file in disable remove skip_mount; do [ ! -f "$dir/$file" ] || injects=false; done
+		[ "$dir" != "$MODDIR_INTERNAL" ] || injects=true
 		for file in "$dir$1" "$dir/system$1"; do
-			if [ -n "$2" ]; then [ "$2" = "$file" ] || continue
-			else [ -c "$file" ] && [ ! -L "$file" ] || continue; fi
-			[ "$before" = true ] || return 1
+			if [ -n "$2" ]; then
+				[ "$2" = "$file" ] || continue
+				[ "$before" = true ] && [ "$injects" = true ] || return 1
+			else
+				[ "$injects" = true ] && nm_hides "$file" || continue
+				[ "$before" = true ] || return 1
+			fi
 			earlier=0
 		done
+		[ "$dir" != "$MODDIR_INTERNAL" ] || before=false
 	done
 	return "$earlier"
 }

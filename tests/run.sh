@@ -1592,6 +1592,12 @@ one() {
     st=0
     [ "${HI_NM_FAIL:-}" != "$1" ] || return 1
     for f in $(cd "$d" && find system vendor product system_ext odm -type f 2>/dev/null); do
+        # .remove, or .replace alone, hides its folder
+        case $f in */.replace|*/.remove)
+            if [ "$1" = unload ]; then [ "$(awk -v v="/${f%/*}" '$1 == v { print $2 }' "$r")" != - ] || drop "/${f%/*}"
+            elif [ "${f##*/}" = .remove ] || [ "$(ls -A "$d/${f%/*}")" = .replace ]; then drop "/${f%/*}"; echo "/${f%/*} - 0" >> "$r"; fi
+            continue ;;
+        esac
         if [ "$1" = load ]; then add "/$f" "$d/$f" || st=1
         else case $(awk -v v="/$f" '$1 == v { print $2 }' "$r") in "$d"/*|"$HI/hand.conf"|-) drop "/$f" ;; esac; fi
     done
@@ -1887,6 +1893,25 @@ hi_is "hot install: later modules get back the one path they lost, nothing else 
 hi_run HI_BEFORE='m="$HI/adb/modules/aa"; mkdir -p "$m/system/etc" "$m/gen"; echo aa > "$m/system/etc/added.conf"; hi_nm module load "$m" 2>/dev/null
     echo gen > "$m/gen/x"; hi_nm rule add /system/etc/both.conf "$m/gen/x"'; hi_see
 hi_is "hot install: an earlier module gives a path to the new version, a rule of its script stays" "both=gen added=new dropped=stock other=other same=same" "$hi_seen"
+# what only the old version hid is not hidden any more: a 0/0 device (a stand-in for it: making one needs root), a folder with .remove
+# or with .replace alone. What another module hides that is injected at boot, or that comes later, is as at boot
+hi_hide='hide() { mkdir -p "$1"; : > "$1/$2"; }; hi_nm module unload "$HI/adb/modules/snd" 2>/dev/null; rm "$HI/adb/modules/snd/system/etc/dropped.conf"'
+# shellcheck disable=SC2016
+hi_run HI_BEFORE="$hi_hide"'; hide "$HI/adb/modules/snd/system/etc/dropped.conf" .replace; hide "$HI/adb/modules/snd/system/etc/added.conf" .remove
+    hi_nm module load "$HI/adb/modules/snd" 2>/dev/null; echo "$(hi_nm see /system/etc/dropped.conf) $(hi_nm see /system/etc/added.conf)" > "$HI/hid"'; hi_see
+hi_is "hot install: what only the old version hid is stock again, or the new version's file" "hidden hidden both=new added=new dropped=stock other=other same=same" "$(cat "$HI/hid") $hi_seen"
+# shellcheck disable=SC2016
+hi_run HI_BEFORE="$hi_hide"'; for m in snd zb; do hide "$HI/adb/modules/$m/system/etc/dropped.conf" .replace; hi_nm module load "$HI/adb/modules/$m" 2>/dev/null; done'; hi_see
+hi_is "hot install: what the old version and a later module hid stays hidden" "both=new added=new dropped=hidden other=other same=same" "$hi_seen"
+# shellcheck disable=SC2016
+hi_run HI_BEFORE='hide() { mkdir -p "$1"; : > "$1/$2"; }; hide "$HI/adb/modules/aa/system/etc/added.conf" .replace; hi_nm module load "$HI/adb/modules/aa" 2>/dev/null'; hi_see
+hi_is "hot install: an earlier module that hides a path gives it to the new version" "both=new added=new dropped=stock other=other same=same" "$hi_seen"
+for c in skip_mount disable remove; do
+    # shellcheck disable=SC2016
+    hi_run "HI_FLAG=$c" HI_BEFORE='m="$HI/adb/modules/aa"; mkdir -p "$m/system/etc"; echo aa > "$m/system/etc/both.conf"; : > "$m/$HI_FLAG"
+        hi_nm rule add /system/etc/both.conf "$m/system/etc/both.conf"'; hi_see
+    hi_is "hot install: the rule that an earlier module with $c set itself stays" "both=aa added=new dropped=stock other=other same=same" "$hi_seen"
+done
 for c in load unload; do
     hi_run "HI_AFTER=:" HI_BEFORE="export HI_NM_FAIL=$c"
     hi_is "hot install, the $c fails: it asks for a reboot, the new version is in place" "0 1 new" \
