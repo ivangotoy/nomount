@@ -542,7 +542,7 @@ CASE(uid_rule_covered_dir, "the same with a folder for the uid") { uid_rule_cove
 CASE(uid_rule_covered_dir_hidden, "the same with a folder for the uid and a hidden name below") { uid_rule_covered(true, true); }
 
 /* a file comes below the folder of a rule for one uid while a folder above it is replaced: the others see the file */
-static void uid_folder_covered(bool was_loaded)
+static void uid_folder_covered(bool was_loaded, bool file_first)
 {
     const char *arm = "/system/app/Foo/lib/arm64", *file = "/system/app/Foo/lib/arm64/m.so";
 
@@ -556,8 +556,9 @@ static void uid_folder_covered(bool was_loaded)
         must(rule(text("%s/a.so", arm), "/data/adb/modules/m/m.so"));
         must(rule_del("/system/app/Foo")); must(rule_del(arm)); must(rule_del(text("%s/a.so", arm)));
     }
+    if (file_first) must(rule(file, "/data/adb/modules/m/m.so"));
     must(rule_replace("/system/app/Foo", "/data/adb/modules/r/Foo"));
-    must(rule(file, "/data/adb/modules/m/m.so"));
+    if (!file_first) must(rule(file, "/data/adb/modules/m/m.so"));
     expect_str("another app, the file", cat(10001, file), "file of m");
     expect_str("another app, its folder", ls(10001, arm), "m.so");
     expect_str("the uid, its own folder", ls(10123, arm), "m.so");
@@ -570,8 +571,10 @@ static void uid_folder_covered(bool was_loaded)
     must(rule_del(file));
     expect_str("no rule is left", rules(), "");
 }
-CASE(uid_folder_covered, "a folder for one uid, the folder above is replaced, then a file comes below") { uid_folder_covered(false); }
-CASE(uid_folder_covered_again, "the same after a module that replaced the folder too was loaded and unloaded") { uid_folder_covered(true); }
+CASE(uid_folder_covered, "a folder for one uid, the folder above is replaced, then a file comes below") { uid_folder_covered(false, false); }
+CASE(uid_folder_covered_again, "the same after a module that replaced the folder too was loaded and unloaded") { uid_folder_covered(true, false); }
+CASE(uid_folder_covered_later, "a folder for one uid, a file comes below, then the folder above is replaced") { uid_folder_covered(false, true); }
+CASE(uid_folder_covered_later_again, "the same after a module that replaced the folder too was loaded and unloaded") { uid_folder_covered(true, true); }
 
 /* an app that sees the stock files has one open whose name has a rule: its path stays when the folder above is given back */
 static void open_stock_file(bool as_file)
