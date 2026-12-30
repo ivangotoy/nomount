@@ -33,7 +33,11 @@
  *   NM_FAKE_STATE=<dir>: what one nm sends is there for the next, as in a driver that stays loaded: <dir>/rules
  *     (lines as in NM_FAKE_RULE_FILE), <dir>/uids and <dir>/isolated. An add takes the place of the rule with the same
  *     uids and vpath, a uid that is there answers -EEXIST, one that is not -ENOENT, a clear of the rules or of all
- *     leaves the isolated-uid block as it is. Requests take turns.
+ *     leaves the isolated-uid block as it is. Requests take turns. A rule stays one line whatever its names have: a line
+ *     break in a name is kept as the byte 1 there, a blank before "/" or "-" as the byte 3; the list has the names as they are,
+ *     as the driver's (nm_list_rules() copies them, d_path() escapes nothing).
+ *   NM_FAKE_DPATH=1: an add keeps the real path as the driver lists it, by d_path(): the links in it are resolved, a link at
+ *     its end is the file itself (an opaque rule follows that one too); -ENOENT when there is no such file
  *   NM_FAKE_NESTED=1 (with NM_FAKE_STATE): a del of a replaced folder below one that a rule for all uids replaces or
  *     hides answers -ENOENT, as the driver does when the inner folder has a stock one (tests/driver/rule_list.c)
  *   NM_FAKE_CLEAR_SLOW=1 (with NM_FAKE_STATE): a clear of the rules takes effect when <dir>/go is there, else after
@@ -51,6 +55,7 @@
  */
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -108,6 +113,39 @@ static const char *state_file(const char *name)
     if (!getenv("NM_FAKE_STATE")) return NULL;
     snprintf(p, sizeof(path[0]), "%s/%s", getenv("NM_FAKE_STATE"), name);
     return p;
+}
+
+/* a name as it stands in the rules of the kept state */
+static void state_name(char *to, size_t size, const char *name, size_t len)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < len && n + 1 < size; i++)
+        to[n++] = name[i] == '\n' ? 1 : name[i] == ' ' && i + 1 < len && strchr("/-", name[i + 1]) ? 3 : name[i];
+    to[n] = 0;
+}
+
+static void state_name_back(char *name)
+{
+    for (; *name; name++) *name = *name == 1 ? '\n' : *name == 3 ? ' ' : *name;
+}
+
+/* the path that d_path() gives for the backing of a rule; 0 or an error */
+static int real_name(const char *path, size_t len, int follow, char *to)
+{
+    char dir[PATH_MAX], *name;
+    struct stat st;
+    if (len >= sizeof(dir)) return -ENAMETOOLONG;
+    memcpy(dir, path, len);
+    dir[len] = 0;
+    if (lstat(dir, &st)) return -errno;
+    if (follow) return realpath(dir, to) ? 0 : -errno;
+    name = strrchr(dir, '/');
+    *name++ = 0;
+    if (!realpath(*dir ? dir : "/", to)) return -errno;
+    if (strlen(to) + strlen(name) + 2 > PATH_MAX) return -ENAMETOOLONG;
+    if (to[1]) strcat(to, "/");
+    strcat(to, name);
+    return 0;
 }
 
 /* takes the lines out that end their first field with key (all lines for a NULL key), then appends add; how many went */
@@ -257,15 +295,25 @@ static void walk_rules(struct fake_payload *p, unsigned int avail, FILE *f, int 
                 if (r_len && lstat(r, &st)) err = -errno;
                 if (!err) show_rule(root, v, r_len ? r : NULL, add && (flags & 8));
             }
+            char real[PATH_MAX];
+            const char *listed = p->buffer + pos + hdr + v_len;
+            unsigned int listed_len = r_len;
+            if (r_len && !err && getenv("NM_FAKE_DPATH")) {
+                unsigned int flags;
+                memcpy(&flags, p->buffer + pos, sizeof(flags));
+                if (!(err = real_name(listed, r_len, flags & 8, real))) { listed = real; listed_len = strlen(real); }
+            }
             /* an older driver keeps the batch's first error; the current one lets a real error replace -EEXIST */
             if (err && (!p->status || (!getenv("NM_FAKE_ONE_PAGE") && p->status == -EEXIST && err != -EEXIST)))
                 p->status = err;
             if (!err && state_file("rules")) {
                 struct fake_rule_hdr h = { 0 };
-                char key[600], rule[1200];
+                char key[600], rule[1200], v[512], r[512];
                 memcpy(add ? (char *)&h : (char *)&h.uid, p->buffer + pos, add ? sizeof(h) : 4 * sizeof(h.uid));
-                snprintf(key, sizeof(key), " %u %u %u %u %.*s ", h.uid, h.uid_end, h.deny_start, h.deny_end, (int)v_len, p->buffer + pos + hdr);
-                snprintf(rule, sizeof(rule), "%u%s%.*s\n", h.flags, key, r_len ? (int)r_len : 1, r_len ? p->buffer + pos + hdr + v_len : "-");
+                state_name(v, sizeof(v), p->buffer + pos + hdr, v_len);
+                state_name(r, sizeof(r), r_len ? listed : "-", r_len ? listed_len : 1);
+                snprintf(key, sizeof(key), " %u %u %u %u %s ", h.uid, h.uid_end, h.deny_start, h.deny_end, v);
+                snprintf(rule, sizeof(rule), "%u%s%s\n", h.flags, key, r);
                 state_change("rules", key, add ? rule : NULL);
             }
         }
@@ -391,6 +439,8 @@ long nm_test_syscall(long nr, ...)
                     break;
                 }
                 if (!strcmp(r, "-")) r[0] = 0;
+                state_name_back(v);
+                state_name_back(r);
                 h.v_len = (unsigned short)strlen(v);
                 h.r_len = (unsigned short)strlen(r);
             } else {

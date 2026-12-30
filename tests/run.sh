@@ -494,10 +494,12 @@ touch "$D/.block_isolated_uids"
 run_script service.sh; rc=$?
 if [ "$rc" -eq 0 ] && [ "$(grep '^uid' "$L")" = "$(printf 'uid add 10123 10456\nuid block_isolated on')" ]; then ok "service.sh: re-applies excluded UIDs and isolated blocking"
 else bad "service.sh (rc=$rc)"; cat "$W/script.out" "$L"; fi
+# in Safe Mode no rule, not nothing: a driver that is built into the kernel gets the exclusions there too, or an app that is excluded
+# sees the files of a module that is loaded once Safe Mode is off again, without a reboot (the rows on Safe Mode further down)
 reset_state; echo '[{"uid":"10123"}]' > "$D/.exclusion_list.json"; touch "$D/.block_isolated_uids" "$D/disable"
 run_script service.sh; rc=$?
-if [ "$rc" -eq 0 ] && ! grep -q '^uid' "$L"; then ok "service.sh: disabled module sends nothing"
-else bad "service.sh disabled (rc=$rc)"; cat "$W/script.out" "$L"; fi
+if [ "$rc" -eq 0 ] && ! grep -qE '^(rule (add|del|clear)|module (load|unload)|clear|lkmloader|rmmod)' "$L" && [ -e "$D/disable" ]; then ok "service.sh: in Safe Mode no rule is sent and no driver is loaded"
+else bad "service.sh in Safe Mode (rc=$rc)"; cat "$W/script.out" "$L"; fi
 # a failing nm call is logged and the next one still runs; the script ends with the last call's status
 reset_state; echo '[{"uid":"10123"}]' > "$D/.exclusion_list.json"; touch "$D/.block_isolated_uids"; export NM_STUB_RC=1
 run_script service.sh; rc=$?
@@ -595,9 +597,15 @@ done
 ex_end "service.sh: saved exclusions that are no list are an error in the kernel log$ex_in"
 for xl in "empty|" "zero bytes|$xl_zero" 'cut off in the first uid|[{"uid":"101' "other text|$xl_long"; do
     at=${xl%%|*}; xl_list "${xl#*|}"; touch "$D/.block_isolated_uids"; xl_boot; xl_is 'uid block_isolated on '
-    at="$at, Safe Mode"; touch "$D/disable"; xl_boot; xl_is ''
 done
-ex_end "service.sh: saved exclusions that are no list: no uid is sent, the isolated switch is, and in Safe Mode nothing$ex_in"
+ex_end "service.sh: saved exclusions that are no list: no uid is sent, the isolated switch is$ex_in"
+# the driver answers here: in Safe Mode it gets what it gets without
+for xl in "empty|" "zero bytes|$xl_zero" 'cut off in the first uid|[{"uid":"101' "other text|$xl_long"; do
+    at="${xl%%|*}, Safe Mode"; xl_list "${xl#*|}"; touch "$D/.block_isolated_uids" "$D/disable"; xl_boot
+    # a question to the driver is none of it
+    xl_sent=$(grep -E '^uid (add|del|clear|block_isolated o)' "$L" | tr '\n' ' '); xl_is 'uid block_isolated on '
+done
+ex_end "service.sh: saved exclusions that are no list, in Safe Mode: no uid is sent, the isolated switch is$ex_in"
 # at every boot, not only at the first one, and the file stays: the page can still read a list of another shape
 for xl in "empty|" 'the first byte|[' 'cut off in the first uid|[{"uid":"101' 'another shape|[ { "uid": "10123", "label": "Bank", "pkg": "p.bank" } ]'; do
     xl_list "${xl#*|}"; cp "$D/.exclusion_list.json" "$W/ex.before"
@@ -668,7 +676,7 @@ if [ -n "$SCC" ] && [ -d /etc ] && "$SCC" -std=gnu11 -w -Dsyscall=nm_test_syscal
     kto=; have timeout && kto="timeout 30"
     ks_nm() { NM_FAKE_STATE="$KD" "$KNM" "$@"; }
     # a script as ksud runs it: from its own folder, with NoMount's nm on PATH (first here: a PC may have another nm)
-    ks_run() { (cd "${1%/*}" && KSU=true KSU_MODULE=nomount NM_FAKE_STATE="$KD" NOMOUNT_MODULES_DIR="$KM" MODULE_DIR="$KM" PATH="$KS/bin:$PATH" $kto sh "$1") >> "$W/script.out" 2>&1; }
+    ks_run() { (cd "${1%/*}" && KSU=true KSU_MODULE=nomount NM_FAKE_STATE="$KD" NOMOUNT_MODULES_DIR="$KM" MODULE_DIR="$KM" PATH="$KS/bin:$PATH" $kto ${ks_sh:-sh} "$1") >> "$W/script.out" 2>&1; }
     ks_common() { for s in "$KS/$1.d"/*; do [ ! -f "$s" ] || ks_run "$s"; done; }
     # KRC is the exit status of NoMount's own script, 0 when there is none
     ks_scripts() {
@@ -804,6 +812,92 @@ if [ -n "$SCC" ] && [ -d /etc ] && "$SCC" -std=gnu11 -w -Dsyscall=nm_test_syscal
         [ "$t" -le 5 ] && ok "soft restart while NoMount's locks are held: the stage before Android stops ends within its 5 seconds" || { bad "soft restart while NoMount's locks are held: the stage before Android stops ends within its 5 seconds: it took $t s"; cat "$W/script.out"; }
     else skp "soft restart while NoMount's locks are held (no file locks here)"; fi
     exec 6>&- 7>&- 8>&-
+
+    # Safe Mode with a driver that is there all the same (built into the kernel, or loaded before Safe Mode came on): service.sh gives
+    # it the saved exclusions and the isolated switch, for a module that is injected when Safe Mode is off again without a reboot
+    sm_list() { printf "$1" > "$D/.exclusion_list.json"; } # the text is a format, as in xl_list
+    sm_new() { # the phone of ks_new, with a file for the kernel log
+        ks_new; for f in service common; do sed "s|>>* */dev/kmsg|>> \"$W/sm.kmsg\"|" "$M/$f.sh" > "$KM/nomount/$f.sh"; done; : > "$W/sm.kmsg"; : > "$L"
+        rm -f "$W/packages.list"; export PACKAGES_LIST="$W/packages.list"
+    }
+    sm_has() { echo "$(ks_nm uid list | tr -dc '0-9,' | tr ',' '\n' | sort -n | tr '\n' ' ')/ $(ks_nm uid block_isolated)"; } # uids / isolated switch
+    sm_want() { got=$(sm_has); [ "$got" = "$1" ] || sm_bad="$sm_bad [$at: the driver has '$got', wanted '$1']"; }
+    sm_flag() { stat -c '%i %s %Y %Z' "$D/disable" 2>&1; }
+    sm_end() { if [ -z "$sm_bad" ]; then ok "$1"; else bad "$1:$sm_bad"; ks_show; fi; sm_bad=; }
+    sm_bad=
+    for ks_sh in sh "env ASH_STANDALONE=1 busybox ash" mksh; do
+        case $ks_sh in *busybox*) sm_t=busybox ks_in=' (BusyBox)' ;; mksh) sm_t=mksh ks_in=' (mksh)' ;; *) sm_t=sh ks_in= ;; esac
+        have "$sm_t" || { skp "service.sh in Safe Mode with a driver, in $sm_t ($sm_t missing)"; continue; }
+        sm_new; : > "$D/disable"; ks_boot; rm -f "$D/disable"; ks_nm module load "$KM/keep" 2>> "$W/script.out"
+        ks_is "Safe Mode switched off without a reboot, a module loaded by the button of the page: the excluded and the isolated app see the stock file$ks_in" \
+            "$(ks_sees 10123 $E-keep) $(ks_sees 99001 $E-keep) $(ks_sees 10124 $E-keep)" "stock stock keep"
+        sm_new; : > "$D/disable"; ks_boot; rm -f "$D/disable"
+        sed -e "s|/data/adb|$KS|g" -e "s|/system/bin/toybox|false|g" "$R/module/metainstall.sh" > "$KS/metainstall.sh"
+        ks_module "$KS/modules_update/keep"; echo keep2 > "$KS/modules_update/keep/etc/nm-soft-keep"
+        [ "$sm_t" = busybox ] || { printf '#!/bin/sh\nexec "$@"\n' > "$KS/bin/busybox"; chmod +x "$KS/bin/busybox"; }
+        (unset KSU_HAS_HOT_INSTALL MODULE_HOT_RUN_SCRIPT; NM_FAKE_STATE="$KD" PATH="$KS/bin:$PATH" KSU=true MODID=keep MODULE_HOT_INSTALL_REQUEST=true \
+            $kto $ks_sh -c 'install_module() { :; }; ui_print() { echo "$*"; }; sleep() { :; }; . "$1"; wait' sh "$KS/metainstall.sh") >> "$W/script.out" 2>&1
+        ks_is "Safe Mode switched off without a reboot, then a hot install: the excluded and the isolated app see the stock file$ks_in" \
+            "$(ks_sees 10123 $E-keep) $(ks_sees 99001 $E-keep) $(ks_sees 10124 $E-keep)" "stock stock keep2"
+
+        # what the driver has after service.sh, without Safe Mode and with it
+        sm_a='{"uid":"10123","label":"A ] \320\221","pkg":"p.a"}'; sm_pk='p.bank 10301 0 /data/user/0/p.bank default 3003 0 1 1 @null\n'
+        for sm_m in off on; do
+            sm_case() { sm_new; rm -f "$D/.exclusion_list.json" "$D/.block_isolated_uids"; [ "$sm_m" = off ] || : > "$D/disable"; at=$1; }
+            sm_case 'two apps, isolated apps'; sm_list "[$sm_a,{\"uid\":\"1010456\",\"label\":\"B\",\"pkg\":\"p.b\"}]"; : > "$D/.block_isolated_uids"; ks_boot; sm_want '10123 1010456 / 1'
+            sm_case 'one app only'; sm_list "[$sm_a]\n"; ks_boot; sm_want '10123 / 0'
+            sm_case 'isolated apps only'; : > "$D/.block_isolated_uids"; ks_boot; sm_want '/ 1'
+            sm_case 'an app that was installed again'; sm_list "[$sm_a,{\"uid\":\"10234\",\"label\":\"Bank\",\"pkg\":\"p.bank\"}]"; printf "$sm_pk" > "$W/packages.list"; ks_boot; sm_want '10123 10301 / 0'
+            sm_case 'a uid nm cannot parse'; sm_list "[$sm_a,{\"uid\":\"4294967296\"},{\"uid\":\"4294967295\"}]"; ks_boot; sm_want '10123 4294967295 / 0'
+            sm_case 'a list that is cut off'; sm_list "[$sm_a,{\"uid\":\"104"; : > "$D/.block_isolated_uids"; ks_boot; sm_want '10123 / 1'
+            # the driver stays, with what it got at the start before
+            sm_case 'a soft restart'; rm -f "$D/disable"; sm_list '[{"uid":"10234","label":"Bank","pkg":"p.bank"}]'; ks_boot; [ "$sm_m" = off ] || : > "$D/disable"
+            printf "$sm_pk" > "$W/packages.list"; : > "$D/.block_isolated_uids"; ks_soft; sm_want '10301 / 1'
+            case $sm_m in
+                off) sm_end "service.sh without Safe Mode: the driver has the saved exclusions and the isolated switch$ks_in" ;;
+                on) sm_end "service.sh in Safe Mode: a driver that answers has the saved exclusions and the isolated switch, as without Safe Mode$ks_in" ;;
+            esac
+        done
+        # the flag goes or comes in the moment in which service.sh asks the driver the first time
+        for sm_m in off on; do
+            sm_new; mv "$KM/nomount/bin/nm" "$KM/nomount/bin/nm.real"
+            printf '#!/bin/sh\n[ -e "$NM_STUB_LOG.asked" ] || { : > "$NM_STUB_LOG.asked"; %s; }\nexec "${0%%/*}/nm.real" "$@"\n' \
+                "$([ "$sm_m" = off ] && echo 'rm -f "$NOMOUNT_DATA/disable"' || echo ': > "$NOMOUNT_DATA/disable"')" > "$KM/nomount/bin/nm"; chmod +x "$KM/nomount/bin/nm"
+            rm -f "$L.asked"; [ "$sm_m" = on ] || : > "$D/disable"; ks_run "$KM/nomount/service.sh"; at="Safe Mode goes $sm_m"; sm_want '10123 / 1'; rm -f "$L.asked"
+            sm_end "service.sh: Safe Mode is switched $sm_m while it runs, the driver has the exclusions$ks_in"
+        done
+
+        # and nothing but the exclusions: no rule, no driver, the flag as it was
+        for xl in "[$sm_a]" '[]' '' '[{"uid":"101'; do
+            for n in '' 1; do
+                sm_new; sm_list "$xl"; : > "$D/disable"; a=$(sm_flag); t=$(cat "$KM/nomount/module.prop"); at="list '$xl'${n:+, no driver}"
+                [ -z "$n" ] || export NM_FAKE_ABSENT=1
+                ks_boot; unset NM_FAKE_ABSENT
+                [ -z "$(ks_nm rule list)" ] || sm_bad="$sm_bad [$at: rules $(ks_nm rule list | tr '\n' ';')]"
+                ! grep -qE '^(lkmloader|rmmod)' "$L" || sm_bad="$sm_bad [$at: $(tr '\n' ';' < "$L")]"
+                [ "$(sm_flag)" = "$a" ] && [ ! -e "$D/.booting" ] || sm_bad="$sm_bad [$at: the flag was '$a', is '$(sm_flag)']"
+                [ "$(cat "$KM/nomount/module.prop")" = "$t" ] || sm_bad="$sm_bad [$at: another description]"
+            done
+        done
+        sm_end "a boot in Safe Mode: no module is injected, no driver is loaded, the flag and the description stay$ks_in"
+        for xl in no '[]' '[]\n'; do
+            sm_new; if [ "$xl" = no ]; then rm -f "$D/.exclusion_list.json"; else sm_list "$xl"; fi; rm -f "$D/.block_isolated_uids"; : > "$D/disable"
+            ks_run "$KM/nomount/service.sh"; at="list $xl"; sm_want '/ 0'; [ ! -s "$W/sm.kmsg" ] || sm_bad="$sm_bad [$at: log '$(cat "$W/sm.kmsg")']"
+        done
+        sm_end "service.sh in Safe Mode without a saved exclusion: nothing is sent and nothing is logged$ks_in"
+        # no driver answers: the files stay too, also the entry of an app that has another uid now
+        for xl in "[$sm_a]" '[{"uid":"10234","label":"Bank","pkg":"p.bank"}]' '[]' '' '[{"uid":"101' "[{\"uid\":\"4294967296\"}]"; do
+            sm_new; sm_list "$xl"; printf "$sm_pk" > "$W/packages.list"; : > "$D/disable"; : > "$W/script.out"; at="list '$xl'"
+            a=$(cd "$D" && ls -A; cat .exclusion_list.json); export NM_FAKE_ABSENT=1; ks_run "$KM/nomount/service.sh"; rc=$?; unset NM_FAKE_ABSENT
+            [ "$rc" -eq 0 ] && [ ! -s "$W/sm.kmsg" ] && [ ! -s "$W/script.out" ] && [ ! -s "$L" ] && [ "$(cd "$D" && ls -A; cat .exclusion_list.json)" = "$a" ] ||
+                sm_bad="$sm_bad [$at: status $rc, log '$(cat "$W/sm.kmsg")', said '$(cat "$W/script.out" "$L")', files '$(cd "$D" && ls -A | tr '\n' ' ')']"
+        done
+        sm_end "service.sh in Safe Mode without a driver: it does nothing and logs nothing$ks_in"
+        sm_new; export NM_FAKE_ABSENT=1; ks_run "$KM/nomount/service.sh"; unset NM_FAKE_ABSENT
+        [ "$(grep -c '^<3>nomount: .*no NoMount driver answered' "$W/sm.kmsg")" -eq 2 ] || sm_bad=" log '$(cat "$W/sm.kmsg")'"
+        sm_end "service.sh without Safe Mode and without a driver: the exclusions and the isolated switch that no driver took are errors in the kernel log$ks_in"
+    done
+    unset ks_sh PACKAGES_LIST
 else
     if [ -n "$SCC" ] && [ -d /etc ]; then bad "nm.c with the soft restart's fake driver does not build"; cat "$W/ksu-cc.out"; else skp "soft restart (no C compiler or no /etc)"; fi
 fi
@@ -1778,7 +1872,15 @@ case "$1 ${2:-}" in
         case $mod in ""|/*) ;; *) mod="$HI/adb/modules/$mod" ;; esac
         [ -z "$json" ] || echo "["
         while read -r v f p; do
-            f=$(now "$f" "$p"); if [ "$f" = - ]; then [ -n "$json$mod" ] || echo "$v (whiteout)"; continue; fi; case $f in "${mod:+$mod/}"*) ;; *) continue ;; esac
+            f=$(now "$f" "$p")
+            if [ "$f" = - ]; then
+                # as nm: a whiteout is in the JSON too, but not with --mod
+                if [ -n "$mod" ]; then :
+                elif [ -n "$json" ]; then printf '%s  {\n    "virtual": "%s",\n    "whiteout": true\n  }' "$sep" "$v"; sep=",
+"; else echo "$v (whiteout)"; fi
+                continue
+            fi
+            case $f in "${mod:+$mod/}"*) ;; *) continue ;; esac
             if [ -n "$json" ]; then printf '%s  {\n    "virtual": "%s",\n    "real": "%s"\n  }' "$sep" "$v" "$f"; sep=",
 "; else echo "$v -> $f"; fi
         done < "$r"
@@ -2132,6 +2234,231 @@ hi_run HI_BEFORE='cp -a "$HI/zip/ya" "$HI/adb/modules_update/ya"; touch "$HI/adb
 hi_is "hot install: the update of another module still waits for the next boot" "other2 other flag other" \
     "$(cat "$HI/adb/modules_update/ya/system/etc/other.conf") $(cat "$HI/adb/modules/ya/system/etc/other.conf") $([ -f "$HI/adb/modules/ya/update" ] && echo flag) $(hi_nm see /system/etc/other.conf)"
 unset HI HI_PATH
+
+# --- names of files in the text of nm rule list, and what a hot install makes of it. A module can link to a folder that an app
+# writes in, so a name there can hold a line break, or the words that nm writes between and behind two paths. The real nm and the
+# real metainstall.sh with a driver that keeps its rules as records and lists the real path as d_path() gives it (NM_FAKE_DPATH):
+# the driver takes every byte but 0 and "/" in a name and escapes none of them. The modules inject into etc, as above.
+RT="$W/rt"; mkdir -p "$RT/bin"; RT=$(cd "$RT" && pwd -P); RA="$RT/adb"; RM="$RA/modules"; RP="$RT/app"; RTL='
+'
+SCC=$(command -v cc || command -v gcc || command -v clang || true)
+if [ -n "$SCC" ] && [ -d /etc ] && "$SCC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main "-DNM_MODULES_DIR=\"$RM\"" -DNM_DEFAULT_TARGETS='"etc"' -c "$R/userspace/src/nm.c" -o "$RT/nm.o" 2> "$RT/cc.out" &&
+   "$SCC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$RT/nm.o" -o "$RT/nm" 2>> "$RT/cc.out"; then
+    rto=; have timeout && rto="timeout 30"
+    rt_bad=
+    rt_end() { if [ -z "$rt_bad" ]; then ok "$1"; else bad "$1:$(printf %s "$rt_bad" | cut -c 1-1800)"; fi; rt_bad=; }
+    # - the text of the list. rt_list <arguments>: of the rules in $RT/list, lines as in NM_FAKE_RULE_FILE
+    rt_list() { NM_FAKE_RULE_FILE="$RT/list" NM_FAKE_PAGE=1000 $rto "$RT/nm" "$@" > "$RT/text" 2> "$RT/err"; rc=$?; }
+    # rt_rules: standard input between two usual rules, with ~ for a line break (the fake driver has it as the byte 1)
+    rt_rules() { { echo '0 0 0 0 0 /etc/plain /data/plain'; cat; echo '0 0 0 0 0 /etc/plain /data/plain'; } | tr '~' '\001' > "$RT/list"; }
+    # as many lines as rules, and the usual ones as they always were
+    rt_lines() {
+        n=$(wc -l < "$RT/list")
+        [ "$rc" -eq 0 ] && [ "$(wc -l < "$RT/text")" -eq "$n" ] && [ "$(grep -cxF '/etc/plain -> /data/plain' "$RT/text")" -eq 2 ] ||
+            rt_bad="$rt_bad [$at: $n rules, status $rc, $(wc -l < "$RT/text") lines: $(head -c 300 "$RT/text" | tr '\n' '|')]"
+    }
+    for t in 'in the middle|a~b' 'two in a row|a~~b' 'in front|~a' 'at the end|a~' 'nothing else|~' 'many|~~~~a~~~~b~~~~' 'the look of a rule|a~/system/bin/x (whiteout)~b'; do
+        at="line break ${t%%|*}"; t=${t#*|}
+        rt_rules <<EOF
+0 0 0 0 0 /etc/$t /data/$t
+0 0 0 0 0 /etc/$t /data/usual
+0 0 0 0 0 /etc/usual /data/$t
+4 0 0 0 0 /etc/$t -
+2 0 0 0 0 /etc/$t -
+8 0 0 0 0 /etc/$t /data/$t
+0 10123 10123 0 0 /etc/$t /data/$t
+0 0 4294967295 10100 10199 /etc/$t /data/$t
+EOF
+        # the blank before a path in a name is the byte 3 there
+        case $t in *' '*) continue ;; esac
+        for a in "rule list" list l; do
+            # shellcheck disable=SC2086
+            rt_list $a; rt_lines
+        done
+    done
+    rt_end "nm rule list: a rule with a line break in a name is one line, whatever kind of rule it is"
+    # a name across the end of nm's output buffer of 4096 bytes: the line break is the last byte in it, the first one behind it ...
+    for t in 4094 4095 4096 4097 4098; do
+        # in front of it stand "/etc/plain -> /data/plain" (26 bytes with its end), whole lines "/v<n> -> /r" (n + 9) and "/etc/a"
+        at="line break is byte $t"; a=$((t - 1 - 26 - 6))
+        { while [ "$a" -gt 400 ]; do echo "0 0 0 0 0 /v$(printf '%0191d' 0) /r"; a=$((a - 200)); done
+          echo "0 0 0 0 0 /v$(printf "%0$((a - 9))d" 0) /r"; echo '0 0 0 0 0 /etc/a~b /data/c~d'; } > "$RT/part"
+        rt_rules < "$RT/part"; rt_list rule list; rt_lines
+    done
+    rt_end "nm rule list: a rule with a line break at the end of the output buffer is one line"
+    echo "0 0 0 0 0 /etc/a~b $RM/m/c~d" | rt_rules; rt_list rule list "--mod=$RM/m"
+    [ "$rc" -eq 0 ] && [ "$(wc -l < "$RT/text")" -eq 1 ] || rt_bad=" status $rc, $(tr '\n' '|' < "$RT/text")"
+    rt_end "nm rule list --mod: a rule with a line break in its names is one line"
+    printf '%s\n' '0 0 0 0 0 /etc/a~~b"\ /data/~c' '4 0 0 0 0 /etc/~ -' | rt_rules; rt_list rule list --json
+    printf '[\n  {\n    "virtual": "/etc/plain",\n    "real": "/data/plain"\n  },\n  {\n    "virtual": "/etc/a\\u000a\\u000ab\\"\\\\",\n    "real": "/data/\\u000ac"\n  },\n  {\n    "virtual": "/etc/\\u000a",\n    "whiteout": true\n  },\n  {\n    "virtual": "/etc/plain",\n    "real": "/data/plain"\n  }\n]\n' > "$RT/want"
+    [ "$rc" -eq 0 ] && cmp -s "$RT/text" "$RT/want" || rt_bad=" status $rc: $(diff "$RT/want" "$RT/text")"
+    rt_end "nm rule list --json: a line break in a name is the escape u000a, as ever"
+
+    # the names that a module or a user gives its files, one in each line; the last two are as long as a name can be
+    { cat <<'EOF'
+two  blanks
+ blank in front
+it's "quoted"
+back\slash
+back\\slash\
+a\nb
+a\012b\x0a\u000ac
+$(id) `id` $HOME ${x}
+* ? [a-z] {b}
+%s%n &;|<>#!
+~home
+-n
+--opaque
+a->b
+(whiteout)
+[UID: 5]
+Привет, мир
+中文 名称
+العربية
+नमस्ते
+é ß İ ı
+🏦👨‍👩‍👧
+EOF
+      echo 'blank behind '; printf '%0255d\n' 0; awk 'BEGIN { for (i = 0; i < 127; i++) printf "\320\226"; print "x" }'; } > "$RT/names"
+    : > "$RT/list"; : > "$RT/want"
+    while IFS= read -r t; do
+        while IFS='|' read -r a b; do
+            case $a in 4*|2*) echo "$a /etc/$t -"; printf '%s\n' "/etc/$t$b" >> "$RT/want" ;; *) echo "$a /etc/$t /data/$t"; printf '%s\n' "/etc/$t -> /data/$t$b" >> "$RT/want" ;; esac
+        done <<'EOF'
+0 0 0 0 0|
+4 0 0 0 0| (whiteout)
+2 0 0 0 0| (virtual dir)
+8 0 0 0 0| (opaque)
+0 10123 10123 0 0| [UID: 10123]
+4 10000 19999 0 0| (whiteout) [UID: 10000-19999]
+8 0 4294967295 10100 10199| (opaque) [UID: 0-4294967295 excl 10100-10199]
+EOF
+    done < "$RT/names" > "$RT/list"
+    rt_list rule list; [ "$rc" -eq 0 ] && cmp -s "$RT/text" "$RT/want" || rt_bad=" status $rc: $(diff "$RT/want" "$RT/text" | head -n 6)"
+    rt_end "nm rule list: blanks, quotes, backslashes, shell signs and other alphabets in names stand there byte for byte"
+
+    # the rules in Android's log (dump_rules, and the button of the page): the text is read line by line there as well
+    mkdir -p "$RT/log/bin"; cp "$R/module/common.sh" "$RT/log/"; cp "$RT/nm" "$RT/log/bin/nm"
+    printf '#!/bin/sh\nfor a; do :; done; printf "%%s\\n" "$a" >> "%s"\n' "$RT/logged" > "$RT/bin/log"; chmod +x "$RT/bin/log"
+    # shellcheck disable=SC2016
+    rt_dump() { : > "$RT/logged"; NM_FAKE_RULE_FILE="$RT/list" MODDIR="$RT/log" PATH="$RT/bin:$PATH" $rto $rt_sh -c '. "$MODDIR/common.sh"; dump_all_rules_logcat now' > "$RT/err" 2>&1; }
+
+    # - the hot install
+    sed -e "s|/data/adb|$RA|g" -e "s|/system/bin/toybox|$RT/bin/toybox|g" "$R/module/metainstall.sh" > "$RT/metainstall.sh"
+    printf '#!/bin/sh\nexit 1\n' > "$RT/bin/toybox"; chmod +x "$RT/bin/toybox"
+    export NM_FAKE_DPATH=1 NM_FAKE_PAGE=20
+    rt_state=
+    rt_nm() { NM_FAKE_STATE="${rt_state:-$RT/state}" $rto "$RT/nm" "$@" >> "$RT/out" 2>&1; }
+    rt_file() { mkdir -p "${1%/*}" && printf '%s\n' "$2" > "$1"; }
+    # a phone with the module link, which has a link to the folder of the app, and two others
+    rt_new() {
+        rm -rf "$RA" "$RP" "$RT/state" "$RT/hand" "$RT/hand.d" "$RT/update"
+        mkdir -p "$RT/state" "$RP" "$RA/nomount" "$RM/nomount/bin" "$RM/link/etc" "$RT/update"; : > "$RT/state/rules"
+        cp "$RT/nm" "$RM/nomount/bin/nm"; echo id=link > "$RM/link/module.prop"; ln -s "$RP" "$RM/link/etc/nmrt-app"; rt_file "$RP/a.png" picture; rt_file "$RP/payload" "of the app"
+        for m in one two; do rt_file "$RM/$m/module.prop" "id=$m"; rt_file "$RM/$m/etc/nmrt-$m" "$m"; done
+    }
+    rt_load() { for m in "$@"; do rt_nm module load "$RM/$m"; done; }
+    # rt_install <id> [script of the module]: an update with the same files, or with those that rt_update has prepared
+    rt_update() { cp -a "$RM/$1" "$RT/update/$1"; }
+    rt_install() {
+        [ -d "$RT/update/$1" ] || rt_update "$1"; mkdir -p "$RA/modules_update"; mv "$RT/update/$1" "$RA/modules_update/$1"; : > "$RT/out"
+        # shellcheck disable=SC2016
+        (unset KSU_HAS_HOT_INSTALL; export KSU=true MODID="$1" MODULE_HOT_INSTALL_REQUEST=true MODULE_HOT_RUN_SCRIPT="${2:-}" NOMOUNT_DATA="$RA/nomount" NM_FAKE_STATE="$RT/state"
+            PATH="$RT/sh:$RT/bin:$PATH" $rto $rt_sh -c 'install_module() { :; }; ui_print() { echo "$*"; }; sleep() { :; }; cd /; . "$1"; wait' sh "$RT/metainstall.sh") >> "$RT/out" 2>&1
+        grep -q '^- Module hot install requested!' "$RT/out" && [ ! -e "$RA/modules_update/$1" ] || rt_bad="$rt_bad [$at: the hot install did not run: $(tail -n 3 "$RT/out" | tr '\n' ';')]"
+    }
+    rt_sorted() { LC_ALL=C sort "$1/rules"; }
+    rt_before() { rt_sorted "$RT/state" > "$RT/before"; }
+    # the rules that are there now and were not before, without those that a load of the module gives on a phone without any
+    rt_more() {
+        rm -rf "$RT/fresh"; mkdir "$RT/fresh"; : > "$RT/fresh/rules"; rt_state="$RT/fresh"; rt_load "$1"; rt_state=
+        { cat "$RT/before"; rt_sorted "$RT/fresh"; } | LC_ALL=C sort -u > "$RT/may"; rt_sorted "$RT/state" | LC_ALL=C comm -13 "$RT/may" -
+    }
+    rt_short() { printf '%s' "$1" | sed "s|$RT|.|g" | tr '\n\001\003' ';~ ' | cut -c 1-400; }
+    rt_none() { more=$(rt_more "$1"); [ -z "$more" ] || rt_bad="$rt_bad [$at: new rules $(rt_short "$more")]"; }
+    # no rule of these modules is lost
+    rt_kept() { for m in "$@"; do grep -qxF "0 0 0 0 0 /etc/nmrt-$m $RM/$m/etc/nmrt-$m" "$RT/state/rules" || rt_bad="$rt_bad [$at: the rule of $m is gone]"; done; }
+    # what the app makes. $1 stands in its names between the first letter and the text that is to become a rule
+    rt_evil() {
+        rt_file "$RP/dir/x" x
+        for t in "r$1/system/bin/nmrt -> $RP/payload" "w$1/system/etc/nmrt-hidden (whiteout)" "o$1/system/app/nmrt -> $RP/dir (opaque)" "t$1/system/bin/nmrt-tail -> $RP/payload$1x"; do rt_file "$RP/$t" "of the app"; done
+    }
+    for rt_sh in sh "env ASH_STANDALONE=1 busybox ash" mksh; do
+        case $rt_sh in *busybox*) rt_t=busybox rt_in=' (BusyBox)' ;; mksh) rt_t=mksh rt_in=' (mksh)' ;; *) rt_t=sh rt_in= ;; esac
+        have "$rt_t" || { skp "names of files in a hot install, in $rt_t ($rt_t missing)"; continue; }
+        rm -rf "$RT/sh"; mkdir "$RT/sh"; [ "$rt_t" = busybox ] || { printf '#!/bin/sh\nexec "$@"\n' > "$RT/sh/busybox"; chmod +x "$RT/sh/busybox"; }
+        for t in 'a~b' 'a~~b' '~'; do
+            at="name $t"; echo "0 0 0 0 0 /etc/$t /data/$t" | rt_rules; rt_dump
+            [ "$(tail -n 1 "$RT/logged")" = 'rules dump end (total 3 rules)' ] || rt_bad="$rt_bad [$at: $(tail -n 1 "$RT/logged") $(cat "$RT/err")]"
+        done
+        rt_end "the rules in Android's log: a rule with a line break in its names is one rule$rt_in"
+
+        at='usual names'; rt_new; rt_file "$RP/a file/b c.png" x; rt_load link one two; rt_before; rt_install one; rt_none one
+        at='usual names, the module with the link'; rt_install link
+        rt_sorted "$RT/state" | cmp -s "$RT/before" - || rt_bad="$rt_bad [$at: before $(rt_short "$(cat "$RT/before")") now $(rt_short "$(rt_sorted "$RT/state")")]"
+        rt_end "hot install with a module that links to the folder of an app, usual names: the rules are those of before$rt_in"
+        # an empty line ends the list of the rules that are there now
+        at='another module'; rt_new; rt_evil "$RTL$RTL"; rt_load link one two; rt_before; rt_install one; rt_none one; rt_kept one two
+        at='one more after it'; rt_before; rt_install two; rt_none two; rt_kept one two
+        rt_end "hot install of another module: a name with an empty line in it, made by an app, sets no rule$rt_in"
+        at='the module with the link'; rt_new; rt_evil "$RTL"; rt_load one link two; rt_before; rt_install link; rt_none link; rt_kept one two
+        rt_end "hot install of the module that links to the folder of an app: a name with a line break in it sets no rule$rt_in"
+        # files that come and go while the install runs, between the old rules and the new ones; the module's own script does it here
+        at='names that come'; rt_new; rt_load link one two; rt_before; rt_update link
+        printf 'cd "%s" || exit\nn="\n\n"\nmkdir -p "r$n/system/bin/nmrt -> $PWD" "w$n/system/etc"; : > "r$n/system/bin/nmrt -> $PWD/payload"; : > "w$n/system/etc/nmrt-hidden (whiteout)"\n' "$RP" > "$RT/update/link/hot.sh"
+        rt_install link hot.sh; [ -e "$RP/w$RTL$RTL/system/etc/nmrt-hidden (whiteout)" ] || rt_bad="$rt_bad [$at: the script did not run]"
+        # what the name says was a rule once: its file is there, a rule is not
+        rt_none link; rt_kept one two
+        at='names that go'; rt_new; rt_evil "$RTL$RTL"; rt_load link one two; rt_before; rt_update link; printf 'rm -rf "%s"/[rwt]*\n' "$RP" > "$RT/update/link/hot.sh"
+        rt_install link hot.sh; rt_none link; rt_kept one two
+        rt_end "hot install: names with line breaks that come or go while it runs set no rule$rt_in"
+
+        # the words of nm in a name: whatever the script takes for a path or a file there, no rule comes of it that nobody made
+        rt_there=
+        for t in ' -> ' ' (whiteout)' ' (opaque)' ' (virtual dir)' ' [UID: 5]' ' [UID: ' ' (whiteout) -> '; do
+            at="'$t'"; rt_new
+            for n in "p$t" p "q$t/r" q/r "s$t$RP/payload" "u$t$RP/payload (opaque)" "v$t$RP/payload (whiteout)" "w$t$RP/payload -> $RP/payload"; do rt_file "$RP/$n" "of the app"; done
+            rt_load link one two; rt_before; rt_install one; rt_none one; rt_kept one two
+            rt_before; rt_install link; rt_kept one two; more=$(rt_more link)
+            [ -z "$more" ] || rt_there="$rt_there [$at: new rules $(rt_short "$more")]"
+            [ -z "$(printf '%s\n' "$more" | grep . | grep -v '^[0-9]* 0 0 0 0 /etc/nmrt-app/')" ] || rt_bad="$rt_bad [$at: new rules $(rt_short "$more")]"
+        done
+        rt_end "hot install: the words that nm writes between and behind paths, in a name made by an app, set no rule outside of the linked folder$rt_in"
+        rt_bad=$rt_there; rt_end "hot install: the words that nm writes between and behind paths, in a name made by an app, set no rule in the linked folder$rt_in"
+        # a list that writes a line break as other signs: there can be a file that is called like that. The update has no link any more
+        at='the text of a name'; rt_new; rt_file "$RP/n${RTL}x" x; rt_file "$RP/k$RTL${RTL}y" y; rt_load link one two; rt_before
+        NM_FAKE_STATE="$RT/state" $rto "$RT/nm" rule list > "$RT/text"
+        while IFS= read -r t; do t=${t##*" -> "}; case $t in "$RP"/*) [ -e "$t" ] || rt_file "$t" twin ;; esac; done < "$RT/text"
+        rt_update link; rm "$RT/update/link/etc/nmrt-app"; : > "$RT/update/link/etc/nmrt-new"; rt_install link; rt_none link; rt_kept one two
+        rt_end "hot install: a file that is called as the list writes a name with a line break gets no rule$rt_in"
+
+        # and the rules that have to come back do so, with every usual name: those of a module that comes later, those made by hand, a
+        # hidden file, a replaced folder; the rules for some uids are never taken
+        for d in current older; do
+            [ "$d" = current ] || export NM_FAKE_ONE_PAGE=1 NM_FAKE_NO_END=1
+            at="$d driver"; rt_new; rt_load link; rt_file "$RM/zz/module.prop" id=zz
+            while IFS= read -r t; do
+                for m in later hand gone uid; do rt_file "$RM/one/etc/nmrt/$m/$t" one; done; rt_file "$RM/one/etc/nmrt/dir/$t/f" one; : > "$RM/one/etc/nmrt/dir/$t/.replace"
+                rt_file "$RM/zz/etc/nmrt/later/$t" zz; rt_file "$RT/hand/$t" hand; rt_file "$RT/hand.d/$t/g" hand
+            done < "$RT/names"
+            rt_load one two zz
+            while IFS= read -r t; do
+                rt_nm rule add "/etc/nmrt/hand/$t" "$RT/hand/$t"; rt_nm rule add --whiteout "/etc/nmrt/gone/$t"; rt_nm rule add --opaque "/etc/nmrt/dir/$t" "$RT/hand.d/$t"
+                rt_nm rule add --uid 10123 "/etc/nmrt/uid/$t" "$RT/hand/$t"; rt_nm rule add --whiteout --uid-range 1-4294967295 --uid-excluded 10100-10199 "/etc/nmrt/uid/$t"
+            done < "$RT/names"
+            rt_before; n=$(wc -l < "$RT/names")
+            a=$(grep -c "^0 0 0 0 0 /etc/nmrt/later/.*$RM/zz/\|^0 0 0 0 0 /etc/nmrt/hand/.*$RT/hand/\|^4 0 0 0 0 /etc/nmrt/gone/\|^8 0 0 0 0 /etc/nmrt/dir/.*$RT/hand.d/\|^[04] 1[0-9]* [1-9].* /etc/nmrt/uid/" "$RT/before")
+            [ "$a" -eq $((n * 6)) ] || rt_bad="$rt_bad [$at: $a rules before the install, wanted $((n * 6))]"
+            rt_install one; rt_sorted "$RT/state" > "$RT/after"; cmp -s "$RT/before" "$RT/after" || rt_bad="$rt_bad [$at: $(rt_short "$(diff "$RT/before" "$RT/after")")]"
+            grep -q '^- No need to reboot!' "$RT/out" || rt_bad="$rt_bad [$at: it asks for a reboot]"
+            unset NM_FAKE_ONE_PAGE NM_FAKE_NO_END
+        done
+        rt_end "hot install: rules of a later module and rules made by hand, that hide, replace or are for some uids, are as before with every usual name$rt_in"
+    done
+    unset NM_FAKE_DPATH NM_FAKE_PAGE
+else
+    if [ -n "$SCC" ] && [ -d /etc ]; then bad "nm.c for the names in nm rule list does not build"; cat "$RT/cc.out"; else skp "names of files in nm rule list and in a hot install (no C compiler or no /etc)"; fi
+fi
 
 # --- kernel/setup.sh on an existing clone (local bare repo as the remote, no network)
 if have git && realpath --relative-to=/ / >/dev/null 2>&1; then

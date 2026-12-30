@@ -89,6 +89,12 @@ const api = run(async (c) => { cmds.push(c); return { errno: 0, stdout: '', stde
         const got = require('child_process').spawnSync('sh', ['-c', cmd], { encoding: 'utf8' }).stdout;
         if (got !== want.join('\n') + '\n') fail(`rule command arguments: ${JSON.stringify(got)}`);
     }
+    // a name with line breaks, made by an app in a folder that a module links to: taken out and put back it is that one rule
+    const broken = { virtual: "/etc/a\n\n/system/bin/x -> /data/y (whiteout)\n", real: '/data/a\n\nb\n', uid: undefined };
+    for (const [cmd, want] of [[rules.ruleAddCmd(broken), ['rule', 'add', broken.virtual, broken.real]], [rules.ruleDelCmd(broken), ['rule', 'del', broken.virtual]]]) {
+        const got = require('child_process').spawnSync('sh', ['-c', cmd.replace('printf "%s\\n"', 'printf "%s\\0"')], { encoding: 'utf8' }).stdout;
+        if (got !== want.join('\0') + '\0') fail(`rule command for a name with line breaks: ${JSON.stringify(got)}`);
+    }
     await api.addExclusion('10123', 'x', 'p');
     if (!cmds.includes('/nm uid add 10123')) fail(`numeric uid not passed through: ${JSON.stringify(cmds)}`);
 
