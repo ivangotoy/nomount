@@ -1,0 +1,110 @@
+/*
+ * What others hold while rules come and go: rmmod with a process inside the driver, and a mount of another tool on the name of
+ * a rule.
+ */
+#include "kernel.h"
+
+static void hosts(void)
+{
+    boot();
+    make_file("/data/mod/hosts", "module"); make_file("/data/mod/hosts2", "module 2"); make_file("/data/tool/hosts", "tool");
+}
+CASE(rmmod_unused, "rmmod of a driver that never had a rule, also with an excluded app: it goes, and can be loaded again")
+{
+    boot();
+    must(uid_exclude(10256));
+    expect_ok("rmmod", rmmod());
+    must(load());
+    expect_ok("rmmod after the reload", rmmod());
+}
+CASE(rmmod_refused, "rmmod once a rule was used: refused, also when the rule is gone, and the rules go on working")
+{
+    hosts();
+    expect_error("a rule that cannot be", rule("/system/etc/hosts", "/data/mod/none"), ENOENT);
+    must(rule("/system/etc/hosts", "/data/mod/hosts"));
+    expect_str("rmmod", error_name(rmmod()), "EAGAIN");
+    expect_str("the rule works", cat(10001, "/system/etc/hosts"), "module");
+    must(rule_hide("/system/etc/passwd"));
+    must(rule_del("/system/etc/hosts")); must(rule_del("/system/etc/passwd"));
+    expect_str("rmmod without a rule left", error_name(rmmod()), "EAGAIN");
+    expect_str("stock", cat(10001, "/system/etc/hosts"), "stock hosts");
+    expect_int("one use count for all rules", this_module.refs, 1);
+}
+CASE(rmmod_hide_only, "the same when the only rule hides a name")
+{
+    boot();
+    must(rule_hide("/system/etc/passwd"));
+    expect_str("rmmod", error_name(rmmod()), "EAGAIN");
+}
+
+/* the tool mounted its file first, then the rule comes */
+CASE(mount_first, "a rule on a name with a bind mount of another tool: the mount stays and wins, the rule holds when it is taken off")
+{
+    hosts();
+    bind_mount("/data/tool/hosts", "/system/etc/hosts");
+    expect_str("before", cat(10001, "/system/etc/hosts"), "tool");
+    must(rule("/system/etc/hosts", "/data/mod/hosts"));
+    for (int i = 0; i < 2; i++) {
+        expect_str("with the rule", cat(10001, "/system/etc/hosts"), "tool");
+        expect_str("the list", ls(10001, "/system/etc"), "hosts passwd");
+        settle();
+    }
+    expect_ok("umount", sys_umount("/system/etc/hosts"));
+    expect_str("without the mount", cat(10001, "/system/etc/hosts"), "module");
+    must(rule_del("/system/etc/hosts"));
+    expect_str("without the rule", cat(10001, "/system/etc/hosts"), "stock hosts");
+}
+CASE(mount_outlives_rule, "the rule is deleted, or hides the name, while the mount is there: the mount stays")
+{
+    for (int hide = 0; hide < 2; hide++) {
+        if (!hide) { hosts(); bind_mount("/data/tool/hosts", "/system/etc/hosts"); }
+        must(hide ? rule_hide("/system/etc/hosts") : rule("/system/etc/hosts", "/data/mod/hosts"));
+        expect_str("with the rule", cat(10001, "/system/etc/hosts"), "tool");
+        must(rule_del("/system/etc/hosts"));
+        expect_str("without it", cat(10001, "/system/etc/hosts"), "tool");
+    }
+    expect_ok("umount", sys_umount("/system/etc/hosts"));
+    expect_str("stock", cat(10001, "/system/etc/hosts"), "stock hosts");
+}
+/* the rule first, then the tool mounts over it */
+CASE(mount_on_rule, "a mount on the file of a rule stays: when the rule changes or goes, and when an excluded app looks")
+{
+    hosts();
+    must(rule("/system/etc/hosts", "/data/mod/hosts")); must(uid_exclude(10256));
+    expect_str("the rule", cat(10001, "/system/etc/hosts"), "module");
+    bind_mount("/data/tool/hosts", "/system/etc/hosts");
+    expect_str("the excluded app", cat(10256, "/system/etc/hosts"), "tool");
+    expect_str("the others", cat(10001, "/system/etc/hosts"), "tool");
+    must(rule("/system/etc/hosts", "/data/mod/hosts2"));
+    expect_str("another file in the rule", cat(10001, "/system/etc/hosts"), "tool");
+    must(rule_del("/system/etc/hosts"));
+    expect_str("no rule", cat(10001, "/system/etc/hosts"), "tool");
+    expect_ok("umount", sys_umount("/system/etc/hosts"));
+    expect_str("stock", cat(10001, "/system/etc/hosts"), "stock hosts");
+}
+CASE(mount_on_folder, "a replaced folder with a mount of another tool on it: the mount stays and wins")
+{
+    boot();
+    make_file("/system/app/Foo/base.apk", "stock"); make_file("/data/tool/Foo/t.apk", "tool"); make_file("/data/B/b.apk", "B");
+    bind_mount("/data/tool/Foo", "/system/app/Foo");
+    must(rule_replace("/system/app/Foo", "/data/B"));
+    expect_str("with the rule", cat(10001, "/system/app/Foo/t.apk"), "tool");
+    must(rule_del("/system/app/Foo"));
+    expect_str("without it", ls(10001, "/system/app/Foo"), "t.apk");
+    expect_ok("umount", sys_umount("/system/app/Foo"));
+    expect_str("stock", ls(10001, "/system/app/Foo"), "base.apk");
+}
+CASE(mount_fuse_listed, "the same on FUSE, where a listing goes over the cached names")
+{
+    boot();
+    mount_fs(FS_FUSE, "/storage", 0);
+    make_file("/storage/dir/a", "stock"); make_file("/data/mod/a", "module"); make_file("/data/tool/a", "tool");
+    bind_mount("/data/tool/a", "/storage/dir/a");
+    must(rule("/storage/dir/a", "/data/mod/a"));
+    for (int i = 0; i < 2; i++) {
+        expect_str("the list", ls(10001, "/storage/dir"), "a");
+        expect_str("the file", cat(10001, "/storage/dir/a"), "tool");
+    }
+    expect_ok("umount", sys_umount("/storage/dir/a"));
+    expect_str("without the mount", cat(10001, "/storage/dir/a"), "module");
+}

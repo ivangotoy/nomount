@@ -614,9 +614,9 @@ static bool flush_work(struct work_struct *w)
 
 /* ---- module, kobject, keys (kernel/module/main.c, security/keys/key.c) ---- */
 struct kobject { struct kobject *parent; unsigned int state_in_sysfs:1; };
-struct module { const char *name; struct { struct kobject kobj; } mkobj; int refs; bool live; };
+struct module { const char *name; struct { struct kobject kobj; } mkobj; int refs; bool live; int pinned; /* of refs: taken by the driver itself */ };
 static struct kobject module_folder;
-static struct module this_module = { "nomount", { { &module_folder, 1 } }, 0, false };
+static struct module this_module = { "nomount", { { &module_folder, 1 } }, 0, false, 0 };
 #define THIS_MODULE (&this_module)
 #define kobject_del(k) ((void)((k)->state_in_sysfs = 0))
 #define kobject_add(k, p, ...) ((k)->parent = (p), (k)->state_in_sysfs = 1, 0)
@@ -633,6 +633,12 @@ static bool module_get(struct module *m)
 {
     if (m && !m->live) return false;
     if (m) m->refs++;
+    return true;
+}
+static bool __attribute__((unused)) try_module_get(struct module *m)
+{
+    if (!module_get(m)) return false;
+    if (m) m->pinned++;
     return true;
 }
 static void module_put(struct module *m)

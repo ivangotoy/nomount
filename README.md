@@ -86,7 +86,7 @@ The NoMount module includes a built-in **WebUI** that allows you to easily contr
 
 Since NoMount operates at the VFS layer, it requires kernel-level integration. However, how you get this integration depends on your device:
 
-* **Standard GKI Kernels (5.10+):** You **DO NOT** need to modify your kernel. The NoMount release ZIP includes pre-compiled LKMs (Loadable Kernel Modules) that will inject the VFS subsystem automatically upon flashing.
+* **Standard GKI Kernels (5.10+):** You **DO NOT** need to modify your kernel. The NoMount release ZIP includes pre-compiled LKMs (Loadable Kernel Modules) that will inject the VFS subsystem automatically upon flashing. Once a rule was used, `rmmod nomount` is refused: the driver stays loaded until the next reboot.
 * **Legacy Kernels (< 5.10) and Strict Kernels:** If you are on an older kernel (e.g., 4.14, 4.19) or a strictly locked kernel (e.g., Sultan kernels with `CONFIG_INTEGRATED_MODULES=y`), the pre-compiled LKMs will not load. You will need to integrate NoMount directly into your kernel source or compile a specific LKM for your device.
 
 For detailed instructions on how to patch your kernel source or compile a custom LKM, please read [kernel/README.md](kernel/README.md). Its setup script takes the source from upstream (maxsteeel/nomount), without this fork's changes; for these, use `kernel/src` of this repository.

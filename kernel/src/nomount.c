@@ -537,6 +537,8 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         }
     }
     if ((whiteout && !inode) || match_rule) return 1;
+    /* an entry that is not valid takes the mounts on it along */
+    if (unlikely(d_mountpoint(dentry)) && (has_rule || (inode && nm_inode_is_virtual(inode)))) return 1;
     if (inode && nm_inode_is_virtual(inode)) {
         if (!has_rule && bound && bound->backing_child)
             return nm_revalidate_backing_child(parent_inode, inode, name, dentry, bound, flags);
@@ -975,7 +977,7 @@ static void nm_check_listed(struct dentry *dir)
         if ((d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(nm_node_name(child), child->name_len)))) {
             nm_hijack_dentry_ops(d_inode(dir), d, false);
             /* no memory for the table: the next one looks it up */
-            if (unlikely(!nm_is_our_dops(nm_get_nm_iop(smp_load_acquire(&d_inode(dir)->i_op)), READ_ONCE(d->d_op)))) d_drop(d);
+            if (unlikely(!nm_is_our_dops(nm_get_nm_iop(smp_load_acquire(&d_inode(dir)->i_op)), READ_ONCE(d->d_op))) && !d_mountpoint(d)) d_drop(d);
             dput(d);
         }
         nm_node_put(child);
@@ -2754,7 +2756,11 @@ static int nm_unlink_branch_locked(struct nm_node *node, bool keep_anchor)
 static void nm_drop_child_dentry(struct dentry *dir, const char *name, size_t len)
 {
     struct dentry *d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(name, len));
-    if (d) { d_drop(d); dput(d); }
+    if (!d) return;
+    /* what another tool mounted on the name stays; without the mount the revalidation of the driver finds the rule */
+    if (!d_mountpoint(d)) d_drop(d);
+    else if (nm_get_nm_iop(smp_load_acquire(&d_inode(dir)->i_op))) nm_hijack_dentry_ops(d_inode(dir), d, false);
+    dput(d);
 }
 
 static int nm_open_native_dir(const char *path, struct path *out)
@@ -2874,6 +2880,18 @@ static int nm_unwrap_virtual_backing(struct path *path)
     return 0;
 }
 
+/* The first rule keeps the driver loaded until the next boot. A process can be inside a hook (a lookup that waits for the disk)
+ * or stand in an injected folder without a use count, and the exit cannot wait for either */
+static int nm_pin_driver_locked(void)
+{
+#ifdef MODULE
+    if (nm_pinned) return 0;
+    if (!try_module_get(THIS_MODULE)) return -ESHUTDOWN; /* rmmod is on its way */
+#endif
+    nm_pinned = true;
+    return 0;
+}
+
 static int nm_prepare_rule(const char *r_path, u32 flags, unsigned int uid, unsigned int uid_end,
                            unsigned int deny_start, unsigned int deny_end, struct nm_rule *out)
 {
@@ -2904,14 +2922,15 @@ static int nm_prepare_rule(const char *r_path, u32 flags, unsigned int uid, unsi
             path_put(&out->r_path);
             return -EINVAL;
         }
-        if ((err = nm_hijack_superblock(out->r_path.dentry->d_sb, false))) {
+        if ((err = nm_pin_driver_locked()) || (err = nm_hijack_superblock(out->r_path.dentry->d_sb, false))) {
             path_put(&out->r_path);
             return err;
         }
         if (S_ISDIR(inode->i_mode)) out->flags |= NM_FLAG_IS_DIR;
         out->d_type = nm_mode_to_dtype(inode->i_mode);
+        return 0;
     }
-    return 0;
+    return nm_pin_driver_locked();
 }
 
 static inline void nm_copy_rule(struct nm_rule *dst, const struct nm_rule *src)
