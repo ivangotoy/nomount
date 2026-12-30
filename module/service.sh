@@ -13,23 +13,24 @@ PACKAGES_LIST="${PACKAGES_LIST:-/data/system/packages.list}"
 
 # $1, the saved list, with the uid Android has for each package now: an app that is installed again gets another one.
 # packages.list has a line "name uid ..." per package, the uid without the user (100000 for each). The page writes an
-# entry as {"uid":"..","label":"..","pkg":".."}; a quote in a label is escaped, so "},{" is only between two of them.
+# entry as {"uid":"..","label":"..","pkg":".."}; a quote in a label is escaped, so "},{"uid":" is only between two of them.
 # BusyBox takes a bare { in a pattern for a repeat count.
 current_uids() {
     printf '%s\n' "$1" | awk -v list="$PACKAGES_LIST" '
         BEGIN { while ((getline line < list) > 0) { split(line, f, " "); if (f[2] ~ /^[0-9]+$/) app[f[1]] = f[2] } }
         {
-            n = split($0, entry, /"[}],[{]"/)
+            head = "[{\"uid\":\""
+            if (index($0, head) != 1) { print; next }
+            n = split(substr($0, length(head) + 1), entry, /"[}],[{]"uid":"/)
             for (i = 1; i <= n; i++) {
                 e = entry[i]
-                if (match(e, /^(\[[{]")?uid":"[0-9]+"/)) {
-                    end = RLENGTH; uid = substr(e, 1, end - 1); sub(/.*"/, "", uid)
-                    pkg = e; sub(/"[}]\]$/, "", pkg)
-                    if (!sub(/.*","pkg":"/, "", pkg)) pkg = ""
-                    if (pkg in app && app[pkg] % 100000 != uid % 100000)
-                        e = substr(e, 1, end - 1 - length(uid)) sprintf("%.0f", uid - uid % 100000 + app[pkg] % 100000) substr(e, end)
+                if (match(e, /^[0-9]+"/)) {
+                    uid = substr(e, 1, RLENGTH - 1); rest = substr(e, RLENGTH)
+                    pkg = rest; sub(/"[}]\]$/, "", pkg)
+                    if (sub(/.*","pkg":"/, "", pkg) && pkg in app && app[pkg] % 100000 != uid % 100000)
+                        e = sprintf("%.0f", uid - uid % 100000 + app[pkg] % 100000) rest
                 }
-                printf "%s%s", (i > 1 ? "\"},{\"" : ""), e
+                printf "%s%s", (i > 1 ? "\"},{\"uid\":\"" : head), e
             }
             print ""
         }'
@@ -44,7 +45,8 @@ if [ -f "$EXCLUSION_JSON" ]; then
     uids=$(list_uids "$list")
     if [ "$list" != "$saved" ]; then
         tmp="$EXCLUSION_JSON.tmp$$"
-        printf '%s' "$list" > "$tmp" && [ "$(cat "$tmp")" = "$list" ] && mv -f "$tmp" "$EXCLUSION_JSON" || rm -f "$tmp"
+        # on the disk before the rename: a power cut would leave an empty list. boot-completed.sh clears a leftover
+        printf '%s' "$list" > "$tmp" && [ "$(cat "$tmp")" = "$list" ] && sync && mv -f "$tmp" "$EXCLUSION_JSON" || rm -f "$tmp"
         # after a soft restart the driver still has the old one, which can be the uid of another app now
         for uid in $(list_uids "$saved"); do
             echo "$uids" | grep -qx "$uid" || "$LOADER" uid del "$uid" >/dev/null 2>&1

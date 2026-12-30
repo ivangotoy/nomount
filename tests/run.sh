@@ -522,6 +522,10 @@ at='excluded again by hand meanwhile'; ex_run "$ex_pk" '[{"uid":"10234","label":
 ex_end "service.sh: an excluded app that was installed again is excluded under its new uid, and saved with it$ex_in"
 ex_l='[{"uid":"10234","label":"a \"uid\":\"5\"},{\"uid\":\"6\" & \\ \u0001 b","pkg":"p.bank"},{"uid":"10400","label":"Бг","pkg":"p.x"}]'
 at='label'; ex_run "$ex_pk" "$ex_l" 'uid del 10234\nuid add 10301 10400' "$(printf '%s' "$ex_l" | sed 's/10234/10301/')"
+for ex_n in '},{' 'x\"},{' '\"},{\"uid\":\"7\",\"label\":\"' '\\'; do
+    ex_l='[{"uid":"10234","label":"'$ex_n'","pkg":"p.bank"},{"uid":"10234","label":"'$ex_n'","pkg":"p.bank"},{"uid":"10400","label":"x","pkg":"p.x"}]'
+    at="label $ex_n"; ex_run "$ex_pk" "$ex_l" 'uid del 10234\nuid add 10301 10400' "$(printf '%s' "$ex_l" | sed 's/10234/10301/g')"
+done
 ex_end "service.sh: a new uid leaves the names in the saved list as they are$ex_in"
 ex_l='[{"uid":"10234","label":"Bank","pkg":"p.bank"}]'
 at='no packages.list'; ex_run '' "$ex_l" 'uid add 10234' "$ex_l"
@@ -532,6 +536,16 @@ at='typed by hand'; ex_l='[{"uid":"10234","label":"UID: 10234","pkg":"System/Man
 at='another shape'; ex_l='[ {"pkg": "p.bank", "uid":"10234"} ]'; ex_run "$ex_pk" "$ex_l" 'uid add 10234' "$ex_l"
 ex_end "service.sh: a saved exclusion stays as it is when Android names no other uid for the app$ex_in"
 done
+# a power cut after the rename must not leave the new list empty: its text is on the disk before
+reset_state; printf '%s' '[{"uid":"10234","label":"Bank","pkg":"p.bank"}]' > "$D/.exclusion_list.json"; printf "$ex_pk" > "$W/packages.list"
+printf '#!/bin/sh\necho "sync $(cat "%s"/.exclusion_list.json.tmp* 2>&1)" >> "%s"\n' "$D" "$W/order" > "$S/sync"
+printf '#!/bin/sh\necho mv >> "%s"\nPATH="%s" exec mv "$@"\n' "$W/order" "${PATH#"$S:"}" > "$S/mv"; chmod +x "$S/sync" "$S/mv"; : > "$W/order"
+PACKAGES_LIST="$W/packages.list" run_script service.sh; rm -f "$S/sync" "$S/mv"
+if [ "$(cat "$W/order")" = "$(printf '%s\nmv' 'sync [{"uid":"10301","label":"Bank","pkg":"p.bank"}]')" ]; then ok "service.sh: the list with a new uid is on the disk before it replaces the old one"
+else bad "service.sh writes the list without a sync"; cat "$W/order"; fi
+reset_state; echo keep > "$D/.exclusion_list.json"; : > "$D/.exclusion_list.json.tmp77"; run_script boot-completed.sh
+if [ "$(cat "$D/.exclusion_list.json")" = keep ] && [ ! -e "$D/.exclusion_list.json.tmp77" ]; then ok "boot-completed.sh: clears a new list that service.sh could not finish"
+else bad "boot-completed.sh leaves .exclusion_list.json.tmp77"; ls -A "$D"; fi
 # the list cannot be written: the new uid is sent all the same, the saved list stays whole
 reset_state; printf '%s' '[{"uid":"10234","label":"Bank","pkg":"p.bank"}]' > "$D/.exclusion_list.json"; printf "$ex_pk" > "$W/packages.list"
 printf '#!/bin/sh\nexit 1\n' > "$S/mv"; chmod +x "$S/mv"; PACKAGES_LIST="$W/packages.list" run_script service.sh; rm -f "$S/mv"
