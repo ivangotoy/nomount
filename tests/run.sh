@@ -1965,10 +1965,21 @@ hi_run HI_BEFORE='hide() { mkdir -p "$1"; : > "$1/$2"; }; hide "$HI/adb/modules/
 hi_is "hot install: an earlier module that hides a path gives it to the new version" "both=new added=new dropped=stock other=other same=same" "$hi_seen"
 for c in skip_mount disable remove; do
     # shellcheck disable=SC2016
-    hi_run "HI_FLAG=$c" HI_BEFORE='m="$HI/adb/modules/aa"; mkdir -p "$m/system/etc"; echo aa > "$m/system/etc/both.conf"; : > "$m/$HI_FLAG"
+    hi_run "HI_FLAG=$c" HI_BEFORE='m="$HI/adb/modules/aa"; mkdir -p "$m/system/etc"; echo aa > "$m/system/etc/both.conf"; touch -d "2001-01-01 00:00:00" "$m/$HI_FLAG"
         hi_nm rule add /system/etc/both.conf "$m/system/etc/both.conf"'; hi_see
     hi_is "hot install: the rule that an earlier module with $c set itself stays" "both=aa added=new dropped=stock other=other same=same" "$hi_seen"
 done
+for c in disable remove; do
+    # shellcheck disable=SC2016
+    hi_run "HI_FLAG=$c" HI_BEFORE='m="$HI/adb/modules/aa"; mkdir -p "$m/system/etc"; echo aa > "$m/system/etc/added.conf"; hi_nm module load "$m" 2>/dev/null; : > "$m/$HI_FLAG"'; hi_see
+    hi_is "hot install: an earlier module that got $c after the boot gives a path to the new version" "both=new added=new dropped=stock other=other same=same" "$hi_seen"
+done
+# shellcheck disable=SC2016
+hi_run HI_BEFORE="$hi_hide"'; for m in aa snd; do hide "$HI/adb/modules/$m/system/etc/dropped.conf" .replace; hide "$HI/adb/modules/$m/system/etc/added.conf" .replace; hi_nm module load "$HI/adb/modules/$m" 2>/dev/null; done'; hi_see
+hi_is "hot install: what the old version and an earlier module hid stays hidden, unless the new version has a file there" "both=new added=new dropped=hidden other=other same=same" "$hi_seen"
+# shellcheck disable=SC2016
+hi_run HI_BEFORE="$hi_hide"'; for m in aa snd; do hide "$HI/adb/modules/$m/system/etc/dropped.conf" .replace; hi_nm module load "$HI/adb/modules/$m" 2>/dev/null; done; : > "$HI/zip/snd/skip_mount"'; rm -f "$HI/zip/snd/skip_mount"; hi_see
+hi_is "hot install: the same when the new version is not injected" "both=stock added=stock dropped=hidden other=other same=stock" "$hi_seen"
 for c in load unload; do
     hi_run "HI_AFTER=:" HI_BEFORE="export HI_NM_FAIL=$c"
     hi_is "hot install, the $c fails: it asks for a reboot, the new version is in place" "0 1 new" \
