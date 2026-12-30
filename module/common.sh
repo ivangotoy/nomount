@@ -121,7 +121,10 @@ bootloop_check() {
         fi
     else
         klog "NoMount module boot log started"
-        echo "$current" > "$BOOT_SEMAPHORE"
+        # a full /data: NoMount still runs, without the guard
+        { echo "$current" > "$BOOT_SEMAPHORE"; } 2>/dev/null
+        [ -s "$BOOT_SEMAPHORE" ] ||
+            klogerr "cannot write $BOOT_SEMAPHORE (is /data full?): a boot loop will not be noticed"
         # on the disk before the driver is loaded: a panic loses what is only in memory
         sync
     fi
