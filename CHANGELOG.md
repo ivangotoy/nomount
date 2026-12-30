@@ -192,6 +192,12 @@ Notes:
 - module/: an excluded app that was installed again stays excluded: the saved list takes its new uid at the next boot.
 - module/: the marker of an unfinished boot is on the disk before the driver is loaded, a full disk no longer loses Safe Mode or `module.prop`, and a soft restart starts from an empty rule list.
 - webui/: loading a module by hand respects Safe Mode and `skip_mount`, and its card shows what is loaded after an error; the app picker excludes the uid an app has now; theme and language stay as chosen.
+- kernel/: an excluded app no longer gets an injected file when it looks the name up in the same moment as another app, and `rename()` no longer answers it that a path has a rule.
+- kernel/ (behaviour change): an opened injected file or folder whose name has no stock entry sends no inotify event to any app; an excluded app that watched the stock folder learned the name from it. README.md names what is not covered.
+- kernel/: on a writable mount, a file renamed onto a name with a rule no longer takes the place of the injected one for the other apps, and nothing can be renamed to a new name in an injected folder (`EPERM`).
+- kernel/: a hidden name on sysfs or a cgroup file system stays hidden after an excluded app looked at it.
+- module/, webui/: the exclusion list is on the disk before it takes the place of the old one, and a damaged list is named in the kernel log at boot. After an exclusion was added the WebUI says so when `Block Isolated UIDs` is off: isolated processes of the app then still see modified files.
+- CI: the build user cannot write the runner's command files, which the release step with its token reads.
 - kernel/: two rules that put the same real folder in two places no longer take a subfolder from each other: an open subfolder of the one place, or a process working in it, showed the path of the other as soon as that was used.
 - kernel/: `FIOQSIZE` of a redirected file gives the room the real file takes at the last `stat`; it kept the value from when the file was first looked up.
 - kernel/: upstream's changes for a build with GCC 4.9 and for kernels with only a part of the newer `stat` fields.
