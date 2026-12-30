@@ -677,3 +677,250 @@ static void uid_folder_behind_link(bool file_first)
 }
 CASE(uid_folder_behind_link, "a folder for one uid behind a link, a file in it, then the folder with the link is replaced") { uid_folder_behind_link(true); }
 CASE(uid_folder_behind_link_last, "the same, the file comes last") { uid_folder_behind_link(false); }
+
+CASE(uid_rule_after_unload, "a module that replaced a folder and one above is unloaded and leaves a file rule for one uid; the folder above is replaced again")
+{
+    const char *foo = "/system/app/Foo", *arm = "/system/app/Foo/lib/arm64", *so = "/system/app/Foo/lib/arm64/n.so";
+
+    boot();
+    make_file("/system/app/Foo/lib/arm64/deep.so", "deep"); make_dir("/data/adb/modules/r/Foo", 0755); make_dir("/data/adb/modules/r/arm64", 0755);
+    make_file("/data/adb/modules/m/n.so", "file of m"); make_file("/data/local/tmp/file", "file of u");
+    must(rule_replace(foo, "/data/adb/modules/r/Foo")); must(rule(so, "/data/adb/modules/m/n.so"));
+    must(rule_replace(arm, "/data/adb/modules/r/arm64")); must(rule_for(arm, "/data/local/tmp/file", 0, ONLY(10123)));
+    must(rule_del(arm)); must(rule_del(foo)); must(rule_del(so));
+    must(rule_replace(foo, "/data/adb/modules/r/Foo"));
+    must(rule(so, "/data/adb/modules/m/n.so"));
+    expect_str("another app", cat(10001, so), "file of m");
+    expect_str("the uid", cat(10123, arm), "file of u");
+}
+
+/* the folder above is replaced for everybody and has a rule for one uid of its own */
+static void uid_rule_beside_replace(bool file_first)
+{
+    const char *lib = "/system/app/Foo/lib", *arm = "/system/app/Foo/lib/arm64", *so = "/system/app/Foo/lib/arm64/n.so";
+
+    boot();
+    make_file("/system/app/Foo/lib/stock.so", "stock"); make_file("/system/app/Foo/lib/arm64/deep.so", "deep");
+    make_dir("/data/adb/modules/r/lib", 0755); make_file("/data/adb/modules/m/n.so", "file of m");
+    make_file("/data/local/tmp/file", "file of u"); make_dir("/data/local/tmp/dir", 0755);
+    must(rule_for(arm, "/data/local/tmp/dir", REPLACE, ONLY(10123)));
+    must(rule_for(lib, "/data/local/tmp/file", 0, ONLY(10123)));
+    if (file_first) must(rule(so, "/data/adb/modules/m/n.so"));
+    must(rule_replace(lib, "/data/adb/modules/r/lib"));
+    if (!file_first) must(rule(so, "/data/adb/modules/m/n.so"));
+    expect_str("another app", cat(10001, so), "file of m");
+    expect_str("another app, the folder", ls(10001, lib), "arm64");
+    expect_str("the uid", cat(10123, lib), "file of u");
+    must(rule_del(lib)); must(rule_del(so)); must(rule_del_for(lib, ONLY(10123))); must(rule_del_for(arm, ONLY(10123)));
+    expect_str("no rule is left", rules(), "");
+    expect_str("the stock folder", ls(10123, lib), "arm64 stock.so");
+    expect_str("the stock folder below", ls(10001, arm), "deep.so");
+}
+CASE(uid_rule_beside_replace, "a folder has a rule for one uid and is replaced for everybody, then a file comes below") { uid_rule_beside_replace(false); }
+CASE(uid_rule_beside_replace_later, "the same, the file comes before the folder is replaced") { uid_rule_beside_replace(true); }
+
+CASE(uid_rule_made_covered, "a rule for one uid is made below a replaced folder with a file in it; the module is unloaded and loaded again")
+{
+    const char *lib = "/system/app/Foo/lib", *arm = "/system/app/Foo/lib/arm64", *so = "/system/app/Foo/lib/arm64/n.so";
+
+    boot();
+    make_file("/system/app/Foo/lib/stock.so", "stock"); make_file("/system/app/Foo/lib/arm64/deep.so", "deep");
+    make_dir("/data/adb/modules/r/lib", 0755); make_file("/data/adb/modules/m/n.so", "file of m"); make_dir("/data/local/tmp/dir", 0755);
+    must(rule_replace(lib, "/data/adb/modules/r/lib")); must(rule(so, "/data/adb/modules/m/n.so"));
+    must(rule_for(lib, "/data/local/tmp/dir", REPLACE, ONLY(10456)));
+    must(rule_for(arm, "/data/local/tmp/dir", REPLACE, ONLY(10123)));
+    must(rule_del(lib)); must(rule_del(so));
+    must(rule_replace(lib, "/data/adb/modules/r/lib")); must(rule(so, "/data/adb/modules/m/n.so"));
+    expect_str("another app", cat(10001, so), "file of m");
+    expect_str("another app, the folder", ls(10001, lib), "arm64");
+    must(rule_del(lib)); must(rule_del(so)); must(rule_del_for(arm, ONLY(10123))); must(rule_del_for(lib, ONLY(10456)));
+    expect_str("no rule is left", rules(), "");
+    expect_str("the stock folder", ls(10001, lib), "arm64 stock.so");
+    expect_str("the stock folder below", ls(10123, arm), "deep.so");
+}
+
+CASE(uid_range_file_covered, "a file for all uids but one in the place of a folder with a file of a module, then the folder above is replaced")
+{
+    const char *lib = "/system/app/Foo/lib", *arm = "/system/app/Foo/lib/arm64", *so = "/system/app/Foo/lib/arm64/n.so";
+
+    boot();
+    make_file("/system/app/Foo/lib/arm64/deep.so", "deep"); make_dir("/data/adb/modules/r/lib", 0755);
+    make_file("/data/adb/modules/m/n.so", "file of m"); make_file("/data/local/tmp/file", "file of u");
+    must(rule(so, "/data/adb/modules/m/n.so"));
+    must(rule_for(arm, "/data/local/tmp/file", 0, ALL_BUT(10256, 10256)));
+    must(rule_replace(lib, "/data/adb/modules/r/lib"));
+    expect_str("the uid without the rule", cat(10256, so), "file of m");
+    expect_str("another app", cat(10001, arm), "file of u");
+}
+
+/* lib has a rule for one uid beside the one for everybody; the one for everybody goes while rules lie below */
+static void uid_beside_everybody(bool uid_first)
+{
+    const char *lib = "/system/app/Foo/lib", *arm = "/system/app/Foo/lib/arm64", *so = "/system/app/Foo/lib/arm64/new/n.so";
+
+    boot();
+    make_file("/system/app/Foo/lib/stock.so", "stock"); make_file("/system/app/Foo/lib/arm64/deep.so", "deep");
+    make_dir("/data/adb/modules/r/lib", 0755); make_file("/data/adb/modules/r/lib/own.so", "own"); make_file("/data/adb/modules/m/n.so", "file of m"); make_dir("/data/local/tmp/dir", 0755);
+    must(rule_for(lib, "/data/local/tmp/dir", REPLACE, ONLY(10123)));
+    must(rule_replace(lib, "/data/adb/modules/r/lib"));
+    must(rule(so, "/data/adb/modules/m/n.so"));
+    if (uid_first) {
+        must(rule_del_for(lib, ONLY(10123)));
+        expect_str("the uid has the folder of everybody again", ls(10123, lib), ls(10001, lib));
+    }
+    must(rule_del(lib));
+    expect_str("another app, the stock file", cat(10001, "/system/app/Foo/lib/stock.so"), "stock");
+    expect_str("another app, the stock file below", cat(10001, "/system/app/Foo/lib/arm64/deep.so"), "deep");
+    expect_str("another app, the file of the module", cat(10001, so), "file of m");
+    if (!uid_first) must(rule_del_for(lib, ONLY(10123)));
+    expect_str("the uid", ls(10123, lib), "arm64 stock.so");
+    must(rule_del(so));
+    expect_str("no rule is left", rules(), "");
+    expect_str("the stock folder", ls(10123, arm), "deep.so");
+}
+CASE(uid_beside_everybody, "a replaced folder has a rule for one uid too, the one for everybody goes first") { uid_beside_everybody(false); }
+CASE(uid_beside_everybody_uid_first, "the same, the one for the uid goes first") { uid_beside_everybody(true); }
+
+/* a file of a module stands in the place of Foo: a rule for a folder below it is refused */
+static void refused_below_file(int times)
+{
+    const char *foo = "/system/app/Foo", *arm = "/system/app/Foo/lib/arm64", *so = "/system/app/Foo/lib/arm64/n.so";
+
+    boot();
+    make_file("/system/app/Foo/lib/arm64/deep.so", "deep"); make_dir("/data/adb/modules/r/Foo", 0755);
+    make_file("/data/adb/modules/b/Foo", "a file"); make_file("/data/adb/modules/m/n.so", "file of m");
+    must(rule(so, "/data/adb/modules/m/n.so"));
+    must(rule(foo, "/data/adb/modules/b/Foo"));
+    for (int i = 0; i < times; i++) expect_error("the rule below a file", rule(arm, "/data/adb/modules/m/n.so"), ENOTDIR);
+    must(rule_del(foo));
+    must(rule_replace(foo, "/data/adb/modules/r/Foo"));
+    expect_str("the file of the module", cat(10001, so), "file of m");
+    must(rule_del(foo));
+    must(rule_del(so));
+    expect_str("no rule is left", rules(), "");
+    expect_str("the stock folder", ls(10001, arm), "deep.so");
+}
+CASE(refused_below_file, "a rule below a file is refused, the folder above is replaced later: the file of another module is there") { refused_below_file(1); }
+CASE(refused_below_file_twice, "the same, refused twice: no memory is lost") { refused_below_file(2); }
+
+CASE(uid_folder_behind_link_deleted, "a folder for one uid behind a link, the folder with the link is replaced, the rule for the uid is deleted")
+{
+    const char *lib = "/system/app/Foo/lib", *sub = "/system/app/Foo/lib/link/sub", *so = "/system/app/Foo/lib/link/sub/n.so";
+
+    boot();
+    make_file("/system/app/Foo/lib/stock.so", "stock"); make_file("/system/other/sub/a.txt", "stock a"); make_link("/system/app/Foo/lib/link", "/system/other");
+    make_dir("/data/adb/modules/r/lib", 0755); make_file("/data/adb/modules/m/n.so", "file of m"); make_dir("/data/local/tmp/dir", 0755);
+    must(rule_for(sub, "/data/local/tmp/dir", REPLACE, ONLY(10123)));
+    must(rule(so, "/data/adb/modules/m/n.so"));
+    must(rule_replace(lib, "/data/adb/modules/r/lib"));
+    rule_del_for(sub, ONLY(10123));
+    expect_str("the stock file", cat(10001, "/system/other/sub/a.txt"), "stock a");
+    must(rule_del(lib));
+    must(rule_del_for(sub, ONLY(10123)));
+    must(rule_del(so));
+    expect_str("no rule is left", rules(), "");
+    expect_str("the stock folder", ls(10123, "/system/other/sub"), "a.txt");
+}
+
+CASE(uid_folder_of_its_own, "a module replaces a folder, then one uid gets a new folder with a file in it: nobody else sees the folder")
+{
+    const char *lib = "/system/app/Foo/lib", *priv = "/system/app/Foo/lib/priv";
+
+    boot();
+    make_file("/system/app/Foo/lib/stock.so", "stock"); make_dir("/data/adb/modules/r/lib", 0755);
+    make_dir("/data/local/tmp/dir", 0755); make_file("/data/local/tmp/file", "file of u");
+    must(rule_replace(lib, "/data/adb/modules/r/lib"));
+    must(rule_for(priv, "/data/local/tmp/dir", REPLACE, ONLY(10123)));
+    must(rule_for("/system/app/Foo/lib/priv/x", "/data/local/tmp/file", 0, ONLY(10123)));
+    expect_str("the uid", cat(10123, "/system/app/Foo/lib/priv/x"), "file of u");
+    expect_str("another app", look(10001, priv), "ENOENT");
+    expect_str("another app, the listing", ls(10001, lib), "");
+    must(rule_del(lib));
+    expect_str("unloaded, another app", look(10001, priv), "ENOENT");
+    expect_str("unloaded, another app, the listing", ls(10001, lib), "stock.so");
+}
+
+/* all uids but one have a folder rule, uid 0 too: the driver looks for the stock folder as that one */
+static void uid_range_with_root(bool range_first)
+{
+    const char *lib = "/system/app/Foo/lib", *arm = "/system/app/Foo/lib/arm64";
+    static const int uids[] = { 10001, 10256 };
+
+    boot();
+    make_file("/system/app/Foo/lib/stock.so", "stock"); make_file("/system/app/Foo/lib/arm64/deep.so", "deep");
+    make_dir("/data/adb/modules/r/lib", 0755); make_file("/data/adb/modules/m/n.so", "file of m"); make_dir("/data/local/tmp/dir", 0755);
+    must(rule("/system/app/Foo/lib/arm64/n.so", "/data/adb/modules/m/n.so"));
+    must(rule_for(lib, "/data/local/tmp/dir", REPLACE, ALL_BUT(10256, 10256)));
+    must(rule_replace(lib, "/data/adb/modules/r/lib"));
+    if (range_first) must(rule_del_for(lib, ALL_BUT(10256, 10256)));
+    must(rule_del(lib));
+    if (!range_first) must(rule_del_for(lib, ALL_BUT(10256, 10256)));
+    for (int i = 0; i < 2; i++) {
+        expect_str("the stock folder", ls(uids[i], lib), "arm64 stock.so");
+        expect_str("the one below", ls(uids[i], arm), "deep.so n.so");
+        expect_str("the stock file below", cat(uids[i], "/system/app/Foo/lib/arm64/deep.so"), "deep");
+    }
+}
+CASE(uid_range_with_root, "a folder has a rule for all uids but one and is replaced for everybody; the range goes first, then the module") { uid_range_with_root(true); }
+CASE(uid_range_with_root_last, "the same, the module goes first") { uid_range_with_root(false); }
+
+CASE(uid_rule_gone_then_unload, "the rule of one uid on a replaced folder is deleted, then the folder is given back: the uid keeps the files of the other module")
+{
+    const char *lib = "/system/app/Foo/lib", *so = "/system/app/Foo/lib/arm64/n.so";
+
+    boot();
+    make_file("/system/app/Foo/lib/stock.so", "stock"); make_file("/system/app/Foo/lib/arm64/deep.so", "deep");
+    make_dir("/data/adb/modules/r/lib", 0755); make_dir("/data/local/tmp/dir", 0755); make_file("/data/adb/modules/m/n.so", "file of m");
+    must(rule_for(lib, "/data/local/tmp/dir", REPLACE, ONLY(10123)));
+    must(rule_replace(lib, "/data/adb/modules/r/lib"));
+    must(rule("/system/app/Foo/lib/x.so", "/data/adb/modules/m/n.so"));
+    must(rule(so, "/data/adb/modules/m/n.so"));
+    must(rule_del_for(lib, ONLY(10123)));
+    expect_str("replaced, the uid", cat(10123, so), "file of m");
+    must(rule_del(lib));
+    expect_str("the uid", cat(10123, so), "file of m");
+    expect_str("the uid, the folder", ls(10123, lib), "arm64 stock.so x.so");
+    expect_str("another app", cat(10001, so), "file of m");
+}
+
+CASE(uid_folder_behind_link_to_tmpfs, "a folder for one uid, then the folder above gets a rule and has a link to a tmpfs in that place: the folder there stays")
+{
+    const char *lib = "/system/app/Foo/lib", *arm = "/system/app/Foo/lib/link/arm64";
+
+    boot();
+    make_dir("/dev", 0755); mount_fs(FS_TMPFS, "/dev", 0); make_file("/dev/box/arm64/t", "not of the module");
+    make_file("/system/app/Foo/lib/link/arm64/deep.so", "deep"); make_link("/data/x/link", "/dev/box");
+    make_dir("/data/local/tmp/dir", 0755); make_file("/data/adb/modules/m/n.so", "file of m");
+    must(rule_for(arm, "/data/local/tmp/dir", REPLACE, ONLY(10123)));
+    must(rule("/system/app/Foo/lib/link/arm64/n.so", "/data/adb/modules/m/n.so"));
+    must(rule(lib, "/data/x"));
+    expect_str("the folder on the tmpfs", cat(10001, "/dev/box/arm64/t"), "not of the module");
+    clear_rules();
+    expect_str("without rules", cat(10001, "/dev/box/arm64/t"), "not of the module");
+}
+
+/* a stock folder with a hidden name only: a file for one uid is its first file */
+static void file_beside_hidden(struct who hidden_from, struct who file_for)
+{
+    const char *foo = "/system/app/Foo", *res = "/system/app/Foo/res", *n = "/system/app/Foo/res/n.txt";
+
+    boot();
+    make_file("/system/app/Foo/res/r.txt", "stock"); make_file("/system/app/Foo/res/s.txt", "stock");
+    make_dir("/data/adb/modules/r/Foo", 0755); make_file("/data/local/tmp/file", "file of u");
+    must(rule_replace(foo, "/data/adb/modules/r/Foo"));
+    must(rule_for("/system/app/Foo/res/r.txt", NULL, HIDE, hidden_from));
+    must(rule_del(foo));
+    must(rule_replace(foo, "/data/adb/modules/r/Foo"));
+    must(rule_for(n, "/data/local/tmp/file", 0, file_for));
+    expect_str("the uid", cat(10456, n), "file of u");
+    expect_str("the uid, the folder above", ls(10456, foo), "res");
+    must(rule_del(foo));
+    expect_str("unloaded, the uid", cat(10456, n), "file of u");
+    expect_str("unloaded, another app", look(10001, "/system/app/Foo/res/s.txt"), look(10456, "/system/app/Foo/res/s.txt"));
+    expect_str("unloaded, the stock file", cat(10001, "/system/app/Foo/res/s.txt"), "stock");
+    must(rule_del_for(n, file_for)); must(rule_del_for("/system/app/Foo/res/r.txt", hidden_from));
+    expect_str("no rule is left", rules(), "");
+    expect_str("the stock folder", ls(10456, res), "r.txt s.txt");
+}
+CASE(file_beside_hidden, "a name is hidden from one uid, the module that replaced the folder above is loaded again, then another uid gets a file there") { file_beside_hidden(ONLY(10123), ONLY(10456)); }
+CASE(file_beside_hidden_all, "the same, the name is hidden from everybody") { file_beside_hidden(EVERYBODY, ONLY(10456)); }
