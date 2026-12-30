@@ -16,7 +16,7 @@
 
 /** UID gating **/
 static bool nm_block_isolated_uids = false;
-static DEFINE_STATIC_KEY_FALSE(nm_uid_check_key);
+static struct static_key_false nm_uid_check_key; /* zero is false; the macro does not build with GCC 4.9 */
 
 static __always_inline bool nm_uid_check_live(void)
 {
@@ -252,6 +252,7 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_mode = nm_visible_mode(r_inode->i_mode);
         inode->i_size = i_size_read(r_inode);
         inode->i_blocks = r_inode->i_blocks;
+        inode->i_bytes = r_inode->i_bytes;
         inode->i_uid = r_inode->i_uid;
         inode->i_gid = r_inode->i_gid;
         inode->i_rdev = r_inode->i_rdev;
@@ -272,7 +273,7 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_fop = S_ISDIR(r_inode->i_mode) ? &nm_dir_fops : &nm_file_fops;
 #endif
         inode->i_flags |= (r_inode->i_flags & NM_BACKING_IFLAGS);
-        info->direct_ok = nm_is_direct_fs_supported(r_inode->i_sb);
+        info->direct_ok = S_ISREG(inode->i_mode) && inode->i_sb->s_magic != OVERLAYFS_SUPER_MAGIC && nm_is_direct_fs_supported(r_inode->i_sb);
     } else {
         info->direct_ok = false;
         inode->i_mode = (S_IFDIR | 0755);
@@ -635,6 +636,8 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     struct nm_inode_info *info = NULL;
     struct inode *inode;
     struct dentry *res = ERR_PTR(-ENOMEM);
+    /* a folder has one dentry for each inode: two virtual folders with one backing would take the subfolder from each other */
+    bool own_inode = rule_info->backing_child && S_ISDIR(d_inode(rule_info->r_path.dentry)->i_mode);
 
     if (rule_info->flags & NM_FLAG_WHITEOUT) {
         if (!(flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET)) || sb_rdonly(dir->i_sb)) goto negative_dentry;
@@ -655,18 +658,23 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     dput(rule_info->dir);
     rule_info->dir = NULL;
 
-    inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
+    if (own_inode) inode = new_inode(dir->i_sb);
+    else inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
     if (!inode) goto out;
 
-    if (nm_inode_is_new(inode)) {
-        if (!(info = kmalloc(sizeof(*info), GFP_KERNEL))) { iget_failed(inode); goto out; }
+    if (own_inode || nm_inode_is_new(inode)) {
+        if (!(info = kmalloc(sizeof(*info), GFP_KERNEL))) {
+            if (own_inode) iput(inode);
+            else iget_failed(inode);
+            goto out;
+        }
         *info = (struct nm_inode_info){
             .r_path = rule_info->r_path, .node = rule_info->node,
             .opaque = rule_info->flags & NM_FLAG_OPAQUE,
             .backing_child = rule_info->backing_child,
         };
         nm_init_prealloc_inode(inode, info, rule_info->v_ino);
-        unlock_new_inode(inode);
+        if (!own_inode) unlock_new_inode(inode);
     }
     res = d_splice_alias(inode, dentry);
     if (!IS_ERR(res))
@@ -1242,7 +1250,7 @@ static int nm_open(struct inode *inode, struct file *file)
     /* a direct read runs on the virtual inode's mapping: only where that is the backing's own page cache */
     /* a direct read skips the backing open and the LSM file-open checks it runs on the backing file: read permission is
      * checked on the backing inode instead */
-    if (r_inode && r_inode->i_nlink && !nm_own_mapping(inode) && nm_can_read_direct(inode, file, info, r_inode) && !nm_inode_permission(r_inode, MAY_READ)) {
+    if (r_inode && r_inode->i_nlink && !nm_own_mapping(inode) && nm_can_read_direct(file, info, r_inode) && !nm_inode_permission(r_inode, MAY_READ)) {
         nm_sync_inode_size(inode, r_inode);
         file->private_data = NULL;
 #ifdef FMODE_CAN_ODIRECT
@@ -1651,7 +1659,7 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
 #endif
     struct inode *v_inode = d_backing_inode(dentry);
     struct nm_inode_info *info = v_inode->i_private;
-#ifdef STATX_ATTR_IMMUTABLE
+#if defined(NM_HAS_KSTAT_ATTRIBUTES) && defined(NM_HAS_KSTAT_ATTRIBUTES_MASK)
     u64 attributes = stat->attributes, attributes_mask = stat->attributes_mask;
 #endif
     int res = 0;
@@ -1677,7 +1685,8 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
         stat->dev = v_inode->i_sb->s_dev;
         stat->mode = nm_visible_mode(stat->mode);
         if (S_ISREG(v_inode->i_mode) && info->r_inode) nm_sync_inode_size(v_inode, info->r_inode);
-#ifdef STATX_ATTR_IMMUTABLE
+        if (info->r_inode) nm_sync_inode_bytes(v_inode, info->r_inode);
+#if defined(NM_HAS_KSTAT_ATTRIBUTES) && defined(NM_HAS_KSTAT_ATTRIBUTES_MASK)
         /* nothing the backing filesystem adds, but what a stock erofs file reports; squashfs has no getattr of its own */
         if (nm_is_immutable_fs(v_inode->i_sb)) {
             bool erofs = v_inode->i_sb->s_magic != SQUASHFS_MAGIC;
@@ -4306,6 +4315,7 @@ static int __init nomount_init(void)
 {
     int ret;
 
+    mutex_init(&nm_mutex);
     /* the salt is in place before the key type takes requests: a rule added earlier would hash with another salt.
      * get_random_bytes, not get_random_u64: android13-5.10 does not list get_random_u64 for modules */
     get_random_bytes(&nm_name_salt, sizeof(nm_name_salt));

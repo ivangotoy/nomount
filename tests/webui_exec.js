@@ -2669,7 +2669,7 @@ echo "$c"
                 await p.tab('view-options');
                 want(title(p), texts.es.nav_options, 'title of the settings');
             });
-            for (const [stored, l, dir] of [['ar-dz', 'ar-dz', 'rtl'], ['ar', 'ar', 'rtl'], ['zh', 'zh', 'ltr'], ['fr', 'en', 'ltr'], [null, 'en', 'ltr']])
+            for (const [stored, l, dir] of [['ar-dz', 'ar-dz', 'rtl'], ['ar', 'ar', 'rtl'], ['zh', 'zh', 'ltr'], ['it', 'en', 'ltr'], [null, 'en', 'ltr']])
                 await row(`opened with ${stored ? `the stored language ${stored}` : 'no stored language'}: the page and its titles are in ${NAMES[l]}`, async (want) => {
                     fresh();
                     const p = await settings(stored ? { nm_locale: stored } : {});

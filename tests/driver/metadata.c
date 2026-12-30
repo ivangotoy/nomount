@@ -1096,6 +1096,34 @@ CASE(grows_erofs, "a file behind a rule on erofs grows while it is open: FIONREA
     sys_close(f);
 }
 
+/* FIOQSIZE is answered by the kernel from the inode of the rule: blocks of 512 bytes and the bytes behind the last one */
+static void allocated(int kind)
+{
+    struct file *f;
+    struct kstat st;
+    u64 bytes = 0;
+    disk_file(kind, "0123456789");
+    f = open_file("/disk/file", O_RDONLY);
+    must(WITH_PATH("/data/mod/file", 0, { at.dentry->d_inode->i_blocks = 24; at.dentry->d_inode->i_bytes = 100; }));
+    must(sys_fstat(f, &st));
+    must(sys_ioctl(f, FIOQSIZE, &bytes));
+    expect_int("bytes on the disk", bytes, 24 * 512 + 100);
+    sys_close(f);
+}
+CASE(allocated_f2fs, "a file on f2fs takes more room while it is open: FIOQSIZE knows it after fstat") { allocated(FS_F2FS); }
+CASE(allocated_fuse, "a file on FUSE takes more room while it is open: FIOQSIZE knows it after fstat") { allocated(FS_FUSE); }
+CASE(allocated_first, "FIOQSIZE of a redirected file that nobody asked for its size: the room of the real file")
+{
+    struct file *f;
+    u64 bytes = 0;
+    disk_file(FS_F2FS, "0123456789");
+    must(WITH_PATH("/data/mod/file", 0, { at.dentry->d_inode->i_blocks = 8; at.dentry->d_inode->i_bytes = 100; }));
+    f = open_file("/disk/file", O_RDONLY);
+    must(sys_ioctl(f, FIOQSIZE, &bytes));
+    expect_int("bytes on the disk", bytes, 8 * 512 + 100);
+    sys_close(f);
+}
+
 /* a read that finds nothing more tells the size as well: a loop that reads while there are bytes left comes to its end */
 static void shrinks(int kind)
 {

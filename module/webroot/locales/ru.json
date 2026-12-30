@@ -90,5 +90,5 @@
   "dump_now": "Сдампить правила сейчас",
   "dump_done": "Правила были сброшены в logcat",
   "dump_failed": "Не удалось сдампить правила",
-  "modules_external": "External"
+  "modules_external": "Внешний"
 }

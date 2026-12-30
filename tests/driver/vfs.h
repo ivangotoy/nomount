@@ -736,6 +736,9 @@ again:
     return inode;
 }
 
+/* new_inode(): on no hash list, it goes away with its last reference */
+static inline struct inode *new_inode(struct super_block *sb) { might_sleep(); point("new_inode"); return alloc_inode(sb); }
+
 static void unlock_new_inode(struct inode *inode)
 {
     WARN_ON(!(inode->i_state & I_NEW));

@@ -90,5 +90,5 @@
   "dump_now": "এখনই নিয়মগুলো লগে লিখুন",
   "dump_done": "নিয়মগুলো logcat-এ লেখা হয়েছে",
   "dump_failed": "নিয়মগুলো লগে লিখতে ব্যর্থ হয়েছে",
-  "modules_external": "External"
+  "modules_external": "এক্সটার্নাল"
 }

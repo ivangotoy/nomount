@@ -79,7 +79,7 @@
 #define NM_NODE_HT_BITS 10
 static struct nm_uid_array __rcu *nm_uids = NULL;
 static DEFINE_HASHTABLE(nm_nodes_ht, NM_NODE_HT_BITS);
-static DEFINE_MUTEX(nm_mutex);
+static struct mutex nm_mutex;
 static LIST_HEAD(nm_sb_list);
 static u64 nm_name_salt;
 static struct nm_rule_array *nm_retired_arrays;
@@ -443,6 +443,20 @@ static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_ino
 #endif
 }
 
+/* FIOQSIZE is answered by the VFS from the virtual inode. The fields themselves: inode_get_bytes() is not in the symbol
+ * list of android12-5.10 */
+static inline void nm_sync_inode_bytes(struct inode *v_inode, struct inode *r_inode)
+{
+    u64 blocks = READ_ONCE(r_inode->i_blocks);
+    unsigned short bytes = READ_ONCE(r_inode->i_bytes);
+
+    if (likely(READ_ONCE(v_inode->i_blocks) == blocks && READ_ONCE(v_inode->i_bytes) == bytes)) return;
+    spin_lock(&v_inode->i_lock);
+    v_inode->i_blocks = blocks;
+    v_inode->i_bytes = bytes;
+    spin_unlock(&v_inode->i_lock);
+}
+
 static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_inode)
 {
     if (!r_inode) return;
@@ -611,9 +625,9 @@ static bool nm_is_direct_fs_supported(struct super_block *sb)
         || m == RAMFS_MAGIC;
 }
 
-static bool nm_can_read_direct(struct inode *inode, struct file *file, struct nm_inode_info *info, struct inode *r_inode)
+static bool nm_can_read_direct(struct file *file, struct nm_inode_info *info, struct inode *r_inode)
 {
-    if (!info->direct_ok || inode->i_sb->s_magic == OVERLAYFS_SUPER_MAGIC || !S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
+    if (!info->direct_ok || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
         return false;
     /* the backing open's large-file check (EOVERFLOW): a direct read would skip it */
     if (!(file->f_flags & O_LARGEFILE) && i_size_read(r_inode) > MAX_NON_LFS) return false;

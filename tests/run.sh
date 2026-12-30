@@ -23,8 +23,16 @@ while IFS= read -r f; do
 done < "$W/sh-files"
 
 # --- data files
+# a key twice in one file (a merge of two translations): only the last one counts, the other text is lost without a word
 json_ok() {
-    if have python3; then python3 -I -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$1"
+    if have python3; then python3 -I -c '
+import json, sys
+def once(pairs):
+    keys = [k for k, _ in pairs]
+    twice = sorted({k for k in keys if keys.count(k) > 1})
+    twice and sys.exit("twice: " + " ".join(twice))
+    return dict(pairs)
+json.load(open(sys.argv[1], encoding="utf-8"), object_pairs_hook=once)' "$1"
     else node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$1"; fi
 }
 for f in "$R"/module/webroot/locales/*.json "$R/update.json" "$R/.forgejo/update.json"; do
@@ -230,7 +238,7 @@ awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep 'nm_can_read_direct(' | grep
 # a direct read never opens the backing file, so fsverity_file_open() never loads the verity info: ext4/f2fs then read
 # a verity file's pages unverified into the shared page cache; verity files open the backing file (static check)
 awk '/^static bool nm_can_read_direct\(/,/^}$/' "$R/kernel/src/nomount.h" | awk '/!info->direct_ok \|\|/ { d = NR } /IS_VERITY\(r_inode\)/ && /return false/ { v = NR } /return true;/ { t = NR } END { exit !(d && v && t && d < v && v < t) }' &&
-    awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'info->direct_ok = nm_is_direct_fs_supported(r_inode->i_sb);' &&
+    awk '/^static void nm_init_prealloc_inode\(/,/^}$/' "$K_SRC" | grep -q 'info->direct_ok = .*nm_is_direct_fs_supported(r_inode->i_sb);' &&
     ok "driver: no direct read of an fs-verity file" || bad "driver: direct read of an fs-verity file skips its verification"
 # reads and writes move the virtual file's position only: the backing file's f_pos is stale, so a SEEK_CUR answered by
 # the backing file counted from the wrong place; it gets the virtual position first (static check)
@@ -266,7 +274,7 @@ awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep -q 'if (real_file->f_mode & 
     ok "driver: open with O_DIRECT of a redirected file works where the backing filesystem allows it" || bad "driver: open with O_DIRECT of a redirected file fails with EINVAL"
 # a direct-read open skips the backing open and the LSM file-open check it runs on the backing file for the opener:
 # the direct path needs read permission on the backing inode, else the open is backed
-awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep 'nm_can_read_direct(inode, file, info, r_inode)' | grep -q '!nm_inode_permission(r_inode, MAY_READ)' &&
+awk '/^static int nm_open\(/,/^}$/' "$K_SRC" | grep 'nm_can_read_direct(file, info, r_inode)' | grep -q '!nm_inode_permission(r_inode, MAY_READ)' &&
     ok "driver: a direct-read open checks read permission on the backing inode" || bad "driver: a direct-read open skips the backing inode's permission check"
 # before FMODE_CAN_ODIRECT the kernel checks O_DIRECT against the opened file's a_ops: a virtual file with its own mapping
 # (FUSE, overlayfs) had none and open(O_DIRECT) failed with EINVAL; that mapping now has a direct_IO where the backing's has

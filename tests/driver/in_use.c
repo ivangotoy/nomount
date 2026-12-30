@@ -38,3 +38,40 @@ CASE(rmmod_hide_only, "the same when the only rule hides a name")
 }
 
 /* the tool mounted its file first, then the rule comes */
+
+/* two folder rules to one real folder: a subfolder without a rule of its own is there twice, each open one keeps its path */
+CASE(shared_subfolder, "two rules to one real folder: an open subfolder of the one keeps its path when the other is used")
+{
+    struct file *one, *two;
+    boot();
+    make_file("/data/mod/dir/sub/deep/file", "module");
+    must(rule("/system/etc/one", "/data/mod/dir"));
+    must(rule("/system/etc/two", "/data/mod/dir"));
+    as(10001);
+    one = sys_open("/system/etc/one/sub/deep", O_RDONLY | O_DIRECTORY, 0);
+    if (IS_ERR(one)) case_error("open: %s", error_name(PTR_ERR(one)));
+    two = sys_open("/system/etc/two/sub/deep", O_RDONLY | O_DIRECTORY, 0);
+    if (IS_ERR(two)) case_error("open: %s", error_name(PTR_ERR(two)));
+    expect_str("the first", file_path(one), "/system/etc/one/sub/deep");
+    expect_str("the second", file_path(two), "/system/etc/two/sub/deep");
+    expect_str("a file below the first", cat(10001, "/system/etc/one/sub/deep/file"), "module");
+    expect_str("a file below the second", cat(10001, "/system/etc/two/sub/deep/file"), "module");
+    expect_str("the first, afterwards", file_path(one), "/system/etc/one/sub/deep");
+    sys_close(one);
+    sys_close(two);
+}
+CASE(shared_subfolder_no_memory, "a subfolder of a folder rule without memory: ENOMEM or right, and right again afterwards")
+{
+    boot();
+    make_file("/data/mod/dir/sub/file", "module");
+    must(rule("/system/etc/one", "/data/mod/dir"));
+    for (int n = 1; n < 12; n++) {
+        const char *came;
+        drop_caches();
+        fail_alloc_at = n;
+        came = cat(10001, "/system/etc/one/sub/file");
+        fail_alloc_at = 0;
+        if (strcmp(came, "ENOMEM")) expect_str(text("without allocation %d", n), came, "module");
+        expect_str("afterwards", cat(10001, "/system/etc/one/sub/file"), "module");
+    }
+}

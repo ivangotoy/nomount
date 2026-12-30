@@ -35,6 +35,8 @@ typedef u32 compat_uint_t;
 /* what the driver's Makefile finds out about each kernel line */
 #define MODULE 1
 #define NM_HAS_GETATTR_REQUEST_MASK 1
+#define NM_HAS_KSTAT_ATTRIBUTES 1
+#define NM_HAS_KSTAT_ATTRIBUTES_MASK 1
 #if !FROM(6, 5)
 #define NM_HAS_ITERATE 1
 #endif
