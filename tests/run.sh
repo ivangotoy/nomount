@@ -1539,16 +1539,384 @@ while IFS= read -r l; do case $l in "ok "*|"bad "*|"skp "*) "${l%% *}" "${l#* }"
 
 # --- metainstall.sh hot install of another module: when the update cannot be moved into place it must stay
 # for the next boot (the old module is already deleted). The script's /data/adb paths are hardcoded, so
-# this runs a copy with them pointed into $W; busybox is a stub whose mv fails.
+# this runs a copy with them pointed into $W; busybox is a stub whose mv fails. A script that gets the update into place
+# without that mv may say that no reboot is needed.
 MI="$W/mi"; mkdir -p "$MI/adb/modules/x" "$MI/adb/modules_update/x" "$MI/bin"
 echo 'id=x old' > "$MI/adb/modules/x/module.prop"; echo 'id=x new' > "$MI/adb/modules_update/x/module.prop"
 sed "s|/data/adb/|$MI/adb/|g" "$R/module/metainstall.sh" > "$MI/metainstall.sh"
 printf '#!/bin/sh\ncase $1 in mv) echo "mv: rename failed: I/O error" >&2; exit 1 ;; esac\nexec "$@"\n' > "$MI/bin/busybox"; chmod +x "$MI/bin/busybox"
 (unset KSU_HAS_HOT_INSTALL; PATH="$MI/bin:$PATH" KSU=true MODID=x MODULE_HOT_INSTALL_REQUEST=true \
     sh -c 'install_module() { :; }; ui_print() { echo "$*"; }; . "$1"' sh "$MI/metainstall.sh") > "$MI/out" 2>&1
-if [ "$(cat "$MI/adb/modules_update/x/module.prop" 2>/dev/null)" = 'id=x new' ] && ! grep -q 'No need to reboot' "$MI/out"; then
+if [ "$(cat "$MI/adb/modules_update/x/module.prop" 2>/dev/null)" = 'id=x new' ] &&
+    { ! grep -q 'No need to reboot' "$MI/out" || [ "$(cat "$MI/adb/modules/x/module.prop" 2>/dev/null)" = 'id=x new' ]; }; then
     ok "metainstall.sh: failed hot install keeps the update for the next boot"
 else bad "metainstall.sh failed hot install (update module.prop: $(cat "$MI/adb/modules_update/x/module.prop" 2>&1))"; cat "$MI/out"; fi
+
+# --- metainstall.sh hot install of another module from the staged update to the next boot. The script runs as KernelSU
+# before 3.3.2 runs it: its text behind the installer's in one "sh -c", then the manager copies module.prop from
+# modules_update/<id> into modules/<id> and sets the update flag. HI is that phone: adb/ stands for /data/adb, nm is a
+# stand-in that keeps the driver's rules. A rule holds its file, not the name: it follows a rename and is dead (the system
+# file is missing) once the file is deleted; module load replaces the rule of a path, module unload deletes the rules of
+# the paths that are in the folder at that time, but not one that leads into another module.
+HI="$W/hi"; mkdir -p "$HI/shims" "$HI/zip" "$HI/tpl/modules/nomount/bin" "$HI/tpl/modules_update" "$HI/tpl/nomount" "$HI/tpl/ksu/bin"
+hi_file() { mkdir -p "${1%/*}"; echo "$2" > "$1"; }
+for t in "tpl/modules/snd old" "zip/snd new" "tpl/modules/ya other" "zip/ya other2"; do
+    c=${t#* }; t="$HI/${t% *}"; hi_file "$t/module.prop" "id=${t##*/}"; echo "version=$c" >> "$t/module.prop"; hi_file "$t/service.sh" "# $c"
+    case $t in */ya) hi_file "$t/system/etc/other.conf" "$c" ;; *) hi_file "$t/system/etc/both.conf" "$c"; hi_file "$t/system/lib/same.so" same ;; esac
+done
+hi_file "$HI/tpl/modules/snd/system/etc/dropped.conf" old; hi_file "$HI/zip/snd/system/etc/added.conf" new
+cat > "$HI/zip/snd/hot.sh" <<'EOF'
+echo "hot script starts in $0 with $(cat "${0%/*}/system/etc/both.conf")"
+PATH=$HI_PATH; sleep 0.2
+echo "hot script ends"
+exit 3
+EOF
+hi_file "$HI/zip/only.scripts-1/module.prop" "id=only.scripts-1"; hi_file "$HI/zip/only.scripts-1/service.sh" "# new"
+cp "$R"/module/*.sh "$R/module/module.prop" "$HI/tpl/modules/nomount/"
+cat > "$HI/tpl/modules/nomount/bin/nm" <<'EOF'
+#!/bin/sh
+# rules: "<virtual path> <real path at the load> <pin>"; pins/<pin> is a hard link that keeps the inode of the rule's file
+PATH=$HI_PATH; r="$HI/rules"
+drop() { awk -v v="$1" '$1 != v' "$r" > "$r.new"; cat "$r.new" > "$r"; }
+add() {
+    [ -f "$2" ] || return 1
+    drop "$1"; n=$(($(cat "$HI/pin.n") + 1)); echo "$n" > "$HI/pin.n"; ln "$2" "$HI/pins/$n" && echo "$1 $2 $n" >> "$r"
+}
+now() {
+    [ "$1" -ef "$HI/pins/$2" ] && { echo "$1"; return; }
+    p=$(find "$HI/adb" -inum "$(ls -i "$HI/pins/$2" | awk '{ print $1 }')" | head -n 1); echo "${p:-$1 (deleted)}"
+}
+one() {
+    d=$(cd "$2" 2>/dev/null && pwd -P) || return 1
+    st=0
+    [ "${HI_NM_FAIL:-}" != "$1" ] || return 1
+    for f in $(cd "$d" && find system vendor product system_ext odm -type f 2>/dev/null); do
+        if [ "$1" = load ]; then add "/$f" "$d/$f" || st=1
+        else case $(awk -v v="/$f" '$1 == v { print $2 }' "$r") in "$d"/*|"$HI/hand.conf") drop "/$f" ;; esac; fi
+    done
+    return "$st"
+}
+case $1 in
+    see) l=$(awk -v v="$2" '$1 == v { print $2, $3 }' "$r"); [ -n "$l" ] || { echo stock; exit 0; }
+        f=$(now "${l% *}" "${l##* }"); if [ -f "$f" ]; then cat "$f"; else echo missing; fi; exit 0 ;;
+    --try-lock) exit 0 ;;
+esac
+if [ -n "${HI_NO_DRIVER:-}" ]; then
+    echo 'nm: no NoMount driver answered: errno 19' >&2
+    [ "$1" = module ] && echo "nm_${2}_status=1" >&2
+    exit 1
+fi
+rc=0
+case "$1 ${2:-}" in
+    version*|v*|-v*) echo 24 ;;
+    "module load"|"module unload")
+        if [ "${3:-}" = --all ]; then
+            for m in "$HI"/adb/modules/*; do
+                case " $* " in *" --only="*) case ",$(echo " $* " | sed 's/.* --only=\([^ ]*\) .*/\1/')," in *,"${m##*/}",*) ;; *) continue ;; esac ;; esac
+                [ "${m##*/}" = nomount ] || [ -e "$m/disable" ] || [ -e "$m/remove" ] || [ -e "$m/skip_mount" ] || one "$2" "$m" || rc=1
+            done
+        else one "$2" "${3:-}" || rc=1; echo "nm_${2}_status=$rc" >&2; fi ;;
+    "rule add") shift 2; while [ $# -ge 2 ]; do add "$1" "$2" || rc=1; shift 2; done ;;
+    "rule del") shift 2; for v in "$@"; do drop "$v"; done ;;
+    "rule clear"|clear*) : > "$r" ;;
+    "rule list")
+        json= mod= sep=; shift 2
+        while [ $# -gt 0 ]; do case $1 in --json|json) json=1 ;; --mod=*) mod=${1#--mod=} ;; --mod) shift; mod=${1:-} ;; esac; shift; done
+        case $mod in ""|/*) ;; *) mod="$HI/adb/modules/$mod" ;; esac
+        [ -z "$json" ] || echo "["
+        while read -r v f p; do
+            f=$(now "$f" "$p"); case $f in "${mod:+$mod/}"*) ;; *) continue ;; esac
+            if [ -n "$json" ]; then printf '%s  {\n    "virtual": "%s",\n    "real": "%s"\n  }' "$sep" "$v" "$f"; sep=",
+"; else echo "$v -> $f"; fi
+        done < "$r"
+        [ -z "$json" ] || printf '\n]\n' ;;
+    *) echo "NoMount CLI (nm) - Usage Guide:"; exit 1 ;;
+esac
+exit "$rc"
+EOF
+# the commands of the script. HI_MV_FAIL=all|live: a move fails (every one, or the one onto modules/<id>). HI_NO_ROOM=1: the
+# disk has no room for a second copy of a module: cp stops half-way. HI_CRASH=1: a copy of adb/ is kept from before each
+# command and from the middle of the ones that go file by file (a rename is one step).
+cat > "$HI/shims/rm" <<'EOF'
+#!/bin/sh
+me=${0##*/}; PATH=$HI_PATH; say="$me $*"
+files() { (cd "$1" && find . -type f | sort); }
+keep() { cp -a "$1" "$HI/crash/$phase.$$.$2"; echo "$3 $say" | sed "s|$HI/adb/||g" > "$HI/crash/$phase.$$.$2.txt"; }
+for last in "$@"; do :; done
+if [ "$me" = mv ]; then
+    case ${HI_MV_FAIL:-}:${last%/} in all:*|live:"$HI/adb/modules"|live:"$HI/adb/modules/$HI_ID") echo "mv: cannot rename: I/O error" >&2; exit 1 ;; esac
+fi
+[ -n "${HI_CRASH:-}${HI_NO_ROOM:-}" ] || exec "$me" "$@"
+phase=run; [ -e "$HI/manager.$HI_ID" ] && phase=clean
+t="$HI/crash.tmp.$$"; mkdir "$t"; cp -a "$HI/adb" "$t/was"
+[ -z "${HI_CRASH:-}" ] || keep "$t/was" 0 "before"
+"$me" "$@"; rc=$?
+files "$HI/adb" > "$t/now.l"; files "$t/was" > "$t/was.l"
+if [ "$me" = cp ] && [ -n "${HI_NO_ROOM:-}" ]; then
+    comm -13 "$t/was.l" "$t/now.l" > "$t/new"; n=$(wc -l < "$t/new")
+    if [ "$n" -gt 1 ]; then
+        tail -n +2 "$t/new" | while IFS= read -r f; do rm -f "$HI/adb/$f"; done
+        : > "$HI/adb/$(sed -n 2p "$t/new")"; files "$HI/adb" > "$t/now.l"
+        echo "cp: write error: No space left on device" >&2; rc=1
+    fi
+fi
+case $me:${HI_CRASH:-} in mv:*|*:) ;; *)
+    sort -u "$t/was.l" "$t/now.l" | while IFS= read -r f; do cmp -s "$t/was/$f" "$HI/adb/$f" || echo "$f"; done > "$t/changed"
+    n=$(wc -l < "$t/changed")
+    for cut in 1 $((n - 1)); do
+        [ "$n" -ge 2 ] && [ ! -d "$t/cut$cut" ] || continue
+        cp -a "$t/was" "$t/cut$cut"
+        head -n "$cut" "$t/changed" | while IFS= read -r f; do
+            if [ -e "$HI/adb/$f" ]; then mkdir -p "$t/cut$cut/${f%/*}"; cp -a "$HI/adb/$f" "$t/cut$cut/$f"; else rm -f "$t/cut$cut/$f"; fi
+        done
+        keep "$t/cut$cut" "$cut" "in the middle ($cut of $n files) of"
+    done ;;
+esac
+rm -rf "$t"
+exit "$rc"
+EOF
+for t in mv cp ln mkdir rmdir touch cat find tar sync; do cp "$HI/shims/rm" "$HI/shims/$t"; done
+# a pause ends early once the manager is done with the module: on the phone it has long finished by then
+cat > "$HI/shims/sleep" <<'EOF'
+#!/bin/sh
+PATH=$HI_PATH; n=${1%%[!0-9]*}; n=$((${n:-0} * 10))
+while [ "$n" -gt 0 ] && [ ! -e "$HI/manager.$HI_ID" ]; do sleep 0.1; n=$((n - 1)); done
+EOF
+# shellcheck disable=SC2016
+printf '#!/bin/sh\nexec "$@"\n' > "$HI/shims/busybox"
+chmod +x "$HI"/shims/* "$HI/tpl/modules/nomount/bin/nm"
+# the installer's part: stages the update, sets the live folder's flags; HI_CUSTOMIZE is what the module's customize.sh does
+cat > "$HI/installer" <<'EOF'
+ui_print() { echo "$*"; }
+sleep() { "$HI/shims/sleep" "$@"; }
+install_module() {
+    NVBASE=$HI/adb BOOTMODE=true MODID=$HI_ID MODPATH=$HI/adb/modules_update/$HI_ID MODULE_HOT_INSTALL_REQUEST=true
+    ( PATH=$HI_PATH; live="$NVBASE/modules/$MODID"; cp -a "$HI/zip/$MODID" "$MODPATH"; mkdir -p "$live"; touch "$live/update"
+      rm -rf "$live/remove" "$live/disable"; cp "$MODPATH/module.prop" "$live/module.prop" )
+    eval "${HI_CUSTOMIZE:-:}"
+    cd /
+}
+EOF
+sed "s|/data/adb|$HI/adb|g" "$R/module/metainstall.sh" >> "$HI/installer"
+printf '\nfalse\necho "installer goes on"\nexit 0\n' >> "$HI/installer"
+export HI HI_PATH="$PATH"
+hi_wait="cat"; have timeout && hi_wait="timeout 60 cat"
+hi_nm() { "$HI/tpl/modules/nomount/bin/nm" "$@"; }
+# hi_run [NAME=value ...]: a phone with the old versions injected, then the update of each module in HI_IDS; returns when
+# the installer and all it left in the background have ended: each of them holds the pipe, on fd 8
+hi_run() {
+    rm -rf "$HI/adb" "$HI/pins" "$HI/crash" "$HI"/manager.*; mkdir "$HI/pins" "$HI/crash"; cp -a "$HI/tpl" "$HI/adb"
+    ln -s "$HI/adb/modules/nomount" "$HI/adb/metamodule"; ln -s "$HI/adb/modules/nomount/bin/nm" "$HI/adb/ksu/bin/nm"
+    : > "$HI/rules"; echo 0 > "$HI/pin.n"; : > "$HI/out"; : > "$HI/manager"
+    hi_nm module load "$HI/adb/modules/snd" 2>/dev/null; hi_nm module load "$HI/adb/modules/ya" 2>/dev/null
+    (
+        unset KSU_HAS_HOT_INSTALL MODULE_HOT_INSTALL_REQUEST MODULE_HOT_RUN_SCRIPT MODID MODPATH MODDIR
+        export KSU=true NOMOUNT_DATA="$HI/adb/nomount" NOMOUNT_MODULES_DIR="$HI/adb/modules" HI_IDS=snd
+        for a in "$@"; do export "${a?}"; done
+        eval "${HI_BEFORE:-:}"
+        for HI_ID in $HI_IDS; do
+            export HI_ID
+            PATH="$HI/shims:$HI/adb/ksu/bin:$HI_PATH" sh -c "$(cat "$HI/installer")" 8>&1 >> "$HI/out" 2>&1 < /dev/null
+            echo "exit $?" >> "$HI/manager"
+            [ -z "${HI_CRASH:-}" ] || { cp -a "$HI/adb" "$HI/crash/run.end"; echo "after the script" > "$HI/crash/run.end.txt"; }
+            live="$HI/adb/modules/$HI_ID"; mkdir -p "$live"
+            cp "$HI/adb/modules_update/$HI_ID/module.prop" "$live/module.prop" 2>> "$HI/manager" || echo "no module.prop in modules_update" >> "$HI/manager"
+            [ -f "$live/update" ] || : > "$live/update"
+            [ -z "${HI_CRASH:-}" ] || { cp -a "$HI/adb" "$HI/crash/after.end"; echo "right after the installer" > "$HI/crash/after.end.txt"; }
+            eval "${HI_AFTER:-:}"
+            : > "$HI/manager.$HI_ID"
+        done
+    ) | $hi_wait > /dev/null
+    case " $* " in *" HI_CRASH="*) cp -a "$HI/adb" "$HI/crash/clean.end"; echo "at the end" > "$HI/crash/clean.end.txt" ;; esac
+}
+# the next boot of the phone whose /data/adb is $1: the manager replaces each modules/<id> by modules_update/<id>
+hi_boot() {
+    for u in "$1"/modules_update/* "$1"/modules_update/.[!.]*; do
+        [ -d "$u" ] || continue
+        m="$1/modules/${u##*/}"; dis=; [ -e "$m/disable" ] && dis=1
+        rm -rf "$m"; mv "$u" "$m"; [ -z "$dis" ] || touch "$m/disable"
+    done
+}
+hi_files() { (cd "$1" && find . -type f ! -name module.prop ! -name update ! -name disable -exec grep -H '' {} + | sort); }
+hi_old=$(hi_files "$HI/tpl/modules/snd"); hi_new=$(hi_files "$HI/zip/snd")
+# which version of the module <$2, default snd> is in <$1>/modules: old, new, or what is there of it
+hi_version() {
+    d="$1/modules/${2:-snd}"; [ -s "$d/module.prop" ] || { echo "no module.prop"; return; }
+    case $(hi_files "$d") in "$hi_new") echo new ;; "$hi_old") echo old ;; *) echo "only $(cd "$d" && find . -type f | sort | tr '\n' ' ')" ;; esac
+}
+hi_dirs() { (cd "$1/modules" && find . ! -name . -prune | sort | tr '\n' ' '); }
+hi_see() { hi_seen=; for f in both added dropped other; do hi_seen="$hi_seen$f=$(hi_nm see "/system/etc/$f.conf") "; done; hi_seen="${hi_seen}same=$(hi_nm see /system/lib/same.so)"; }
+hi_is() { # <row> <want> <got>
+    if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: want '$2', got '$3'"; sed 's/^/     /' "$HI/out" "$HI/manager"; fi
+}
+# v=true when what the script said about the reboot is so: none is needed and the new version is in place, or one is needed
+hi_told() {
+    if grep -q '^- No need to reboot!$' "$HI/out"; then v=$(hi_version "$HI/adb"); [ "$v" != new ] || v=true; grep -q '^! .*reboot' "$HI/out" && v="both messages"
+    elif grep -q '^! .*reboot' "$HI/out"; then v=true; else v="no message"; fi
+}
+# what is in <$1>, a copy of adb/, beside the modules and the root manager's links
+hi_beside() { (cd "$1" && find . \( -path ./modules -o -path ./metamodule -o -path ./ksu \) -prune -o -print | sort | tr '\n' ' '); }
+# <phase>: the moments of that phase after which the next boot has neither the whole old nor the whole new version
+hi_lost() {
+    seen=0
+    for t in "$HI/crash/$1".*.txt; do
+        [ -f "$t" ] || continue
+        seen=$((seen + 1)); c=${t%.txt}; hi_boot "$c"; v=$(hi_version "$c")
+        case $v in old|new) [ "$(hi_dirs "$c")" = "./nomount ./snd ./ya " ] || echo "$(cat "$t"): a stray folder in modules: $(hi_dirs "$c");" ;; *) echo "$(cat "$t"): $v;" ;; esac
+    done
+    [ "$seen" -gt 0 ] || echo "no moment was looked at"
+}
+
+hi_run
+hi_see
+hi_is "hot install: a file the update changes shows its new content" "new same" "$(hi_nm see /system/etc/both.conf) $(hi_nm see /system/lib/same.so)"
+hi_is "hot install: a file the update drops is stock again" stock "$(hi_nm see /system/etc/dropped.conf)"
+hi_is "hot install: a file the update adds is injected" new "$(hi_nm see /system/etc/added.conf)"
+hi_is "hot install: the rule of another module stays" other "$(hi_nm see /system/etc/other.conf)"
+hi_is "hot install: the next boot is not taken for a boot loop, Safe Mode stays off" "" "$(cd "$HI/adb/nomount" && find . -name .booting -o -name disable)"
+hi_is "hot install: the manager finds module.prop in modules_update, the installer goes on and ends with 0" "exit 0 1 version=new" \
+    "$(tr '\n' ' ' < "$HI/manager")$(grep -c '^installer goes on$' "$HI/out") $(sed -n 2p "$HI/adb/modules/snd/module.prop")"
+hi_is "hot install: it says that no reboot is needed" "1 1 0" \
+    "$(grep -c '^- Module hot install requested!$' "$HI/out") $(grep -c '^- No need to reboot!$' "$HI/out") $(grep -c 'reboot to finish' "$HI/out")"
+hi_is "hot install: some seconds later the update flag and modules_update/<id> are gone, the new version is there" "gone new ./nomount ./snd ./ya " \
+    "$([ -e "$HI/adb/modules/snd/update" ] || [ -e "$HI/adb/modules_update/snd" ] || echo gone) $(hi_version "$HI/adb") $(hi_dirs "$HI/adb")"
+hi_boot "$HI/adb"; hi_is "hot install: a restart after that keeps the new version" "new ./nomount ./snd ./ya " "$(hi_version "$HI/adb") $(hi_dirs "$HI/adb")"
+
+# the moments a crash, a power loss or a restart can hit
+hi_run HI_CRASH=1
+hi_is "hot install: a crash at any moment of the script leaves the module whole" "" "$(hi_lost run)"
+hi_is "hot install: a restart right after the installer leaves the module whole" "" "$(hi_lost after)"
+hi_is "hot install: a crash while it tidies up leaves the module whole" "" "$(hi_lost clean)"
+# what such a crash leaves beside the modules is still there at the next hot install: each such state once
+rm -rf "$HI"/left*; hi_beside "$HI/tpl" > "$HI/left"; n=0
+for t in "$HI/crash"/*.txt; do
+    c=${t%.txt}; l=$(hi_beside "$c"); grep -qxF "$l" "$HI/left" && continue
+    echo "$l" >> "$HI/left"; n=$((n + 1)); mv "$c" "$HI/left.$n"; rm -rf "$HI/left.$n/modules" "$HI/left.$n/metamodule" "$HI/left.$n/ksu"
+done
+lost=
+for t in "$HI"/left.*; do
+    [ -d "$t" ] || continue
+    # shellcheck disable=SC2016
+    hi_run "HI_LEFT=$t" HI_BEFORE='cp -a "$HI_LEFT/." "$HI/adb/"'; hi_told; hi_boot "$HI/adb"; b="$(hi_version "$HI/adb") $(hi_dirs "$HI/adb")"
+    [ "$v $b" = "true new ./nomount ./snd ./ya " ] || lost="$lost with $(hi_beside "$t"): $v, then $b;"
+done
+hi_is "hot install after one that a crash cut off: the message is true, the next boot has the new version" "" "$lost"
+hi_run HI_CRASH=1 HI_NO_ROOM=1
+hi_is "hot install without room for a second copy: a crash at any moment leaves the module whole" "" "$(hi_lost run)$(hi_lost after)$(hi_lost clean)"
+hi_run HI_NO_ROOM=1
+hi_told; hi_boot "$HI/adb"; b=$(hi_version "$HI/adb")
+hi_is "hot install without room for a second copy: the message is true, the next boot has the new version" "true new 1" "$v $b $(grep -c '^installer goes on$' "$HI/out")"
+
+# first install: the installer has made modules/<id> with module.prop and the update flag only
+hi_run HI_BEFORE='rm -r "$HI/adb/modules/snd"; : > "$HI/rules"; hi_nm module load "$HI/adb/modules/ya" 2>/dev/null'
+hi_see; hi_is "hot install of a new module: its files are injected" "both=new added=new dropped=stock other=other same=same" "$hi_seen"
+
+# the update brings a flag that keeps the module out, or Safe Mode is on: nothing of it is injected. The old version's folder is
+# gone, so its rules have to go too: a system file must not be missing
+for c in skip_mount disable remove "Safe Mode"; do
+    # shellcheck disable=SC2016
+    case $c in
+        "Safe Mode") hi_run HI_BEFORE=': > "$HI/adb/nomount/disable"' ;;
+        *) hi_run HI_CUSTOMIZE=": > \"\$MODPATH/$c\"" ;;
+    esac
+    hi_see
+    case $hi_seen in *=new*) v=injected ;; *) v=out ;; esac
+    hi_is "hot install with $c: nothing of the new version is injected, its folder is in place" "out new" "$v $(cat "$HI/adb/modules/snd/system/etc/both.conf")"
+    hi_is "hot install with $c: the old version's files are stock again, none is missing" "both=stock added=stock dropped=stock other=other same=stock" "$hi_seen"
+done
+
+# when it does not run: the update waits for the next boot, the old version stays injected. HI_CUSTOMIZE runs after the request
+hi_before="both=old added=stock dropped=old other=other same=same"
+for c in "KSU=" "KSU=false" "KSU_HAS_HOT_INSTALL=true" "HI_CUSTOMIZE=unset MODULE_HOT_INSTALL_REQUEST" "HI_CUSTOMIZE=MODULE_HOT_INSTALL_REQUEST=false" \
+    "HI_CUSTOMIZE=MODULE_HOT_INSTALL_REQUEST=1" "HI_CUSTOMIZE=MODID="; do
+    hi_run "$c"; hi_see; v=$(hi_version "$HI/adb"); n=$(grep -ci 'reboot' "$HI/out"); d=$(hi_dirs "$HI/adb"); hi_boot "$HI/adb"
+    hi_is "no hot install with ${c#HI_CUSTOMIZE=}: the old version stays injected, the next boot has the new one" "old ./nomount ./snd ./ya  $hi_before 0 new exit 0 " \
+        "$v $d $hi_seen $n $(hi_version "$HI/adb") $(tr '\n' ' ' < "$HI/manager")"
+done
+for c in "" false; do
+    hi_run "KSU_HAS_HOT_INSTALL=$c"
+    hi_is "hot install with KSU_HAS_HOT_INSTALL='$c': it runs" "new 1" "$(hi_version "$HI/adb") $(grep -c '^- No need to reboot!$' "$HI/out")"
+done
+# shellcheck disable=SC2016
+hi_run HI_CUSTOMIZE='rm -rf "$NVBASE/modules/$MODID"'
+v=$(hi_version "$HI/adb"); hi_boot "$HI/adb"; hi_is "no hot install without a live folder: the update waits for the next boot" "only ./module.prop ./update  new 0" \
+    "$v $(hi_version "$HI/adb") $(grep -ci reboot "$HI/out")"
+# shellcheck disable=SC2016
+hi_run HI_CUSTOMIZE='rm -rf "$MODPATH"'; hi_see
+hi_is "no hot install without a staged update: the old version stays, installed and injected" "old 0 1 $hi_before" \
+    "$(hi_version "$HI/adb") $(grep -ci reboot "$HI/out") $(grep -c '^installer goes on$' "$HI/out") $hi_seen"
+
+# only the module's own rules change: not the ones of a module that is disabled from the next boot on, not one added by hand
+echo hand > "$HI/hand.conf"
+# shellcheck disable=SC2016
+hi_run HI_BEFORE='touch "$HI/adb/modules/ya/disable"; hi_nm rule add /system/etc/hand.conf "$HI/hand.conf"'
+hi_is "hot install: the rules of a module just disabled and a rule added by hand stay" "other hand" "$(hi_nm see /system/etc/other.conf) $(hi_nm see /system/etc/hand.conf)"
+
+# a path that two modules have: the later one by name wins, as at boot, whatever the update does with it
+hi_both='mkdir -p "$HI/adb/modules/$o/system/etc"; echo other > "$HI/adb/modules/$o/system/etc/both.conf"; echo "id=$o" > "$HI/adb/modules/$o/module.prop"; hi_nm module load "$HI/adb/modules/$o" 2>/dev/null'
+hi_run o=ya HI_BEFORE="$hi_both"; hi_see
+hi_is "hot install: a later module keeps the path both have" "both=other added=new dropped=stock other=other same=same" "$hi_seen"
+# shellcheck disable=SC2016
+hi_run o=ya HI_BEFORE="$hi_both" HI_CUSTOMIZE='rm "$MODPATH/system/etc/both.conf"'; hi_see
+hi_is "hot install: a later module keeps the path that the update drops" "both=other added=new dropped=stock other=other same=same" "$hi_seen"
+hi_run o=aa HI_BEFORE="$hi_both"; hi_see
+hi_is "hot install: an earlier module does not get the path both have" "both=new added=new dropped=stock other=other same=same" "$hi_seen"
+# shellcheck disable=SC2016
+hi_run HI_BEFORE='for m in modules/snd modules_update/snd; do mkdir -p "$HI/adb/$m"; : > "$HI/adb/$m/skip_mount"; done
+    hi_nm module unload "$HI/adb/modules/snd" 2>/dev/null; hi_nm rule add /system/etc/both.conf "$HI/hand.conf"' HI_CUSTOMIZE=': > "$MODPATH/skip_mount"'
+hi_is "hot install of a module with skip_mount: a rule set by hand for one of its paths stays" hand "$(hi_nm see /system/etc/both.conf)"
+for c in load unload; do
+    hi_run "HI_AFTER=:" HI_BEFORE="export HI_NM_FAIL=$c"
+    hi_is "hot install, the $c fails: it asks for a reboot, the new version is in place" "0 1 new" \
+        "$(grep -c '^- No need to reboot!$' "$HI/out") $(grep -c '^! .*reboot' "$HI/out") $(hi_version "$HI/adb")"
+done
+# a restart can leave the second copy behind: the boot clears it, and nothing else
+mkdir -p "$HI/adb/nomount/.hot_install_snd/system"; : > "$HI/adb/nomount/keep"
+NOMOUNT_DATA="$HI/adb/nomount" sh "$HI/adb/modules/nomount/boot-completed.sh" 2>/dev/null
+hi_is "boot-completed.sh: clears what a cut off hot install left" "keep " "$(find "$HI/adb/nomount" ! -name nomount | sed 's|.*/||' | sort | tr '\n' ' ')"
+
+# the module's own script: in the new folder, blocking (it pauses before its last line), its exit status 3 stops nothing
+hi_run HI_CUSTOMIZE='MODULE_HOT_RUN_SCRIPT=hot.sh'
+hi_is "hot install: the module's script runs in the new folder and is over before the installer goes on" \
+    "hot script starts in $HI/adb/modules/snd/hot.sh with new|hot script ends|- No need to reboot!|installer goes on|" \
+    "$(grep -E '^hot script|^- No need|^installer' "$HI/out" | tr '\n' '|')"
+# shellcheck disable=SC2016
+hi_run HI_CUSTOMIZE='echo "echo made > \"\${0%/*}/system/etc/made.conf\"" > "$MODPATH/make.sh"; MODULE_HOT_RUN_SCRIPT=make.sh'
+hi_is "hot install: a system file that the module's script makes is injected" "made new" "$(hi_nm see /system/etc/made.conf) $(hi_nm see /system/etc/both.conf)"
+hi_run HI_CUSTOMIZE='MODULE_HOT_RUN_SCRIPT=none.sh'
+hi_is "hot install: a script the module does not have is left out" "new 1 1" \
+    "$(hi_version "$HI/adb") $(grep -c '^- No need to reboot!$' "$HI/out") $(grep -c '^installer goes on$' "$HI/out")"
+
+# a move that fails: every one, or only the one that puts the update in place
+for c in all live; do
+    hi_run "HI_MV_FAIL=$c"; hi_told; hi_boot "$HI/adb"
+    hi_is "hot install, a move fails ($c): the message is true, the next boot has the whole new version" "true 1 new ./nomount ./snd ./ya " \
+        "$v $(grep -c '^installer goes on$' "$HI/out") $(hi_version "$HI/adb") $(hi_dirs "$HI/adb")"
+done
+
+# no driver answers: the folders are changed as ever, nothing is injected
+hi_run HI_NO_DRIVER=1 HI_BEFORE=': > "$HI/rules"'; hi_see
+hi_is "hot install without a driver: the new version is in place, nothing is injected" "new exit 0  1 both=stock added=stock dropped=stock other=stock same=stock" \
+    "$(hi_version "$HI/adb") $(tr '\n' ' ' < "$HI/manager") $(grep -c '^installer goes on$' "$HI/out") $hi_seen"
+# NoMount itself is never injected; a module without system files, dots in its id, no data folder of NoMount yet
+hi_run HI_IDS=nomount HI_BEFORE='cp -a "$HI/adb/modules/nomount" "$HI/zip/nomount"; mkdir -p "$HI/zip/nomount/system/etc"; echo own > "$HI/zip/nomount/system/etc/added.conf"'
+rm -rf "$HI/zip/nomount"; hi_see
+hi_is "hot install of NoMount itself: nothing of it is injected, other modules stay" "$hi_before" "$hi_seen"
+hi_run HI_IDS=only.scripts-1 HI_BEFORE='rm -r "$HI/adb/nomount"'; hi_see
+hi_is "hot install of a module with scripts only: in place, the rules stay" "./module.prop ./service.sh  1 $hi_before" \
+    "$(cd "$HI/adb/modules/only.scripts-1" && find . -type f | sort | tr '\n' ' ') $(grep -c '^- No need to reboot!$' "$HI/out") $hi_seen"
+
+# two events at once: the module is disabled right after the installer; a second module is installed while the first one is
+# tidied up; the update of another module waits for the reboot
+hi_run HI_AFTER='touch "$live/disable"'; v=$(hi_version "$HI/adb"); n=$(ls "$HI/adb/modules/snd/disable"); hi_boot "$HI/adb"
+hi_is "hot install: a module disabled right after it stays disabled, at the next boot too" "new $HI/adb/modules/snd/disable $n" "$v $n $(ls "$HI/adb/modules/snd/disable")"
+hi_run HI_IDS="snd ya"
+hi_is "hot install of two modules in a row: both are in place, no flag and no folder is left" "new other2 exit 0 exit 0  " \
+    "$(hi_version "$HI/adb") $(cat "$HI/adb/modules/ya/system/etc/other.conf") $(tr '\n' ' ' < "$HI/manager") $(ls -d "$HI"/adb/modules/*/update "$HI"/adb/modules_update/* 2>/dev/null)"
+hi_run HI_BEFORE='cp -a "$HI/zip/ya" "$HI/adb/modules_update/ya"; touch "$HI/adb/modules/ya/update"'
+hi_is "hot install: the update of another module still waits for the next boot" "other2 other flag other" \
+    "$(cat "$HI/adb/modules_update/ya/system/etc/other.conf") $(cat "$HI/adb/modules/ya/system/etc/other.conf") $([ -f "$HI/adb/modules/ya/update" ] && echo flag) $(hi_nm see /system/etc/other.conf)"
+unset HI HI_PATH
 
 # --- kernel/setup.sh on an existing clone (local bare repo as the remote, no network)
 if have git && realpath --relative-to=/ / >/dev/null 2>&1; then
