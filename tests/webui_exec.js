@@ -2454,6 +2454,28 @@ exit 0
                         want(says(p, 'blocked_saved'), true, `"saved, not active" among ${js(p.toasts)}`);
                     });
                 }
+                await named(`an exclusion deleted or all of them cleared while "${TITLE}" is off: no message on it`, async (want) => {
+                    const change = { 'one of two deleted': [HAD, (p) => p.del('10101'), ['10102']], 'the last one deleted': [HAD.slice(0, 1), (p) => p.del('10101'), []],
+                        'uids cleared': [HAD, (p) => p.press('#btn-clear-uids-only'), []], 'everything cleared': [HAD, (p) => p.press('#btn-clear-all'), []] };
+                    for (const [what, [saved, act, left]] of Object.entries(change)) {
+                        const p = await visit({ saved, driver: saved.map((a) => a.uid) });
+                        p.toasts.length = 0;
+                        want(naming(await saidBy(p, async () => { act(p); await p.idle(); })), [], `${what}: messages on the switch`);
+                        want(phone.driver(), left, `${what}: driver`);
+                    }
+                });
+                await named(`an app that could not be excluded while "${TITLE}" is off: the page says the error and nothing on the switch`, async (want) => {
+                    const fails = async (what, saved, act, full) => {
+                        const p = await visit({ saved, driver: saved ? HAD.map((a) => a.uid) : [] }), before = phone.text();
+                        if (full) phone.full();
+                        const said = await saidBy(p, () => act(p));
+                        want([says(p, 'error_blocking'), phone.driver().includes('10234'), phone.text()], [true, false, before], `${what}: error, excluded in the driver, file`);
+                        want(naming(said), [], `${what}: messages on the switch`);
+                    };
+                    const all = { ...ADD, 'a uid typed by hand': (p) => p.manual('10234') };
+                    for (const [how, act] of Object.entries(all)) await fails(`${how}, the list cannot be read`, '', act);
+                    await fails('several apps, the list cannot be written', HAD, ADD['several apps'], true);
+                });
                 await named(`the answer on "${TITLE}" comes three seconds late: the app is excluded, and the next one as well`, async (want) => {
                     phone.reset({ packages: now(LIST) });
                     const p = await openPage({ list: LIST, look: { apps: true, slow: /block_isolated/ } });

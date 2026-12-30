@@ -144,6 +144,23 @@ CASE(new_file_overlay, "the same in a stock folder on a read-only overlayfs")
     expect_str("the replaced file", events(w), SAID("hosts"));
     unwatch(w);
 }
+CASE(new_file_vfat, "the same on a read-only vfat, a filesystem that the driver does not know by name; a replaced file and a stock file there are reported")
+{
+    prepare();
+    mount_fs(FS_VFAT, "/firmware", RO);
+    make_file("/firmware/image/hosts", "stock");
+    make_file("/firmware/image/plain", "plain");
+    must(rule("/firmware/image/new", "/data/mod/new"));
+    must(rule("/firmware/image/hosts", "/data/mod/hosts"));
+    struct watch *w = watch(EXCLUDED, "/firmware/image");
+    use("/firmware/image/new", "new");
+    expect_str("the new file", events(w), "nothing");
+    use("/firmware/image/hosts", "module");
+    expect_str("the replaced file", events(w), SAID("hosts"));
+    use("/firmware/image/plain", "plain");
+    expect_str("the stock file", events(w), SAID("plain"));
+    unwatch(w);
+}
 CASE(isolated, "the same for an isolated process when these are excluded, with no app in the list")
 {
     boot();
@@ -156,6 +173,21 @@ CASE(isolated, "the same for an isolated process when these are excluded, with n
     silent("the new file", w);
     unwatch(w);
 }
+static void new_folder(const char *at)
+{
+    make_file("/data/mod/dir/inside", "inside");
+    must(rule(text("%s/ruled", at), "/data/mod/dir"));
+    must(rule(text("%s/made/deeper/file", at), "/data/mod/dir/inside"));
+    struct watch *w = watch(EXCLUDED, at);
+    expect_str("the app sees neither", text("%s, %s", look(EXCLUDED, text("%s/ruled", at)), look(EXCLUDED, text("%s/made", at))), "ENOENT, ENOENT");
+    expect_str("the folder with a rule", ls(OTHER, text("%s/ruled", at)), "inside");
+    expect_str("its events", events(w), "nothing");
+    expect_str("the folder for a rule further down", ls(OTHER, text("%s/made", at)), "deeper");
+    expect_str("its events", events(w), "nothing");
+    unwatch(w);
+}
+CASE(new_folder, "a new folder of a module is listed, one with a rule and one that is there only for a rule further down: an excluded app gets no event") { prepare(); new_folder("/system/etc"); }
+CASE(new_folder_overlay, "the same in a stock folder on a read-only overlayfs") { unwatch(on_overlay()); new_folder("/system/lay"); }
 CASE(neighbours, "new names one letter shorter, longer or of another case than a stock name are silent, the stock name is reported, replaced or not")
 {
     static const char *const names[] = { "host", "hosts2", "Hosts", "hostt" };
@@ -218,6 +250,31 @@ CASE(replaced_ways, "a file in the place of a stock file is reported however its
         must(clear_rules());
     }
     unwatch(w);
+}
+
+CASE(new_after_folder, "a new file in a replaced folder stays silent after the rule of the folder was deleted, whichever rule came first; a replaced one there is reported")
+{
+    prepare();
+    make_file("/data/mod/Clock/other", "other");
+    for (int way = 0; way < 4; way++) {
+        for (int step = 0; step < 2; step++) {
+            if (step == way % 2) must((way < 2 ? rule : rule_replace)("/system/app/Clock", "/data/mod/Clock"));
+            else {
+                must(rule("/system/app/Clock/new", "/data/mod/new"));
+                must(rule("/system/app/Clock/Clock.apk", "/data/mod/hosts"));
+            }
+        }
+        use("/system/app/Clock/new", "new");
+        must(rule_del("/system/app/Clock"));
+        struct watch *w = watch(EXCLUDED, "/system/app/Clock");
+        expect_str("the app does not see the file", look(EXCLUDED, "/system/app/Clock/new"), "ENOENT");
+        use("/system/app/Clock/new", "new");
+        expect_str(text("way %d: the new file", way), events(w), "nothing");
+        use("/system/app/Clock/Clock.apk", "module");
+        expect_str(text("way %d: the replaced file", way), events(w), SAID("Clock.apk"));
+        unwatch(w);
+        must(clear_rules());
+    }
 }
 
 /* ---- something happens while the file is open, or is just being opened ---- */
@@ -405,6 +462,16 @@ CASE(folders, "a stock folder with rules inside, and one that a module replaced,
     expect_str("the replaced folder", ls(OTHER, "/system/app/Clock"), "new");
     expect_str("its events", events(a), SAID("Clock/"));
     unwatch(a);
+    unwatch(w);
+}
+CASE(inside_replaced, "a file with a stock name inside a replaced folder has no rule of its own: it is reported to an app that sees the folder of the module")
+{
+    prepare();
+    make_file("/data/mod/Clock/Clock.apk", "module clock");
+    must(rule("/system/app/Clock", "/data/mod/Clock"));
+    struct watch *w = watch(OTHER, "/system/app/Clock");
+    use("/system/app/Clock/Clock.apk", "module clock");
+    expect_str("its events", events(w), SAID("Clock.apk"));
     unwatch(w);
 }
 CASE(real_file, "the real file that the driver opens behind a new or a replaced one is reported in its own folder as ever")
