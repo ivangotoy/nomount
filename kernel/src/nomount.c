@@ -931,6 +931,7 @@ static int nm_hijacked_unlink(struct inode *dir, struct dentry *dentry)
     struct nm_rule *rule;
     struct inode *inode = d_inode(dentry);
     uid_t fsuid = current_fsuid().val;
+    bool covered;
     int ret;
 
     if (unlikely(!inode))
@@ -950,7 +951,7 @@ static int nm_hijacked_unlink(struct inode *dir, struct dentry *dentry)
         goto do_real_unlink;
     }
 
-    ret = nm_del_rule_locked(node->path, node->path_len, rule->target_uid, rule->uid_end, rule->deny_start, rule->deny_end);
+    ret = nm_del_one_rule_locked(node->path, node->path_len, rule->target_uid, rule->uid_end, rule->deny_start, rule->deny_end, true, &covered);
     mutex_unlock(&nm_mutex);
     if (ret)
         return ret;
@@ -2663,16 +2664,23 @@ static int nm_open_native_dir(const char *path, struct path *out)
     return -ENOTDIR;
 }
 
-static int nm_revert_to_anchor_locked(struct nm_node *node, struct nm_rule_array *old)
+static int nm_revert_to_anchor_locked(struct nm_node *node, struct nm_rule_array *old, bool dir_locked)
 {
     struct nm_child_array *ch;
     struct path anchor;
     int err;
 
-    RCU_INIT_POINTER(node->rules, NULL);
-    err = nm_open_native_dir(node->path, &anchor);
-    rcu_assign_pointer(node->rules, old);
-    if (err) return err;
+    if (dir_locked) {
+        /* a lookup would wait for that lock for ever, the folder is known from before the rule */
+        if (!node->pinned_path.dentry) return -EBUSY;
+        anchor = node->pinned_path;
+        path_get(&anchor);
+    } else {
+        RCU_INIT_POINTER(node->rules, NULL);
+        err = nm_open_native_dir(node->path, &anchor);
+        rcu_assign_pointer(node->rules, old);
+        if (err) return err;
+    }
     err = nm_hijack_dir_ops(node, &anchor);
     if (!err) err = nm_unlink_branch_locked(node, true);
     if (err) {
@@ -2683,6 +2691,7 @@ static int nm_revert_to_anchor_locked(struct nm_node *node, struct nm_rule_array
     nm_publish_rules_locked(node, NULL, old);
     nm_put_pinned_path_locked(node);
     node->pinned_path = anchor;
+    node->flags |= NM_NODE_HAS_ANCHOR;
     ch = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
     for (int i = 0; i < ch->count; i++) {
         struct nm_node *child = nm_entries(ch)[i].node;
@@ -3101,6 +3110,94 @@ static void nm_invalidate_cached_child(const char *path, u16 len)
     path_put(&parent);
 }
 
+/* true when the stock folder of node lies below the one of top by its own names, not through a link */
+static bool nm_lies_below(struct nm_node *node, struct nm_node *top)
+{
+    struct dentry *d = dget(node->pinned_path.dentry), *up;
+    int end = node->path_len, start;
+    bool same = true;
+
+    while (same && end >= top->path_len) {
+        for (start = end; node->path[start - 1] != '/'; start--) {}
+        spin_lock(&d->d_lock);
+        same = d->d_name.len == end - start && !memcmp(d->d_name.name, node->path + start, end - start);
+        spin_unlock(&d->d_lock);
+        up = dget_parent(d);
+        dput(d);
+        d = up;
+        end = start - 1;
+    }
+    dput(d);
+    return same;
+}
+
+/* true when a rule in the folder of node shows something; hidden names alone need no folder */
+static bool nm_shows_files(struct nm_node *node)
+{
+    struct nm_node *below;
+    struct hlist_node *tmp;
+    int bkt;
+
+    hash_for_each_safe(nm_nodes_ht, bkt, tmp, below, ht_node) {
+        struct nm_rule_array *rules = rcu_dereference_protected(below->rules, lockdep_is_held(&nm_mutex));
+        if (!rules || below->path_len <= node->path_len || below->path[node->path_len] != '/' || memcmp(below->path, node->path, node->path_len)) continue;
+        for (int i = 0; i < rules->count; i++)
+            if (!(rules->rules[i].flags & (NM_FLAG_WHITEOUT | NM_FLAG_VIRTUAL_DIR))) return true;
+    }
+    return false;
+}
+
+/* true when node has one rule, for everybody, and it is a folder that stands in the place of the stock one */
+static bool nm_covers_all(struct nm_node *node)
+{
+    struct nm_rule_array *rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
+    return rules && rules->count == 1 && !rules->uid_count && (rules->rules[0].flags & NM_FLAG_IS_DIR) && !(rules->rules[0].flags & NM_FLAG_VIRTUAL_DIR);
+}
+
+/* node has rules for single uids only and its stock folder is covered: the others get a folder with the names of the rules */
+static int nm_cover_uids_locked(struct nm_node *node, struct nm_rule_array *old)
+{
+    struct nm_rule_array *array = nm_alloc_rule_array(old->count + 1);
+
+    if (!array) return -ENOMEM;
+    nm_copy_rule(&array->rules[0], &nm_virtual_parent_rules.rules[0]);
+    for (int i = 0; i < old->count; i++) nm_copy_rule(&array->rules[i + 1], &old->rules[i]);
+    array->uid_count = old->count;
+    nm_publish_rules_locked(node, array, old);
+    nm_invalidate_cached_child(node->path, node->path_len);
+    return 0;
+}
+
+/* top replaces its folder for everybody. A stock folder below it with rules in it stands alone (nothing above it had a
+ * rule): it becomes a folder of top, else its files are gone with the stock ones */
+static void nm_cover_locked(struct nm_node *top)
+{
+    struct nm_node *node;
+    struct nm_rule_array *rules;
+    struct hlist_node *tmp;
+    struct path there;
+    int bkt;
+
+again:
+    hash_for_each_safe(nm_nodes_ht, bkt, tmp, node, ht_node) {
+        if (node->path_len <= top->path_len || node->path[top->path_len] != '/' || memcmp(node->path, top->path, top->path_len)) continue;
+        rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
+        if (rules ? rules->uid_count != rules->count || !(node->flags & NM_NODE_HAS_ANCHOR) : !!node->parent) continue;
+        if (!rcu_access_pointer(node->children) || !node->pinned_path.dentry) continue;
+        if (!nm_lies_below(node, top) || !nm_shows_files(node)) continue;
+        /* the new folder has one of that name itself */
+        if (!kern_path(node->path, LOOKUP_FOLLOW, &there)) { path_put(&there); continue; }
+        if (rules) {
+            if (nm_cover_uids_locked(node, rules)) continue;
+            goto again;
+        }
+        rcu_assign_pointer(node->rules, &nm_virtual_parent_rules);
+        /* this put nodes into the table */
+        if (!nm_generate_virtual_topology(node, 0)) goto again;
+        RCU_INIT_POINTER(node->rules, NULL);
+    }
+}
+
 static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len, u16 r_len, u32 flags,
                               unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end)
 {
@@ -3210,6 +3307,17 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
 
     if (!attach_parent || !node->parent || rcu_dereference_protected(node->parent->rules, lockdep_is_held(&nm_mutex)) != &nm_virtual_parent_rules)
         nm_invalidate_cached_child(node->path, node->path_len);
+    if (nm_covers_all(node)) nm_cover_locked(node);
+    if (!(new_rule.flags & NM_FLAG_WHITEOUT)) {
+        /* the first file in a stock folder that stood alone because it had hidden names only */
+        struct nm_node *top = node;
+        while (top->parent) top = top->parent;
+        if (top != node && !rcu_access_pointer(top->rules))
+            for (int len = top->path_len - 1; len > 1; len--) {
+                struct nm_node *above = top->path[len] == '/' ? nm_find_node(top->path, len, nm_name_hash(top->path, len)) : NULL;
+                if (above && nm_covers_all(above)) { nm_cover_locked(above); break; }
+            }
+    }
     return 0;
 
 out_node: if (fresh) kfree(node);
@@ -3218,30 +3326,86 @@ out_rule: dput(new_rule.dir);
           return err;
 }
 
-static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
-                              unsigned int uid_end, unsigned int deny_start, unsigned int deny_end)
+/* the folder of a node with rules for single uids is there again for the others: their placeholder goes */
+static int nm_uncover_uids_locked(struct nm_node *node, struct nm_rule_array *old)
+{
+    struct nm_rule_array *array;
+    struct path stock;
+    int err;
+
+    if (!(array = nm_alloc_rule_array(old->count - 1))) return -ENOMEM;
+    RCU_INIT_POINTER(node->rules, NULL);
+    err = nm_open_native_dir(node->path, &stock);
+    rcu_assign_pointer(node->rules, old);
+    if (!err) {
+        err = nm_hijack_dir_ops(node, &stock);
+        if (err) path_put(&stock);
+    }
+    if (err) {
+        kfree(array);
+        return err;
+    }
+    nm_put_pinned_path_locked(node);
+    node->pinned_path = stock;
+    for (int i = 1; i < old->count; i++) nm_copy_rule(&array->rules[i - 1], &old->rules[i]);
+    array->uid_count = array->count;
+    node->flags |= NM_NODE_HAS_ANCHOR;
+    nm_publish_rules_locked(node, array, old);
+    nm_invalidate_cached_child(node->path, node->path_len);
+    return 0;
+}
+
+/* a rule for path went that covered what lies below: folders that only have rules below them get their stock folder back.
+ * The nodes there need not hang on the one of path: a stock folder lies between them */
+static void nm_uncover_locked(const char *path, u16 len)
+{
+    struct nm_node *node;
+    struct nm_rule_array *rules;
+    struct hlist_node *tmp;
+    int bkt;
+
+again:
+    hash_for_each_safe(nm_nodes_ht, bkt, tmp, node, ht_node) {
+        if (node->path_len <= len || memcmp(node->path, path, len) || (node->path[len] != '/' && len > 1)) continue;
+        rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
+        if (!rules || !(rules->rules[0].flags & NM_FLAG_VIRTUAL_DIR) || rules->uid_count != rules->count - 1) continue;
+        /* one below it can be looked up now; this took nodes out of the table */
+        if (!(rules->uid_count ? nm_uncover_uids_locked(node, rules) : nm_revert_to_anchor_locked(node, rules, false))) goto again;
+    }
+}
+
+static int nm_del_one_rule_locked(const char *path, u16 len, unsigned int uid, unsigned int uid_end,
+                                  unsigned int deny_start, unsigned int deny_end, bool dir_locked, bool *covered)
 {
     struct nm_node *node;
     struct nm_rule_array *old, *array;
-    int pos = 0, new_count;
+    int pos = 0, new_count, err;
     bool stub_virtual = false;
 
-    while (len > 1 && path[len - 1] == '/') len--;
     if (!(node = nm_find_node(path, len, nm_name_hash(path, len))) || !(old = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex)))) return 0;
     while (pos < old->count &&
            (old->rules[pos].target_uid != uid || old->rules[pos].uid_end != uid_end ||
             old->rules[pos].deny_start != deny_start || old->rules[pos].deny_end != deny_end)) pos++;
     if (pos == old->count) return 0;
+    *covered = !uid && !uid_end && (old->rules[pos].flags & (NM_FLAG_IS_DIR | NM_FLAG_WHITEOUT));
 
     if (rcu_access_pointer(node->children) && ((old->rules[pos].flags & NM_FLAG_IS_DIR) || !pos || old->uid_count == old->count)) {
         if (old->rules[pos].flags & NM_FLAG_VIRTUAL_DIR) return 0;
-        if (old->count == 1 && (node->flags & NM_NODE_HAS_ANCHOR))
-            return nm_revert_to_anchor_locked(node, old);
+        if (old->count == 1 && ((node->flags & NM_NODE_HAS_ANCHOR) || (old->rules[0].flags & NM_FLAG_OPAQUE))) {
+            err = nm_revert_to_anchor_locked(node, old, dir_locked);
+            if (!err || ((node->flags & NM_NODE_HAS_ANCHOR) && err != -ENOENT && err != -ENOTDIR)) return err;
+            /* no stock folder there now, one above covers it: only the children need this one, until that one goes */
+            if (old->uid_count && (node->flags & NM_NODE_HAS_ANCHOR)) return err;
+        }
         if (!old->uid_count) {
             nm_publish_rules_locked(node, &nm_virtual_parent_rules, old);
             return 0;
         }
-        stub_virtual = true;
+        stub_virtual = !pos || !(old->rules[0].flags & NM_FLAG_VIRTUAL_DIR) || old->uid_count == old->count;
+    }
+    if (pos && old->count == 2 && !stub_virtual && old->uid_count == 1 && (old->rules[0].flags & NM_FLAG_VIRTUAL_DIR)) {
+        nm_publish_rules_locked(node, &nm_virtual_parent_rules, old);
+        return 0;
     }
 
     if (!stub_virtual && old->count == 1)
@@ -3263,6 +3427,18 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
 
     nm_publish_rules_locked(node, array, old);
     return 0;
+}
+
+static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
+                              unsigned int uid_end, unsigned int deny_start, unsigned int deny_end)
+{
+    bool covered = false;
+    int err;
+
+    while (len > 1 && path[len - 1] == '/') len--;
+    err = nm_del_one_rule_locked(path, len, uid, uid_end, deny_start, deny_end, false, &covered);
+    if (!err && covered) nm_uncover_locked(path, len);
+    return err;
 }
 
 #define NM_LIST_SKIP_BITS 20
