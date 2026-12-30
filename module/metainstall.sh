@@ -3,8 +3,6 @@ install_module
 ui_print "- Installation complete"
 
 nm_rules() { "$NM_INTERNAL" rule list 2>/dev/null; }
-# how many rules of the list $1 lead into the folder $2
-nm_rules_into() { printf '%s\n' "$1" | grep -cF -- " -> $2/"; }
 
 # a full second copy of the module in $1 for modules_update, made in $2 and moved in one step. Hard links need no space,
 # only module.prop is a file of its own: the manager writes the live one
@@ -22,23 +20,56 @@ nm_stage_copy() {
 	busybox mv "$2" "$MODPATH_INTERNAL"
 }
 
-# injects the module as at boot (metamount.sh): not in Safe Mode, not one that is disabled/removed/skipped. A module that
-# comes later at boot wins a path both have: it is loaded again when this one took a rule of it
+# true when a module that is injected before this one at boot has the file $2, or without $2 a hidden file, for the path $1
+nm_of_earlier() {
+	earlier=1
+	before=true
+	for dir in /data/adb/modules/*; do
+		if [ "$dir" = "$MODDIR_INTERNAL" ]; then before=false; continue; fi
+		for file in "$dir$1" "$dir/system$1"; do
+			if [ -n "$2" ]; then [ "$2" = "$file" ] || continue
+			else [ -c "$file" ] && [ ! -L "$file" ] || continue; fi
+			[ "$before" = true ] || return 1
+			earlier=0
+		done
+	done
+	return "$earlier"
+}
+
+# puts back the rules of the list $1 that are gone. Loading and unloading this module also takes the rules for its paths that
+# were set by hand, by a script or by a module that comes later at boot: they win there
+nm_put_back() {
+	{ nm_rules; echo; printf '%s\n' "$1"; } |
+		awk 'old { if ($0 != "" && !($0 in now)) print; next } $0 == "" { old = 1; next } { now[$0] }' | (
+		failed=0
+		while IFS= read -r rule; do
+			opaque=
+			case $rule in
+				*" [UID: "*|*" (virtual dir)") continue ;;
+				*" (whiteout)") path=${rule%" (whiteout)"}; real= ;;
+				*) path=${rule%%" -> "*}; real=${rule#*" -> "} ;;
+			esac
+			case $real in *" (opaque)") opaque=--opaque; real=${real%" (opaque)"} ;; esac
+			nm_of_earlier "$path" "$real" && continue
+			if [ -z "$real" ]; then
+				"$NM_INTERNAL" rule add --whiteout "$path"
+			elif [ -e "$real" ] || [ -L "$real" ]; then
+				"$NM_INTERNAL" rule add $opaque "$path" "$real"
+			fi < /dev/null > /dev/null 2>&1 || failed=1
+		done
+		exit "$failed"
+	)
+}
+
+# injects the module as at boot (metamount.sh): not in Safe Mode, not one that is disabled/removed/skipped
 nm_hot_load() {
 	[ ! -f "$NMDATA_INTERNAL/disable" ] && [ ! -f "$MODDIR_INTERNAL/disable" ] &&
 		[ ! -f "$MODDIR_INTERNAL/remove" ] && [ ! -f "$MODDIR_INTERNAL/skip_mount" ] || return 0
-	loaded=true
-	later=false
+	loaded=0
 	had=$(nm_rules)
-	"$NM_INTERNAL" module load "$MODDIR_INTERNAL" >/dev/null 2>&1 || loaded=false
-	have=$(nm_rules)
-	for dir in /data/adb/modules/*; do
-		if [ "$later" = true ] && [ "$(nm_rules_into "$have" "$dir")" -lt "$(nm_rules_into "$had" "$dir")" ]; then
-			"$NM_INTERNAL" module load "$dir" >/dev/null 2>&1 || loaded=false
-		fi
-		[ "$dir" != "$MODDIR_INTERNAL" ] || later=true
-	done
-	[ "$loaded" = true ]
+	"$NM_INTERNAL" module load "$MODDIR_INTERNAL" >/dev/null 2>&1 || loaded=1
+	nm_put_back "$had" || loaded=1
+	return "$loaded"
 }
 
 metamodule_hot_install() {
@@ -68,9 +99,11 @@ metamodule_hot_install() {
 	injected=true
 	driver=
 	[ "$MODID" = nomount ] || ! "$NM_INTERNAL" version >/dev/null 2>&1 || driver=true
-	if [ -n "$driver" ] && { [ "$(nm_rules_into "$(nm_rules)" "$MODDIR_INTERNAL")" -gt 0 ] ||
-		{ [ ! -f "$MODDIR_INTERNAL/skip_mount" ] && [ ! -f "$NMDATA_INTERNAL/disable" ]; }; }; then
+	had=$(nm_rules)
+	if [ -n "$driver" ] && { [ ! -f "$MODDIR_INTERNAL/skip_mount" ] && [ ! -f "$NMDATA_INTERNAL/disable" ] ||
+		printf '%s\n' "$had" | grep -qF -- " -> $MODDIR_INTERNAL/"; }; then
 		"$NM_INTERNAL" module unload "$MODDIR_INTERNAL" >/dev/null 2>&1 || injected=false
+		nm_put_back "$(printf '%s\n' "$had" | grep -vF -- " -> $MODDIR_INTERNAL/")" || injected=false
 	fi
 
 	# hot install. The next boot replaces the module by what is in modules_update: only a whole module may ever be there, and

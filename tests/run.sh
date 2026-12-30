@@ -1583,6 +1583,7 @@ add() {
     drop "$1"; n=$(($(cat "$HI/pin.n") + 1)); echo "$n" > "$HI/pin.n"; ln "$2" "$HI/pins/$n" && echo "$1 $2 $n" >> "$r"
 }
 now() {
+    [ "$1" != - ] || { echo -; return; }
     [ "$1" -ef "$HI/pins/$2" ] && { echo "$1"; return; }
     p=$(find "$HI/adb" -inum "$(ls -i "$HI/pins/$2" | awk '{ print $1 }')" | head -n 1); echo "${p:-$1 (deleted)}"
 }
@@ -1592,13 +1593,13 @@ one() {
     [ "${HI_NM_FAIL:-}" != "$1" ] || return 1
     for f in $(cd "$d" && find system vendor product system_ext odm -type f 2>/dev/null); do
         if [ "$1" = load ]; then add "/$f" "$d/$f" || st=1
-        else case $(awk -v v="/$f" '$1 == v { print $2 }' "$r") in "$d"/*|"$HI/hand.conf") drop "/$f" ;; esac; fi
+        else case $(awk -v v="/$f" '$1 == v { print $2 }' "$r") in "$d"/*|"$HI/hand.conf"|-) drop "/$f" ;; esac; fi
     done
     return "$st"
 }
 case $1 in
     see) l=$(awk -v v="$2" '$1 == v { print $2, $3 }' "$r"); [ -n "$l" ] || { echo stock; exit 0; }
-        f=$(now "${l% *}" "${l##* }"); if [ -f "$f" ]; then cat "$f"; else echo missing; fi; exit 0 ;;
+        f=$(now "${l% *}" "${l##* }"); if [ "$f" = - ]; then echo hidden; elif [ -f "$f" ]; then cat "$f"; else echo missing; fi; exit 0 ;;
     --try-lock) exit 0 ;;
 esac
 if [ -n "${HI_NO_DRIVER:-}" ]; then
@@ -1616,7 +1617,7 @@ case "$1 ${2:-}" in
                 [ "${m##*/}" = nomount ] || [ -e "$m/disable" ] || [ -e "$m/remove" ] || [ -e "$m/skip_mount" ] || one "$2" "$m" || rc=1
             done
         else one "$2" "${3:-}" || rc=1; echo "nm_${2}_status=$rc" >&2; fi ;;
-    "rule add") shift 2; while [ $# -ge 2 ]; do add "$1" "$2" || rc=1; shift 2; done ;;
+    "rule add") shift 2; [ "${1:-}" != --whiteout ] || { drop "$2"; echo "$2 - 0" >> "$r"; exit 0; }; while [ $# -ge 2 ]; do add "$1" "$2" || rc=1; shift 2; done ;;
     "rule del") shift 2; for v in "$@"; do drop "$v"; done ;;
     "rule clear"|clear*) : > "$r" ;;
     "rule list")
@@ -1625,7 +1626,7 @@ case "$1 ${2:-}" in
         case $mod in ""|/*) ;; *) mod="$HI/adb/modules/$mod" ;; esac
         [ -z "$json" ] || echo "["
         while read -r v f p; do
-            f=$(now "$f" "$p"); case $f in "${mod:+$mod/}"*) ;; *) continue ;; esac
+            f=$(now "$f" "$p"); if [ "$f" = - ]; then [ -n "$json$mod" ] || echo "$v (whiteout)"; continue; fi; case $f in "${mod:+$mod/}"*) ;; *) continue ;; esac
             if [ -n "$json" ]; then printf '%s  {\n    "virtual": "%s",\n    "real": "%s"\n  }' "$sep" "$v" "$f"; sep=",
 "; else echo "$v -> $f"; fi
         done < "$r"
@@ -1865,6 +1866,27 @@ hi_is "hot install: an earlier module does not get the path both have" "both=new
 hi_run HI_BEFORE='for m in modules/snd modules_update/snd; do mkdir -p "$HI/adb/$m"; : > "$HI/adb/$m/skip_mount"; done
     hi_nm module unload "$HI/adb/modules/snd" 2>/dev/null; hi_nm rule add /system/etc/both.conf "$HI/hand.conf"' HI_CUSTOMIZE=': > "$MODPATH/skip_mount"'
 hi_is "hot install of a module with skip_mount: a rule set by hand for one of its paths stays" hand "$(hi_nm see /system/etc/both.conf)"
+# what the load and the unload of this module take from others comes back, and nothing else
+# shellcheck disable=SC2016
+hi_run HI_BEFORE='hi_nm rule add --whiteout /system/etc/both.conf; hi_nm rule add --whiteout /system/etc/added.conf; hi_nm rule add --whiteout /system/etc/dropped.conf'; hi_see
+hi_is "hot install: a file that a later module or the user hides stays hidden" "both=hidden added=hidden dropped=hidden other=other same=same 1" "$hi_seen $(grep -c '^- No need to reboot!$' "$HI/out")"
+# shellcheck disable=SC2016
+hi_run HI_BEFORE='for v in both added dropped; do hi_nm rule add /system/etc/$v.conf "$HI/hand.conf"; done'; hi_see
+hi_is "hot install: a rule set by hand for a path of the module stays" "both=hand added=hand dropped=hand other=other same=same" "$hi_seen"
+# shellcheck disable=SC2016
+hi_run HI_CUSTOMIZE='echo "d=\${0%/*}; mkdir \"\$d/gen\"; echo own > \"\$d/gen/both\"; $HI/adb/modules/nomount/bin/nm rule add /system/etc/both.conf \"\$d/gen/both\"" > "$MODPATH/set.sh"; MODULE_HOT_RUN_SCRIPT=set.sh'; hi_see
+hi_is "hot install: a rule that the module's script sets for a path of the module stays" "both=own added=new dropped=stock other=other same=same" "$hi_seen"
+# zb and zc come later: zb wins both.conf, zc wins the path that zb and zc have; zb has a file that is not injected
+# shellcheck disable=SC2016
+hi_run HI_BEFORE='for m in zb zc; do mkdir -p "$HI/adb/modules/$m/system/etc"; echo $m > "$HI/adb/modules/$m/system/etc/chain.conf"; done
+    echo zb > "$HI/adb/modules/zb/system/etc/both.conf"; hi_nm module load "$HI/adb/modules/zb" 2>/dev/null; hi_nm module load "$HI/adb/modules/zc" 2>/dev/null
+    : > "$HI/adb/modules/zb/skip_mount"; echo late > "$HI/adb/modules/zb/system/etc/late.conf"'; hi_see
+hi_is "hot install: later modules get back the one path they lost, nothing else of them is loaded" "both=zb added=new dropped=stock other=other same=same zc stock" \
+    "$hi_seen $(hi_nm see /system/etc/chain.conf) $(hi_nm see /system/etc/late.conf)"
+# shellcheck disable=SC2016
+hi_run HI_BEFORE='m="$HI/adb/modules/aa"; mkdir -p "$m/system/etc" "$m/gen"; echo aa > "$m/system/etc/added.conf"; hi_nm module load "$m" 2>/dev/null
+    echo gen > "$m/gen/x"; hi_nm rule add /system/etc/both.conf "$m/gen/x"'; hi_see
+hi_is "hot install: an earlier module gives a path to the new version, a rule of its script stays" "both=gen added=new dropped=stock other=other same=same" "$hi_seen"
 for c in load unload; do
     hi_run "HI_AFTER=:" HI_BEFORE="export HI_NM_FAIL=$c"
     hi_is "hot install, the $c fails: it asks for a reboot, the new version is in place" "0 1 new" \
