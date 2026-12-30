@@ -1165,7 +1165,7 @@ static void fuse_link_entry(struct file *f, struct entry *e)
 retry:
     if (!d) d = d_alloc_parallel(parent, &q);
     if (!d_in_lookup(d)) {
-        if (!d->d_inode || node_of(d->d_inode, "readdir") != e->node) { d_invalidate(d); dput(d); d = NULL; goto retry; }
+        if (!d->d_inode || FS_I(d->d_inode)->node != e->node) { d_invalidate(d); dput(d); d = NULL; goto retry; }
     } else {
         alias = d_splice_alias(fs_iget(parent->d_sb, e->node), d);
         d_lookup_done(d);

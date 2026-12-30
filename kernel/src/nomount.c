@@ -155,6 +155,32 @@ static struct nm_node *nm_child_lookup(struct nm_node *parent, const char *name,
     return nm_find_child_h(parent, name, len, hash);
 }
 
+/* a case-insensitive folder: the cache of the kernel has one entry for all spellings of a name, so a rule holds for all of
+ * them. Compared as d_same_name() does it; the filesystem reads only the folder and the superblock of the entry */
+static struct nm_node *nm_find_child_folded(struct nm_node *parent, struct dentry *dir, const char *name, size_t len)
+{
+    struct nm_child_array *children = rcu_dereference_check(parent->children, lockdep_is_held(&nm_mutex));
+    struct dentry probe = { .d_parent = dir, .d_sb = dir->d_sb };
+    const struct qstr wanted = QSTR_INIT(name, len);
+    u32 i;
+
+    if (!children || !(READ_ONCE(dir->d_flags) & DCACHE_OP_COMPARE)) return NULL;
+    for (i = 0; i < children->count; i++) {
+        struct nm_node *node = nm_entries(children)[i].node;
+        if (!dir->d_op->d_compare(&probe, node->name_len, nm_node_name(node), &wanted)) return node;
+    }
+    return NULL;
+}
+
+/* the child for a name in the stock folder dir (inode) */
+static __always_inline struct nm_node *nm_child_in(struct nm_node *parent, const struct inode *inode, struct dentry *dir,
+                                                   const char *name, size_t len)
+{
+    struct nm_node *node = nm_child_lookup(parent, name, len);
+    if (unlikely(!node && parent && dir && IS_CASEFOLDED(inode))) node = nm_find_child_folded(parent, dir, name, len);
+    return node;
+}
+
 static bool nm_resolve_rule_from_node(struct nm_node *node, uid_t fsuid, struct nm_rule_info *out)
 {
     struct nm_rule *rule = nm_select_rule(node, fsuid);
@@ -480,7 +506,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 
     struct nm_node *node = bound ? bound->node : NULL;
     if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !rcu_access_pointer(node->rules))
-        node = (parent_node && rcu_access_pointer(parent_node->children)) ? nm_find_child(parent_node, name->name, name->len) : NULL;
+        node = (parent_node && rcu_access_pointer(parent_node->children)) ? nm_child_in(parent_node, parent_inode, READ_ONCE(dentry->d_parent), name->name, name->len) : NULL;
     if (node) {
         struct nm_rule_array *arr = rcu_dereference(node->rules);
         if (likely(!nm_uid_check_live()) && arr && !arr->uid_count) rule = arr->rules;
@@ -677,6 +703,7 @@ struct nm_proxy_ctx {
     struct dir_context ctx;
     struct dir_context *orig_ctx;
     struct nm_node *dir_node;
+    struct dentry *dir; /* the stock folder that is listed */
     struct nm_rd_state *rd;
     uid_t fsuid;
     bool emitted;
@@ -700,7 +727,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
 
     if (likely(namelen > 0 && !(namelen <= 2 && name[0] == '.' && (namelen == 1 || name[1] == '.')))) {
         rcu_guard();
-        struct nm_node *node = nm_child_lookup(proxy->dir_node, name, namelen);
+        struct nm_node *node = nm_child_in(proxy->dir_node, proxy->dir ? d_inode(proxy->dir) : NULL, proxy->dir, name, namelen);
         struct nm_rule *rule = node ? nm_select_rule(node, proxy->fsuid) : NULL;
         if (unlikely(rule && (!proxy->native_view || nm_rule_needs_readdir(node, rule)))) {
             proxy->ctx.pos = offset;
@@ -829,7 +856,7 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
 
     struct nm_proxy_ctx proxy_ctx = {
         .ctx.actor = nm_actor_proxy, .ctx.pos = ctx->pos, .orig_ctx = ctx,
-        .dir_node = dir_node, .rd = rd, .fsuid = fsuid, .native_view = native_view, .compat = compat,
+        .dir_node = dir_node, .dir = native_view ? file->f_path.dentry : NULL, .rd = rd, .fsuid = fsuid, .native_view = native_view, .compat = compat,
     };
     loff_t before;
     do {
@@ -867,7 +894,7 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
         orig_iop = nm_iop->orig_iop;
         sb_pseudo = nm_iop->sb_pseudo;
         struct nm_node *dir_node = rcu_dereference(nm_iop->node);
-        struct nm_node *node = nm_child_lookup(dir_node, dentry->d_name.name, dentry->d_name.len);
+        struct nm_node *node = nm_child_in(dir_node, dir, dentry->d_parent, dentry->d_name.name, dentry->d_name.len);
         has_node = node != NULL;
         if (has_node) {
             uid_t fsuid = current_fsuid().val;
@@ -888,7 +915,71 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
     return ERR_PTR(-EOPNOTSUPP);
 }
 
-static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
+/* FUSE looks a name up itself when it is opened: a path with a rule goes through the lookup above, as on other filesystems */
+static int nm_hijacked_atomic_open(struct inode *dir, struct dentry *dentry, struct file *file, unsigned int open_flag, umode_t mode)
+{
+    const struct inode_operations *orig_iop;
+    struct nm_dir_ops *nm_iop;
+    struct nm_node *node = NULL;
+    struct dentry *res = NULL;
+    uid_t fsuid = current_fsuid().val;
+    bool ruled = false;
+
+    rcu_read_lock();
+    orig_iop = rcu_dereference(dir->i_op);
+    if (likely((nm_iop = nm_get_nm_iop(orig_iop)))) {
+        orig_iop = nm_iop->orig_iop;
+        node = nm_child_in(rcu_dereference(nm_iop->node), dir, dentry->d_parent, dentry->d_name.name, dentry->d_name.len);
+        ruled = node && !nm_is_uid_blocked_rcu(fsuid) && nm_select_rule(node, fsuid);
+    }
+    rcu_read_unlock();
+
+    if (unlikely(node)) {
+        if (d_in_lookup(dentry) && IS_ERR(res = nm_hijacked_lookup(dir, dentry, 0))) return PTR_ERR(res);
+        /* finish_no_open(): the caller opens what was found. Only a name that is free goes on to be made */
+        if (ruled || res || d_really_is_positive(dentry) || !(open_flag & O_CREAT)) {
+            file->f_path.dentry = res;
+            return 0;
+        }
+    }
+    return orig_iop->atomic_open(dir, dentry, file, open_flag, mode);
+}
+
+/* FUSE puts the names it lists into the cache itself, past the lookup above: those with a rule need its check too */
+static void nm_check_listed(struct dentry *dir)
+{
+    struct nm_child_array *children, *seen = NULL;
+    struct nm_node *node, *child;
+    struct nm_dir_ops *ops;
+    struct dentry *d;
+    u32 i = 0;
+
+    if (likely(dir->d_sb->s_magic != 0x65735546 /* FUSE */)) return;
+    for (;; i++) {
+        rcu_read_lock();
+        ops = nm_get_dir_ops(d_inode(dir));
+        node = ops ? rcu_dereference(ops->node) : NULL;
+        children = node ? rcu_dereference(node->children) : NULL;
+        if (children != seen) i = 0;
+        seen = children;
+        if (!children || i >= children->count) break;
+        child = nm_entries(children)[i].node;
+        if (!atomic_inc_not_zero(&child->refs)) child = NULL;
+        rcu_read_unlock();
+        if (!child) continue;
+
+        if ((d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(nm_node_name(child), child->name_len)))) {
+            nm_hijack_dentry_ops(d_inode(dir), d, false);
+            /* no memory for the table: the next one looks it up */
+            if (unlikely(!nm_is_our_dops(nm_get_nm_iop(smp_load_acquire(&d_inode(dir)->i_op)), READ_ONCE(d->d_op)))) d_drop(d);
+            dput(d);
+        }
+        nm_node_put(child);
+    }
+    rcu_read_unlock();
+}
+
+static int nm_iterate_stock_dir(struct file *file, struct dir_context *ctx)
 {
     const struct file_operations *orig_fop;
     struct nm_node *n, *dir_node = NULL;
@@ -923,6 +1014,13 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     return res;
 }
 
+static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
+{
+    int res = nm_iterate_stock_dir(file, ctx);
+    nm_check_listed(file->f_path.dentry);
+    return res;
+}
+
 static int nm_hijacked_unlink(struct inode *dir, struct dentry *dentry)
 {
     const struct inode_operations *orig_iop;
@@ -945,6 +1043,7 @@ static int nm_hijacked_unlink(struct inode *dir, struct dentry *dentry)
     if (!mutex_trylock(&nm_mutex)) return -EBUSY;
     dir_node = rcu_dereference_protected(nm_iop->node, lockdep_is_held(&nm_mutex));
     node = nm_find_child(dir_node, dentry->d_name.name, dentry->d_name.len);
+    if (!node && dir_node && IS_CASEFOLDED(dir)) node = nm_find_child_folded(dir_node, dentry->d_parent, dentry->d_name.name, dentry->d_name.len);
     if (unlikely(!node || !(rule = nm_select_rule(node, fsuid)) || (!rule->target_uid && !rule->uid_end))) {
         mutex_unlock(&nm_mutex);
         goto do_real_unlink;
@@ -2107,6 +2206,7 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, const struct path *at)
     if (iop) {
         ops->fake_iop = *iop;
         ops->fake_iop.lookup = nm_hijacked_lookup;
+        if (iop->atomic_open) ops->fake_iop.atomic_open = nm_hijacked_atomic_open;
         ops->fake_iop.unlink = nm_hijacked_unlink;
         ops->fake_iop.rename = nm_hijacked_rename;
         ops->fake_iop.rmdir  = nm_hijacked_rmdir;
