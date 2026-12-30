@@ -587,7 +587,8 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         return nm_drop_dentry(dentry, flags);
     }
 
-    if (has_rule)
+    /* a file mounted on a name of sysfs or cgroup stays: a dropped entry would take the mount from everybody */
+    if (has_rule && !(d_mountpoint(dentry) && !d_is_dir(dentry) && nm_is_kernfs(dentry->d_sb)))
         return nm_drop_dentry(dentry, flags);
     return nm_call_orig_revalidate(nm_get_orig_dops(iop, dentry), parent_inode, name, dentry, flags);
 }
