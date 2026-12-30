@@ -193,13 +193,26 @@ print(v)')" || die "$UPDATE_JSON_PATH on main has no integer versionCode"
 fi
 # the versionCode line is read from the release text above its first empty line: the changelog section below it
 # is never read as one
+# $REL/commits: tag and commit of each published release
 REL_VC="$(api GET "/releases?limit=50" | python3 -I -c 'import json,re,sys
 best=0
-for r in json.load(sys.stdin):
+rels=json.load(sys.stdin)
+with open(sys.argv[1], "w") as f:
+    for r in rels:
+        c=r.get("target_commitish") or ""
+        if not r.get("draft") and re.fullmatch("[0-9a-f]{40}", c):
+            print(re.sub("[^A-Za-z0-9._-]", "?", r.get("tag_name") or "?"), c, file=f)
+for r in rels:
     head=(r.get("body") or "").replace("\r\n", "\n").split("\n\n", 1)[0]
     m=None if r.get("draft") else re.search(r"^versionCode ([0-9]+)$", head, re.M)
     if m: best=max(best, int(m.group(1)))
-print(best)')" || die "release list unreadable"
+print(best)' "$REL/commits")" || die "release list unreadable"
+# an old run that is run again brings its own old commit: with a versionCode above the newer release every device would be
+# offered the older code
+while read -r tag sha; do
+    [ "$sha" = "$SRC_SHA" ] || ! git merge-base --is-ancestor "$SRC_SHA" "$sha" 2>/dev/null ||
+        die "$tag already releases ${sha:0:12}, which is newer than ${SRC_SHA:0:12}: nothing is published"
+done < "$REL/commits"
 [ "$REL_VC" -le "$LAST_VC" ] || LAST_VC="$REL_VC"
 if [ "$VC" -le "$LAST_VC" ]; then
     log "versionCode $VC is not above the published $LAST_VC: shipping $((LAST_VC + 1))"
