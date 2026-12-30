@@ -366,3 +366,144 @@ CASE(unlink_of_range, "an app deletes the file that a range of uids has in the p
     expect_str("for others", ls(10001, "/data/app/Foo/lib"), "a.so stock.so");
     expect_str("the rules", rules(), "/data/app/Foo/lib/a.so -> /data/A/a.so");
 }
+CASE(tmpfs_below, "a rule for a file on a tmpfs below a replaced folder: with that one gone the file rule still holds, and without it the stock file is there")
+{
+    boot();
+    make_file("/system/app/Foo/base.apk", "stock base"); make_dir("/system/app/Foo/box", 0755);
+    mount_fs(FS_TMPFS, "/system/app/Foo/box", 0);
+    make_file("/system/app/Foo/box/conf", "stock conf"); make_file("/system/app/Foo/box/other", "stock other");
+    make_file("/data/A/conf", "A"); make_file("/data/B/b.apk", "B");
+    must(rule_replace("/system/app/Foo", "/data/B")); must(rule("/system/app/Foo/box/conf", "/data/A/conf"));
+    expect_ok("the replaced one goes", rule_del("/system/app/Foo"));
+    expect_str("the rule on the tmpfs", cat(10001, "/system/app/Foo/box/conf"), "A");
+    expect_ok("it goes too", rule_del("/system/app/Foo/box/conf"));
+    expect_str("no rule", rules(), "");
+    expect_str("the stock file", cat(10001, "/system/app/Foo/box/conf"), "stock conf");
+    expect_str("the folder", ls(10001, "/system/app/Foo/box"), "conf other");
+}
+static int file_above_unload_i(void)
+{
+    request_begin(NM_CMD_DEL_RULE);
+    put_del(LIB, EVERYBODY); put_del(LIB "/i.so", EVERYBODY);
+    return request_send();
+}
+CASE(file_rule_above, "a replaced folder is unloaded while a file rule lies on the folder above: when that rule is gone too, the stock files are back")
+{
+    boot();
+    make_file(FOO "/base.apk", "stock base"); make_file(LIB "/stock.so", "stock lib");
+    make_file("/data/adb/modules/a/system/app/Foo/lib/a.so", "file of a"); make_file("/data/adb/modules/i/system/app/Foo/lib/i.so", "file of i"); make_file("/data/local/tmp/foo", "a file");
+    must(rule(LIB "/a.so", "/data/adb/modules/a/system/app/Foo/lib/a.so"));
+    request_begin(NM_CMD_ADD_RULE);
+    put_rule(LIB, "/data/adb/modules/i/system/app/Foo/lib", REPLACE, EVERYBODY); put_rule(LIB "/i.so", "/data/adb/modules/i/system/app/Foo/lib/i.so", 0, EVERYBODY);
+    must(request_send());
+    must(rule(FOO, "/data/local/tmp/foo"));
+    expect_str("Foo is a file now", look(10001, FOO), "file");
+    file_above_unload_i();
+    expect_ok("the file rule goes", rule_del(FOO));
+    expect_ok("the unload of i, again", file_above_unload_i());
+    expect_str("a alone: the rules", rules(), LIB "/a.so -> /data/adb/modules/a/system/app/Foo/lib/a.so");
+    expect_str("a alone: lib", ls(10001, LIB), "a.so stock.so");
+    expect_str("a alone: the stock file", cat(10001, LIB "/stock.so"), "stock lib");
+    expect_str("a alone: the file of a", cat(10001, LIB "/a.so"), "file of a");
+}
+static void one_between(bool hide)
+{
+    boot();
+    make_file(FOO "/base.apk", "stock base"); make_file(LIB "/stock.so", "stock lib"); make_file(ARM "/deep.so", "stock deep");
+    make_file("/data/adb/modules/d/system/app/Foo/lib/arm64/d.so", "file of d"); make_file("/data/adb/modules/b/system/app/Foo/b.apk", "file of b"); make_file("/data/local/tmp/lib/x.so", "x");
+    must(rule(ARM "/d.so", "/data/adb/modules/d/system/app/Foo/lib/arm64/d.so"));
+    request_begin(NM_CMD_ADD_RULE);
+    put_rule(FOO, "/data/adb/modules/b/system/app/Foo", REPLACE, EVERYBODY); put_rule(FOO "/b.apk", "/data/adb/modules/b/system/app/Foo/b.apk", 0, EVERYBODY);
+    must(request_send());
+    if (hide) must(rule_hide(LIB));
+    else must(rule(LIB, "/data/local/tmp/lib"));
+    request_begin(NM_CMD_DEL_RULE);
+    put_del(FOO, EVERYBODY); put_del(FOO "/b.apk", EVERYBODY);
+    expect_ok("unload of b", request_send());
+    expect_ok("the rule on lib goes", rule_del(LIB));
+    expect_str("d alone: the rules", rules(), ARM "/d.so -> /data/adb/modules/d/system/app/Foo/lib/arm64/d.so");
+    expect_str("d alone: Foo", ls(10001, FOO), "base.apk lib");
+    expect_str("d alone: lib", ls(10001, LIB), "arm64 stock.so");
+    expect_str("d alone: the stock file of lib", cat(10001, LIB "/stock.so"), "stock lib");
+    expect_str("d alone: lib/arm64", ls(10001, ARM), "d.so deep.so");
+    expect_str("d alone: the stock file of lib/arm64", cat(10001, ARM "/deep.so"), "stock deep");
+    expect_str("d alone: the file of d", cat(10001, ARM "/d.so"), "file of d");
+    expect_ok("unload of d", rule_del(ARM "/d.so"));
+    expect_str("no module: the rules", rules(), "");
+    expect_str("no module: lib", ls(10001, LIB), "arm64 stock.so");
+}
+CASE(hidden_between, "a file below, the folder above replaced, the one between hidden: the replacing module goes, then the hiding one, and the stock files are back")
+{
+    one_between(true);
+}
+CASE(folder_between, "the same with a plain folder rule on the one between")
+{
+    one_between(false);
+}
+static void uid_names(bool used_before)
+{
+    boot();
+    make_file(FOO "/base.apk", "stock base"); make_file(LIB "/stock.so", "stock lib"); make_file(LIB "/other.so", "stock other");
+    make_file("/data/adb/modules/b/system/app/Foo/b.apk", "file of b"); make_file("/data/adb/modules/s/system/app/Foo/lib/stock.so", "file of s"); make_file("/data/adb/modules/s/system/app/Foo/lib/new.so", "new file of s");
+    make_dir("/data/local/tmp/lib", 0755);
+    if (used_before) {
+        expect_str("before all rules: the stock file", cat(10001, LIB "/stock.so"), "stock lib");
+        expect_str("before all rules: no new.so", cat(10001, LIB "/new.so"), "ENOENT");
+    }
+    request_begin(NM_CMD_ADD_RULE);
+    put_rule(FOO, "/data/adb/modules/b/system/app/Foo", REPLACE, EVERYBODY); put_rule(FOO "/b.apk", "/data/adb/modules/b/system/app/Foo/b.apk", 0, EVERYBODY);
+    must(request_send());
+    request_begin(NM_CMD_ADD_RULE);
+    put_rule(LIB "/stock.so", "/data/adb/modules/s/system/app/Foo/lib/stock.so", 0, EVERYBODY); put_rule(LIB "/new.so", "/data/adb/modules/s/system/app/Foo/lib/new.so", 0, EVERYBODY);
+    must(request_send());
+    must(rule_for(LIB, "/data/local/tmp/lib", REPLACE, ONLY(10123)));
+    request_begin(NM_CMD_DEL_RULE);
+    put_del(FOO, EVERYBODY); put_del(FOO "/b.apk", EVERYBODY);
+    expect_ok("unload of b", request_send());
+    expect_str("b unloaded: the file of s in the place of the stock one", cat(10001, LIB "/stock.so"), "file of s");
+    expect_str("b unloaded: the new file of s", cat(10001, LIB "/new.so"), "new file of s");
+}
+CASE(uid_names_used_before, "a file of a module in a subfolder with a uid rule, loaded below a replaced folder: with that one unloaded the other apps read the module's files")
+{
+    uid_names(true);
+}
+CASE(uid_names_not_used, "the same when nobody used the two names before the rules: the module's files are read in both versions")
+{
+    uid_names(false);
+}
+static void uid_rule_and_file(void)
+{
+    boot();
+    make_file(FOO "/base.apk", "stock base"); make_file(LIB "/stock.so", "stock lib"); make_file(ARM "/deep.so", "stock deep");
+    make_file("/data/adb/modules/d/system/app/Foo/lib/arm64/d.so", "file of d"); make_file("/data/adb/modules/i/system/app/Foo/lib/i.so", "file of i");
+    must(rule(ARM "/d.so", "/data/adb/modules/d/system/app/Foo/lib/arm64/d.so"));
+    request_begin(NM_CMD_ADD_RULE);
+    put_rule(LIB, "/data/adb/modules/i/system/app/Foo/lib", REPLACE, EVERYBODY); put_rule(LIB "/i.so", "/data/adb/modules/i/system/app/Foo/lib/i.so", 0, EVERYBODY);
+    must(request_send());
+    must(rule_for(ARM, NULL, HIDE, ONLY(10123)));
+    expect_ok("unload of d", rule_del(ARM "/d.so"));
+}
+static int uid_rule_unload_i(void)
+{
+    request_begin(NM_CMD_DEL_RULE);
+    put_del(LIB, EVERYBODY); put_del(LIB "/i.so", EVERYBODY);
+    return request_send();
+}
+CASE(uid_rule_empty_folder, "d is unloaded: the replaced folder has no empty arm64 for the other apps, and none is left when the uid rule goes")
+{
+    uid_rule_and_file();
+    expect_str("d unloaded, the replaced lib for another app", ls(10001, LIB), "i.so");
+    expect_ok("the uid rule goes", rule_del_for(ARM, ONLY(10123)));
+    expect_str("uid rule gone, the replaced lib for another app", ls(10001, LIB), "i.so");
+    expect_str("uid rule gone, the rules", rules(), LIB " => /data/adb/modules/i/system/app/Foo/lib; " LIB "/i.so -> /data/adb/modules/i/system/app/Foo/lib/i.so");
+    rule_del(ARM);
+}
+CASE(uid_rule_then_unload, "d is unloaded, the uid rule deleted, then i is unloaded: no crash, all stock files are back")
+{
+    uid_rule_and_file();
+    expect_ok("the uid rule goes", rule_del_for(ARM, ONLY(10123)));
+    expect_ok("unload of i", uid_rule_unload_i());
+    expect_str("no module: the rules", rules(), "");
+    expect_str("no module: lib", ls(10001, LIB), "arm64 stock.so");
+    expect_str("no module: the stock file below", cat(10001, ARM "/deep.so"), "stock deep");
+}
