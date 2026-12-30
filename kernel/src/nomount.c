@@ -161,7 +161,7 @@ static bool nm_resolve_rule_from_node(struct nm_node *node, uid_t fsuid, struct 
     if (!rule) return false;
 
     out->flags = rule->flags;
-    out->same_name = rule->same_name;
+    out->dir = rule->dir ? dget(rule->dir) : NULL;
     out->v_ino = node->v_ino;
     out->r_path = rule->r_path;
     out->key = (unsigned long)node;
@@ -275,23 +275,21 @@ static bool nm_inode_matches_binding(struct inode *inode, const struct path *pat
     return nm_inode_matches_attrs(inode, info->r_inode);
 }
 
-/* what has the name now in the folder of the real file dentry; without a name, the one dentry has or had */
-static struct dentry *nm_lookup_backing(struct dentry *dentry, const char *name, u16 len, umode_t mode)
+/* what has the name now in the folder dir; without dir, the name that the real file dentry has or had in its own folder */
+static struct dentry *nm_lookup_backing(struct dentry *dentry, struct dentry *dir, const char *name, u16 len, umode_t mode)
 {
-    struct dentry *parent, *new;
+    struct dentry *parent = dir ? dget(dir) : NULL, *new;
     struct inode *inode;
-    bool own = !name;
     unsigned seq;
 
-    for (;;) {
+    while (!parent) {
         seq = raw_seqcount_begin(&dentry->d_seq);
         parent = dget_parent(dentry);
-        if (own) {
-            name = dentry->d_name.name;
-            len = dentry->d_name.len;
-        }
+        name = dentry->d_name.name;
+        len = dentry->d_name.len;
         if (!read_seqcount_retry(&dentry->d_seq, seq)) break;
         dput(parent);
+        parent = NULL;
     }
 
     if (!d_backing_inode(parent)) {
@@ -313,13 +311,13 @@ static struct dentry *nm_lookup_backing(struct dentry *dentry, const char *name,
 }
 
 /* an editor saves by renaming the file to a backup and writing a new one: the rule means the name, not the old file */
-static __always_inline bool nm_has_name(struct dentry *dentry, const char *name, size_t len)
+static __always_inline bool nm_has_name(struct dentry *dentry, struct dentry *dir, const char *name, size_t len)
 {
     unsigned int hash;
-    return nm_backing_name_matches(dentry, READ_ONCE(dentry->d_parent), &(struct qstr)QSTR_INIT(name, len), &hash);
+    return nm_backing_name_matches(dentry, dir, &(struct qstr)QSTR_INIT(name, len), &hash);
 }
 
-/* renamed: it is the file of the rule, but under another name now */
+/* renamed: the file is not the one with the name of the rule now, it matches as long as there is no such file */
 static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *rule, struct nm_node *node, bool *renamed)
 {
     struct nm_inode_info *info = READ_ONCE(inode->i_private);
@@ -330,11 +328,9 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
         return false;
     if (unlikely(!(r_inode = READ_ONCE(info->r_inode)) || !r_inode->i_nlink || !(d = READ_ONCE(info->r_path.dentry))))
         return false;
-    if (rule->same_name && unlikely(!nm_has_name(d, nm_node_name(node), node->name_len))) {
-        *renamed = d == READ_ONCE(rule->r_path.dentry) && nm_inode_matches_attrs(inode, r_inode);
-        return false;
-    }
-    if (likely(d == READ_ONCE(rule->r_path.dentry))) {
+    bool named = rule->dir && nm_has_name(d, rule->dir, nm_node_name(node), node->name_len);
+    *renamed = rule->dir && !named;
+    if (likely(named || d == READ_ONCE(rule->r_path.dentry))) {
         if (likely(nm_inode_matches_attrs(inode, r_inode))) return true;
         if (!nm_inode_flags_match(inode, r_inode)) return false;
         /* a chmod or chown of the backing goes into the inode in use: a new one would show open files as deleted and
@@ -344,8 +340,8 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
         inode->i_gid = r_inode->i_gid;
         return true;
     }
-    if (unlikely(!(rd = READ_ONCE(rule->r_path.dentry)) || d->d_parent != rd->d_parent)) return false;
-    if (!rule->same_name && (d->d_name.len != rd->d_name.len || memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len)))
+    if (unlikely(!(rd = READ_ONCE(rule->r_path.dentry)) || d->d_parent != rd->d_parent ||
+              d->d_name.len != rd->d_name.len || memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len)))
         return false;
     return nm_inode_matches_attrs(inode, r_inode);
 }
@@ -460,6 +456,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct nm_dir_ops *iop = NULL;
     struct nm_rule *rule = NULL;
     bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false, renamed = false;
+    struct dentry *rule_dir = NULL;
     uid_t fsuid;
 
     if (unlikely(!parent_inode)) return 1;
@@ -495,17 +492,23 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
                 if (rule->flags & NM_FLAG_IS_DIR)
                     match_rule = nm_inode_matches_binding(inode, &rule->r_path, node, rule->flags & NM_FLAG_OPAQUE) &&
                                  (!rule->r_path.dentry || !nm_backing_gone(rule->r_path.dentry));
-                else match_rule = nm_binding_matches_rule(inode, rule, node, &renamed);
+                else {
+                    match_rule = nm_binding_matches_rule(inode, rule, node, &renamed);
+                    if (unlikely(renamed && match_rule) && !(flags & LOOKUP_RCU)) rule_dir = dget(rule->dir);
+                }
             }
         }
     }
     rcu_read_unlock();
 
-    if (unlikely(renamed)) {
+    if (unlikely(renamed && match_rule)) {
         if (flags & LOOKUP_RCU) return -ECHILD;
-        struct dentry *now = nm_lookup_backing(bound->r_path.dentry, name->name, name->len, inode->i_mode);
-        if (IS_ERR(now)) return 1;
-        dput(now);
+        struct dentry *now = nm_lookup_backing(bound->r_path.dentry, rule_dir, name->name, name->len, inode->i_mode);
+        dput(rule_dir);
+        if (!IS_ERR(now)) {
+            match_rule = now == bound->r_path.dentry;
+            dput(now);
+        }
     }
     if ((whiteout && !inode) || match_rule) return 1;
     if (inode && nm_inode_is_virtual(inode)) {
@@ -534,27 +537,28 @@ static int nm_rebind_path(struct nm_rule_info *rule_info)
     struct dentry *dentry = rule_info->r_path.dentry;
     struct inode *old_inode = READ_ONCE(dentry->d_inode);
     bool there = old_inode && old_inode->i_nlink;
-    struct dentry *new;
-    const char *name = NULL;
+    struct dentry *new = ERR_PTR(-ENOENT);
     umode_t mode;
-    u16 len = 0;
 
-    if (rule_info->same_name) {
-        name = nm_node_name(rule_info->node);
-        len = rule_info->node->name_len;
-    }
-    if (there && (!name || nm_has_name(dentry, name, len))) return 0;
+    if (there && !rule_info->dir) return 0;
 
     if (old_inode) mode = old_inode->i_mode;
     else if (rule_info->flags & NM_FLAG_WHITEOUT) return -ENOENT;
     else if (rule_info->flags & NM_FLAG_IS_DIR) mode = S_IFDIR;
     else mode = S_IFREG;
 
-    new = nm_lookup_backing(dentry, name, len, mode);
-    /* renamed and nothing in its place: the file of the rule, as long as it is there */
-    if (IS_ERR(new)) return there ? 0 : PTR_ERR(new);
+    if (rule_info->dir) {
+        const char *name = nm_node_name(rule_info->node);
+        u16 len = rule_info->node->name_len;
+        if (there && nm_has_name(dentry, rule_info->dir, name, len)) return 0;
+        new = nm_lookup_backing(dentry, rule_info->dir, name, len, mode);
+        /* renamed and nothing in its place: the file of the rule, as long as it is there */
+        if (IS_ERR(new) && there) return 0;
+    }
+    if (IS_ERR(new)) new = nm_lookup_backing(dentry, NULL, NULL, 0, mode);
+    if (IS_ERR(new)) return PTR_ERR(new);
 
-    dput(rule_info->r_path.dentry);
+    dput(dentry);
     rule_info->r_path.dentry = new;
     return 0;
 }
@@ -582,6 +586,8 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
         if (err == -ENOENT) goto negative_dentry;
         if (err) { res = ERR_PTR(err); goto out; }
     }
+    dput(rule_info->dir);
+    rule_info->dir = NULL;
 
     inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
     if (!inode) goto out;
@@ -608,6 +614,7 @@ negative_dentry:
     res = NULL;
 out:
     nm_node_put(rule_info->node);
+    dput(rule_info->dir);
     if (rule_info->r_path.dentry) path_put(&rule_info->r_path);
     return res;
 }
@@ -2640,6 +2647,7 @@ static int nm_revert_to_anchor_locked(struct nm_node *node, struct nm_rule_array
 static void nm_rule_array_free(struct nm_rule_array *arr)
 {
     for (int i = 0; i < arr->count; i++) {
+        dput(arr->rules[i].dir);
         if (arr->rules[i].r_path.dentry) path_put(&arr->rules[i].r_path);
     }
     kfree(arr);
@@ -2750,6 +2758,7 @@ static inline void nm_copy_rule(struct nm_rule *dst, const struct nm_rule *src)
 {
     *dst = *src;
     if (dst->r_path.dentry) path_get(&dst->r_path);
+    if (dst->dir) dget(dst->dir);
 }
 
 static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_node, const struct path *parent, const char *name)
@@ -3099,7 +3108,11 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
     if (new_rule.r_path.dentry && !(new_rule.flags & NM_FLAG_IS_DIR)) {
         const char *name = v_path + v_len;
         while (name[-1] != '/') name--;
-        new_rule.same_name = nm_has_name(new_rule.r_path.dentry, name, v_path + v_len - name);
+        new_rule.dir = dget_parent(new_rule.r_path.dentry);
+        if (!nm_has_name(new_rule.r_path.dentry, new_rule.dir, name, v_path + v_len - name)) {
+            dput(new_rule.dir);
+            new_rule.dir = NULL;
+        }
     }
 
     old = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
@@ -3153,7 +3166,8 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
     return 0;
 
 out_node: if (fresh) kfree(node);
-out_rule: if (new_rule.r_path.dentry) path_put(&new_rule.r_path);
+out_rule: dput(new_rule.dir);
+          if (new_rule.r_path.dentry) path_put(&new_rule.r_path);
           return err;
 }
 
@@ -3243,7 +3257,12 @@ static __always_inline __no_sanitize_undefined int nm_list_rules(struct nm_paylo
                 head_len = sizeof(struct nm_rule_hdr) + node->path_len;
                 if (head_len > (size_t)(buf_end - buf_ptr)) goto list_full;
                 if (r->r_path.dentry) {
-                    p = d_path(&r->r_path, buf_ptr + head_len, buf_end - (buf_ptr + head_len));
+                    /* the file that is shown: an editor may have renamed the one that the rule came with */
+                    struct nm_rule_info now = { .flags = r->flags, .r_path = r->r_path, .dir = r->dir, .node = node };
+                    path_get(&now.r_path);
+                    nm_rebind_path(&now);
+                    p = d_path(&now.r_path, buf_ptr + head_len, buf_end - (buf_ptr + head_len));
+                    path_put(&now.r_path);
                     if (IS_ERR(p)) {
                         if (PTR_ERR(p) == -ENAMETOOLONG) goto list_full;
                         status = PTR_ERR(p);

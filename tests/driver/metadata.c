@@ -767,6 +767,59 @@ CASE(real_renamed_only, "the real file is only renamed: it is still used, one in
     save(TOOL, "made again");
     edited("made again", 2000, "made again");
 }
+CASE(real_saved_twice, "saved with a backup, and then only renamed over that backup: the renamed file is used, until the new one is there")
+{
+    struct file *f;
+    tool(0644);
+    must(sys_rename(TOOL, TOOL "~"));
+    save(TOOL, "second");
+    edited("saved", 2000, "second");
+    must(sys_rename(TOOL, TOOL "~"));
+    edited("while only the backup is there", 2000, "second");
+    f = open_as_uid(2000, "/system/etc/tool", O_RDONLY);
+    for (int i = 0; i < 3; i++) edited("again", 2000, "second");
+    expect_str("the open file", file_path(f), "/system/etc/tool");
+    sys_close(f);
+    save(TOOL, "third");
+    edited("the next one", 2000, "third");
+}
+CASE(real_moved_away, "the real file goes to another folder, where a file with the name of the path lies: that one is never taken")
+{
+    tool(0644);
+    make_dir("/data/bak", 0755); make_file("/data/bak/tool", "foreign");
+    must(sys_rename(TOOL, "/data/bak/tool.1"));
+    edited("moved", 2000, "module");
+    save(TOOL, "new text");
+    edited("written anew", 2000, "new text");
+    must(sys_unlink("/data/bak/tool.1"));
+    edited("without the backup", 2000, "new text");
+    must(sys_rename(TOOL, TOOL "~"));
+    save(TOOL, "third");
+    edited("saved with a backup", 2000, "third");
+    must(sys_rename(TOOL "~", "/data/bak/tool.2"));
+    edited("the backup is moved", 2000, "third");
+}
+CASE(real_saved_listed, "the rule list names the file that is shown, and a rule made from it shows the same")
+{
+    tool(0644);
+    must(sys_rename(TOOL, TOOL "~"));
+    expect_str("only renamed", rules(), "/system/etc/tool -> " TOOL "~");
+    save(TOOL, "new text");
+    expect_str("saved", rules(), "/system/etc/tool -> " TOOL);
+    edited("saved", 2000, "new text");
+    expect_str("used", rules(), "/system/etc/tool -> " TOOL);
+}
+CASE(real_renamed_chmod, "the real file is only renamed and gets another mode: the inode in use has it, an open file keeps its path")
+{
+    struct file *f;
+    tool(0644);
+    f = open_as_uid(2000, "/system/etc/tool", O_RDONLY);
+    must(sys_rename(TOOL, TOOL ".off"));
+    must(sys_chmod(TOOL ".off", 0600));
+    expect_int("the mode", stat_of("/system/etc/tool").mode & 07777, 0600);
+    expect_str("the open file", file_path(f), "/system/etc/tool");
+    sys_close(f);
+}
 CASE(real_other_name, "a real file whose name is not that of the path: a file with the name of the path beside it is not taken")
 {
     boot();

@@ -11,14 +11,15 @@ static void two_modules(void)
     make_file("/data/adb/modules/b/hosts", "b");
     must(rule("/system/etc/hosts", "/data/adb/modules/a/hosts"));
 }
-CASE(file_deleted, "the list names a real file that was deleted with \" (deleted)\", its rule is deleted by its path")
+CASE(file_deleted, "the list names a real file that was deleted with \" (deleted)\" until there is a new one, its rule is deleted by its path")
 {
     two_modules();
     must(sys_unlink("/data/adb/modules/a/hosts"));
     expect_str("the list", rules(), LISTED " (deleted)");
     make_file("/data/adb/modules/a/other", "a new file of the module");
     must(sys_rename("/data/adb/modules/a/other", "/data/adb/modules/a/hosts"));
-    expect_str("the list with a new file of that name", rules(), LISTED " (deleted)");
+    expect_str("the list with a new file of that name", rules(), LISTED);
+    expect_str("which is the one that is shown", cat(10001, "/system/etc/hosts"), "a new file of the module");
     expect_int("delete", rule_del("/system/etc/hosts"), 0);
     expect_str("the list after it", rules(), "");
     expect_str("the file", cat(10001, "/system/etc/hosts"), "stock hosts");
