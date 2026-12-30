@@ -48,6 +48,7 @@
 #define NM_NODE_STOCK_EXISTS (1 << 3)
 #define NM_NODE_STOCK_ABSENT (1 << 4)
 #define NM_NODE_STOCK_SAME_TYPE (1 << 5)
+#define NM_NODE_COVERED (1 << 6) /* its folder rule went while a replaced folder above hid the stock folder */
 
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)

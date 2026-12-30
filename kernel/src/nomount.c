@@ -3060,6 +3060,32 @@ out_rule: if (new_rule.r_path.dentry) path_put(&new_rule.r_path);
           return err;
 }
 
+static bool nm_any_covered;
+
+/* a replaced folder is stock again: so are the folders in it whose own rule went before */
+static void nm_uncover_locked(void)
+{
+    struct nm_node *node;
+    struct hlist_node *tmp;
+    int bkt;
+
+    if (likely(!nm_any_covered)) return;
+again:
+    nm_any_covered = false;
+    hash_for_each_safe(nm_nodes_ht, bkt, tmp, node, ht_node) {
+        if (!(node->flags & NM_NODE_COVERED)) continue;
+        if (rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex)) != &nm_virtual_parent_rules) {
+            node->flags &= ~NM_NODE_COVERED;
+            continue;
+        }
+        nm_any_covered = true;
+        if (nm_revert_to_anchor_locked(node, &nm_virtual_parent_rules)) continue;
+        /* one below it can be looked up now; this took nodes out of the table */
+        node->flags &= ~NM_NODE_COVERED;
+        goto again;
+    }
+}
+
 static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
                               unsigned int uid_end, unsigned int deny_start, unsigned int deny_end)
 {
@@ -3080,9 +3106,14 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
         if (old->count == 1 && (node->flags & NM_NODE_HAS_ANCHOR)) {
             err = nm_revert_to_anchor_locked(node, old);
             /* no stock folder there now, the one above is replaced as well: only the children need this one */
+            if (!err) nm_uncover_locked();
             if (err != -ENOENT && err != -ENOTDIR) return err;
         }
         if (!old->uid_count) {
+            if (node->flags & NM_NODE_HAS_ANCHOR) {
+                node->flags |= NM_NODE_COVERED;
+                nm_any_covered = true;
+            }
             nm_publish_rules_locked(node, &nm_virtual_parent_rules, old);
             return 0;
         }

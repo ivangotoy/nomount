@@ -143,6 +143,42 @@ CASE(inner_goes_first_file, "one replaced folder in another: the inner one goes 
     unload_module(&A);
     expect_all_gone();
 }
+CASE(inner_goes_first_known, "one replaced folder in another, the file of a third module was there before them: with the outer one gone the stock files are back beside it")
+{
+    for (int round = 0; round < 3; round++) {
+        if (!round) stock_tree(FS_EROFS);
+        load_module(&A);
+        load_module(&I);
+        load_module(&B);
+        unload_module(&I);
+        expect_rules("without I", "AB");
+        expect_a("without I");
+        if (round == 1) { load_module(&I); unload_module(&I); }
+        unload_module(&B);
+        expect_rules("A alone", "A");
+        expect_str("A alone", tree(10001), "base.apk lib res | a.so arm64 stock.so | deep.so | r.txt");
+        expect_a("A alone");
+        unload_module(&A);
+        expect_all_gone();
+    }
+}
+CASE(three_deep_known, "three replaced folders in one another above the file of another module, the inner ones go first: with the outer one gone all stock files are back")
+{
+    stock_tree(FS_EROFS);
+    make_file("/data/mod/a/deep", "deep of a"); make_file("/data/mod/arm64/m.so", "deep file");
+    must(rule(ARM "/deep", "/data/mod/a/deep"));
+    must(rule_replace(ARM, "/data/mod/arm64"));
+    load_module(&I);
+    load_module(&B);
+    expect_ok("the innermost", rule_del(ARM));
+    unload_module(&I);
+    expect_str("covered", cat(10001, ARM "/deep"), "deep of a");
+    unload_module(&B);
+    expect_str("the stock files", tree(10001), "base.apk lib res | arm64 stock.so | deep deep.so | r.txt");
+    expect_str("the file", cat(10001, ARM "/deep"), "deep of a");
+    must(rule_del(ARM "/deep"));
+    expect_all_gone();
+}
 CASE(three_deep, "three replaced folders in one another: the middle one goes without an error, then the others, and all stock files are back")
 {
     stock_tree(FS_EROFS);
