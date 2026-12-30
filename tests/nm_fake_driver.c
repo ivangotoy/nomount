@@ -17,10 +17,11 @@
  *   NM_FAKE_UIDS="<uid> ...", NM_FAKE_RULES=<count>: what the lists hold
  *   NM_FAKE_RULE_FILE=<file>: the rule list instead, one rule per line:
  *     "<flags> <uid> <uid_end> <deny_start> <deny_end> <vpath> <rpath>" (rpath - for none)
- *   NM_FAKE_PAGE=<n>: entries per list page (default 2)
+ *   NM_FAKE_PAGE=<n>: entries per list page (default 2), fewer when the request has no room for them
+ *   NM_FAKE_NO_END=1: a driver up to version 21: the rule list has no end mark, an empty page follows its last rule
  *   NM_FAKE_ABSENT=1: no driver: every request fails with ENODEV and no status
  *   NM_FAKE_GONE_AFTER=<n>: the driver goes away after n requests, as NM_FAKE_ABSENT
- *   NM_FAKE_ADD_FAIL=<vpath>:<n>: an add answers -n for that one rule
+ *   NM_FAKE_ADD_FAIL=<vpath>:<n>, NM_FAKE_DEL_FAIL=<vpath>:<n>: an add, a del answers -n for that one rule
  *   NM_FAKE_DUP=1: an add of a vpath this process already added answers -EEXIST
  *   NM_FAKE_TOUCH=<file>: created after each add request (a target that appears
  *     once the driver took a batch)
@@ -33,6 +34,8 @@
  *     (lines as in NM_FAKE_RULE_FILE), <dir>/uids and <dir>/isolated. An add takes the place of the rule with the same
  *     uids and vpath, a uid that is there answers -EEXIST, one that is not -ENOENT, a clear of the rules or of all
  *     leaves the isolated-uid block as it is. Requests take turns.
+ *   NM_FAKE_NESTED=1 (with NM_FAKE_STATE): a del of a replaced folder below one that a rule for all uids replaces or
+ *     hides answers -ENOENT, as the driver does when the inner folder has a stock one (tests/driver/rule_list.c)
  *   NM_FAKE_CLEAR_SLOW=1 (with NM_FAKE_STATE): a clear of the rules takes effect when <dir>/go is there, else after
  *     2 seconds; <dir>/clearing is there until then
 
@@ -43,6 +46,7 @@
  *   NM_FAKE_NO_TYPES=1: a filesystem that names no entry types (readdir answers DT_UNKNOWN)
  *   NM_FAKE_VANISH=<path>: moved to $NM_FAKE_LOG.gone as soon as readdir returned an entry of its name
  *     (of the name NM_FAKE_VANISH_AT, if set): gone between the reading of its folder and its opening
+ *   NM_FAKE_VANISH_FILE=1: an empty file takes its place
  *   NM_FAKE_DIRS="<path> ...": folders the device has and the host has not
  */
 #include <dirent.h>
@@ -119,13 +123,31 @@ static int state_change(const char *name, const char *key, const char *add)
     if (!(out = fopen(file, "w"))) exit(99);
     while (in && fgets(line, sizeof(line), in)) {
         const char *rest = strchr(line, ' ');
-        if (!key || (rest && !strncmp(rest, key, strlen(key)))) gone++;
+        /* behind the key of a rule stands its real path or "-": the name "a" is not the beginning of "a b" */
+        if (!key || (rest && !strncmp(rest, key, strlen(key)) && strchr("/-", rest[strlen(key)]))) gone++;
         else fputs(line, out);
     }
     if (add) fputs(add, out);
     if (in) { fclose(in); remove(old); }
     fclose(out);
     return gone;
+}
+
+/* is path a replaced folder, with a rule for all uids on a folder above it that replaces or hides that one? */
+static int folder_covered(const char *path, size_t len)
+{
+    char line[1200], v[600];
+    unsigned int flags, uid_end;
+    int replaced = 0, above = 0;
+    FILE *in = fopen(state_file("rules"), "r");
+    while (in && fgets(line, sizeof(line), in)) {
+        if (sscanf(line, "%u %*u %u %*u %*u %599s", &flags, &uid_end, v) != 3 || !(flags & 12)) continue;
+        size_t n = strlen(v);
+        if (n == len && !memcmp(v, path, n)) replaced |= flags & 8;
+        if (!uid_end && n < len && path[n] == '/' && !memcmp(v, path, n)) above = 1;
+    }
+    if (in) fclose(in);
+    return replaced && above;
 }
 
 /* the second fields of a state file, joined by spaces */
@@ -152,6 +174,7 @@ struct dirent *nm_test_readdir(DIR *d)
         int saved = errno;
         snprintf(to, sizeof(to), "%s.gone", getenv("NM_FAKE_LOG"));
         rename(gone, to);
+        if (getenv("NM_FAKE_VANISH_FILE")) { FILE *f = fopen(gone, "w"); if (f) fclose(f); }
         errno = saved;
     }
     return e;
@@ -211,8 +234,9 @@ static void walk_rules(struct fake_payload *p, unsigned int avail, FILE *f, int 
         }
         {
             int err = getenv(errno_env) ? -atoi(getenv(errno_env)) : 0;
-            const char *fail = add ? getenv("NM_FAKE_ADD_FAIL") : NULL, *colon = fail ? strrchr(fail, ':') : NULL;
+            const char *fail = getenv(add ? "NM_FAKE_ADD_FAIL" : "NM_FAKE_DEL_FAIL"), *colon = fail ? strrchr(fail, ':') : NULL;
             if (colon && (size_t)(colon - fail) == v_len && !memcmp(fail, p->buffer + pos + hdr, v_len)) err = -atoi(colon + 1);
+            if (!add && !err && getenv("NM_FAKE_NESTED") && folder_covered(p->buffer + pos + hdr, v_len)) err = -ENOENT;
             if (add && !err && getenv("NM_FAKE_DUP")) {
                 static char seen[256][512];
                 static int nseen;
@@ -348,6 +372,7 @@ long nm_test_syscall(long nr, ...)
         FILE *rf = rule_file ? fopen(rule_file, "r") : NULL;
         unsigned int total = rf ? ~0U : env_uint("NM_FAKE_RULES", 0), k = p->arg1, idx = 0;
         char line[1024];
+        int full = 0;
         p->data_size = 0;
         while (k < total && n < page) {
             struct fake_rule_hdr h = { 0 };
@@ -355,7 +380,13 @@ long nm_test_syscall(long nr, ...)
             if (rf) {
                 if (!fgets(line, sizeof(line), rf)) { total = k; break; }
                 if (idx++ < k) continue;
-                if (sscanf(line, "%u %u %u %u %u %511s %511[^\n]", &h.flags, &h.uid, &h.uid_end, &h.deny_start, &h.deny_end, v, r) != 7) {
+                int at = 0;
+                sscanf(line, "%u %u %u %u %u %n", &h.flags, &h.uid, &h.uid_end, &h.deny_start, &h.deny_end, &at);
+                /* the real path begins at the last " /", so both paths may have blanks */
+                char *real = at ? strrchr(line + at, ' ') : NULL;
+                for (char *s = at ? line + at : NULL; s && (s = strstr(s, " /")); s++) real = s;
+                if (real) *real++ = 0;
+                if (!real || sscanf(line + at, "%511[^\n]", v) != 1 || sscanf(real, "%511[^\n]", r) != 1) {
                     p->status = -EINVAL;
                     break;
                 }
@@ -366,6 +397,7 @@ long nm_test_syscall(long nr, ...)
                 h.v_len = (unsigned short)snprintf(v, sizeof(v), "/v%u", k);
                 h.r_len = (unsigned short)snprintf(r, sizeof(r), "/r%u", k);
             }
+            if (p->data_size + sizeof(h) + h.v_len + h.r_len > avail) { full = 1; break; }
             memcpy(p->buffer + p->data_size, &h, sizeof(h));
             memcpy(p->buffer + p->data_size + sizeof(h), v, h.v_len);
             memcpy(p->buffer + p->data_size + sizeof(h) + h.v_len, r, h.r_len);
@@ -373,9 +405,9 @@ long nm_test_syscall(long nr, ...)
             k++, n++;
         }
         /* a rule file has more lines when the next one can be read */
-        if (rf && k < total && (!fgets(line, sizeof(line), rf))) total = k;
+        if (rf && k < total && !full && (!fgets(line, sizeof(line), rf))) total = k;
         if (rf) fclose(rf);
-        p->arg1 = k < total ? k : ~0U;
+        p->arg1 = k < total || getenv("NM_FAKE_NO_END") ? k : ~0U;
         break;
     }
     case 10: { /* NM_CMD_GET_UIDS */
