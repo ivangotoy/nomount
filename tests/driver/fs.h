@@ -314,11 +314,23 @@ static bool fuse_no_timeout, fuse_plain_readdir;
 static void fuse_entry_valid(struct dentry *d) { d->d_fsdata = (void *)(uintptr_t)(d->d_inode && !fuse_no_timeout); }
 static int fuse_d_revalidate(REVAL_ARG)
 {
+    struct dentry *parent;
     struct entry *e;
+    struct qstr q;
     if (dentry->d_fsdata && !(flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET))) return 1;
     if (!dentry->d_inode) return 0;
     if (flags & LOOKUP_RCU) return -ECHILD;
-    e = find_entry(NODE(d_inode(dentry->d_parent)), dentry->d_name.name, dentry->d_name.len);
+    /* the server is asked, which sleeps: up to 6.13 with a parent that FUSE holds itself, from then on with the folder it is given */
+    parent = dget_parent(dentry);
+    q = (struct qstr)QSTR_INIT(strndup(dentry->d_name.name, dentry->d_name.len), dentry->d_name.len);
+    point("fuse request");
+#if FROM(6, 14)
+    e = find_entry(NODE(dir), q.name, q.len);
+#else
+    e = find_entry(NODE(d_inode(parent)), q.name, q.len);
+#endif
+    free((void *)q.name);
+    dput(parent);
     if (!e || e->node != NODE(dentry->d_inode)) return 0;
     fuse_entry_valid(dentry);
     return 1;

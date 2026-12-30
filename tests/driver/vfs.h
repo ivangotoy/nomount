@@ -772,6 +772,7 @@ static void iget_failed(struct inode *inode)
 /* ---- the dentry cache (fs/dcache.c) ---- */
 #define d_inode(d) ((d)->d_inode)
 #define d_backing_inode(d) ((d)->d_inode)
+#define d_inode_rcu(d) READ_ONCE((d)->d_inode)
 #define d_really_is_positive(d) ((d)->d_inode != NULL)
 #define d_really_is_negative(d) ((d)->d_inode == NULL)
 #define d_entry_type(d) ((d)->d_flags & DCACHE_ENTRY_TYPE)
@@ -1045,13 +1046,19 @@ static void d_delete(struct dentry *d)
     else __d_drop(d);
 }
 
-/* __d_move() */
+/* __d_move(): who holds the d_lock of the entry, or of its folder, keeps folder and name as they are */
+static void lock_moved(struct dentry *d, const char *kind) { (void)lock_take(&d->d_lock.lock, kind, false, false, "__d_move"); current->spins++; }
 static void __d_move(struct dentry *d, struct dentry *target, bool exchange)
 {
-    struct dentry *old_parent = d->d_parent;
-    struct qstr old_name = d->d_name;
+    struct dentry *old_parent = d->d_parent, *new_parent = target->d_parent;
+    struct qstr old_name;
 
     if (IS_ROOT(d) || IS_ROOT(target)) fatal("a root is moved");
+    lock_moved(new_parent, "dentry->d_lock of a folder");
+    if (old_parent != new_parent) lock_moved(old_parent, "dentry->d_lock of a second folder");
+    lock_moved(d, "dentry->d_lock of a moved entry");
+    lock_moved(target, "dentry->d_lock of its target");
+    old_name = d->d_name;
     d_lookup_done(target);
     d->d_seq.sequence += 2;
     target->d_seq.sequence += 2;
@@ -1074,6 +1081,10 @@ static void __d_move(struct dentry *d, struct dentry *target, bool exchange)
     }
     list_move(&d->d_child, &d->d_parent->d_subdirs);
     d->hashed = true;
+    if (old_parent != new_parent) spin_unlock(&old_parent->d_lock);
+    spin_unlock(&new_parent->d_lock);
+    spin_unlock(&target->d_lock);
+    spin_unlock(&d->d_lock);
 }
 #define d_move(d, t) __d_move(d, t, false)
 #define d_exchange(d, t) __d_move(d, t, true)
