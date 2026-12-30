@@ -196,6 +196,7 @@ Notes:
 - kernel/ (behaviour change): an opened injected file or folder whose name has no stock entry sends no inotify event to any app; an excluded app that watched the stock folder learned the name from it. README.md names what is not covered.
 - kernel/: on a writable mount, a file renamed onto a name with a rule no longer takes the place of the injected one for the other apps, and nothing can be renamed to a new name in an injected folder (`EPERM`).
 - kernel/: a hidden name on sysfs or a cgroup file system stays hidden after an excluded app looked at it.
+- kernel/: on a read-only overlayfs an excluded app that asks for an injected or hidden name gets `ENOENT` every time; the second time it got `ECHILD`.
 - module/, webui/: the exclusion list is on the disk before it takes the place of the old one, and a damaged list is named in the kernel log at boot. After an exclusion was added the WebUI says so when `Block Isolated UIDs` is off: isolated processes of the app then still see modified files.
 - CI: the build user cannot write the runner's command files, which the release step with its token reads.
 - kernel/: two rules that put the same real folder in two places no longer take a subfolder from each other: an open subfolder of the one place, or a process working in it, showed the path of the other as soon as that was used.
