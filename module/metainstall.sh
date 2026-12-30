@@ -2,8 +2,8 @@ ui_print "- Using NoMount metainstall"
 install_module
 ui_print "- Installation complete"
 
-# the rules, one in each line: <path>//<file>//<kind>, from the JSON: an app can have any name in a folder that a module links to,
-# also one that reads like rules in the text. No path has "//" in it. A rule with a line break in a name is left out.
+# the rules, one in each line: <path>//<file> //<kind>, from the JSON: an app can have any name in a folder that a module links to,
+# also one that reads like rules in the text. No path has "//" in it, and "//<folder>/" is found only for files below it. A rule with a line break in a name is left out.
 # No pattern is used on a name: awk of BusyBox does not match one that is not valid UTF-8
 nm_rules() {
 	"$NM_INTERNAL" rule list --json 2>/dev/null | awk '
@@ -21,7 +21,7 @@ nm_rules() {
 		$1 == "\"virtual\":" { path = name(); file = kind = "" }
 		$1 == "\"real\":" { file = name() }
 		$1 ~ /^"(whiteout|opaque|virtual_dir|uid)":$/ { kind = substr($1, 2, length($1) - 3) }
-		($1 == "}" || $1 == "},") && !index(path file, "\n") { print path "//" file "//" kind }'
+		($1 == "}" || $1 == "},") && !index(path file, "\n") { print path "//" file " //" kind }'
 }
 
 # a full second copy of the module in $1 for modules_update, made in $2 and moved in one step. Hard links need no space,
@@ -99,7 +99,7 @@ nm_put_back() {
 				*"//uid"|*"//virtual_dir") continue ;;
 				*"//opaque") opaque=--opaque ;;
 			esac
-			path=${rule%%"//"*}; real=${rule#*"//"}; real=${real%"//"*}
+			path=${rule%%"//"*}; real=${rule#*"//"}; real=${real%" //"*}
 			if [ -n "$2" ]; then
 				nm_of_earlier "$path" "$real" before || continue
 				! nm_rules | NM_PATH=$path awk 'index($0, ENVIRON["NM_PATH"] "//") == 1 { found = 1 } END { exit !found }' || continue
