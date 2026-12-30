@@ -2923,7 +2923,9 @@ static void nm_drop_child_dentry(struct dentry *dir, const char *name, size_t le
 /* a name whose rule came while its stock folder was covered: only now it can be asked whether that has it, for nm_open */
 static void nm_note_absent_locked(struct nm_node *child, struct dentry *dir)
 {
+    struct nm_rule_array *rules = rcu_dereference_protected(child->rules, lockdep_is_held(&nm_mutex));
     struct dentry *stock;
+    bool before = nm_rules_need_readdir(child, rules);
 
     if ((child->flags & (NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT)) || !sb_rdonly(dir->d_sb) || nm_is_pseudo_fs(dir->d_sb)) return;
     WRITE_ONCE(nm_ask_task, current);
@@ -2934,8 +2936,8 @@ static void nm_note_absent_locked(struct nm_node *child, struct dentry *dir)
     if (IS_ERR(stock)) return;
     if (d_is_negative(stock)) child->flags |= NM_NODE_STOCK_ABSENT;
     dput(stock);
-    /* a name that is only hidden opens nothing, and readdir_count has it as it was */
-    if (!nm_rules_need_readdir(child, rcu_dereference_protected(child->rules, lockdep_is_held(&nm_mutex)))) child->flags &= ~NM_NODE_STOCK_ABSENT;
+    /* a name that is only hidden: the listing has nothing to leave out any more */
+    if (before && !nm_rules_need_readdir(child, rules)) WRITE_ONCE(child->parent->readdir_count, child->parent->readdir_count - 1);
 }
 
 /* the names below node that its stock folder has cached from before their rules */
@@ -3323,7 +3325,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
         slash = len - 1;
         while (slash > 0 && target->path[slash] != '/') slash--;
         p_len = slash ? slash : 1;
-        const char *name = target->path + slash + 1;
+        const char *name = child->path + slash + 1; /* ends there, in the path of target more can follow */
         int name_len = len - slash - 1;
         u32 hash = nm_name_hash(target->path, p_len);
         if (real.dentry && child != target) nm_real_dir_up(&real, name, name_len);
@@ -3376,10 +3378,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
             }
             have_anchor = !there;
             if (have_anchor) {
-                char saved = target->path[len];
-                target->path[len] = '\0';
                 nm_prepare_native_file(child, parent, &anchor, name);
-                target->path[len] = saved;
                 err = nm_hijack_dir_ops(parent, &anchor);
                 if (err == -EBUSY && left_out) { path_put(&anchor); have_anchor = left_out = false; err = 0; }
                 else if (err) { path_put(&anchor); break; }
