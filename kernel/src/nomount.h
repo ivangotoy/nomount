@@ -67,6 +67,8 @@
 #define NM_NODE_STOCK_EXISTS (1 << 3)
 #define NM_NODE_STOCK_ABSENT (1 << 4)
 #define NM_NODE_STOCK_SAME_TYPE (1 << 5)
+#define NM_NODE_YIELDS (1 << 6) /* its placeholder is no rule in the hooked stock folder */
+#define NM_NODE_SCOPED (1 << 7) /* its placeholder is there only for a uid for which something below shows */
 
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
