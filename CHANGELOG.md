@@ -198,6 +198,9 @@ Notes:
 - kernel/: a hidden name on sysfs or a cgroup file system stays hidden after an excluded app looked at it.
 - kernel/: on a read-only overlayfs an excluded app that asks for an injected or hidden name gets `ENOENT` every time; the second time it got `ECHILD`.
 - module/, webui/: the exclusion list is on the disk before it takes the place of the old one, and a damaged list is named in the kernel log at boot. After an exclusion was added the WebUI says so when `Block Isolated UIDs` is off: isolated processes of the app then still see modified files.
+- nm, module/: a line break or the words of the list (`->`, `(whiteout)`) in a file name, made by an app in a folder that a module links to, no longer become a rule at a hot install. `nm rule list` writes a line break in a name as `\u000a`, as its JSON does.
+- module/: a driver that is built into the kernel gets the saved exclusions in Safe Mode too. A module injected after Safe Mode was switched off without a reboot was visible to excluded apps.
+- kernel/: the folder and the name of an open file are held while the driver checks its entry. A move of the file and the removal of its folder in the same moment could make the driver read freed memory.
 - CI: the build user cannot write the runner's command files, which the release step with its token reads.
 - kernel/: two rules that put the same real folder in two places no longer take a subfolder from each other: an open subfolder of the one place, or a process working in it, showed the path of the other as soon as that was used.
 - kernel/: `FIOQSIZE` of a redirected file gives the room the real file takes at the last `stat`; it kept the value from when the file was first looked up.
