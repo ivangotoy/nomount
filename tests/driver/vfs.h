@@ -370,10 +370,12 @@ struct dentry_operations {
     int (*d_hash)(const struct dentry *, struct qstr *);
     int (*d_compare)(const struct dentry *, unsigned int, const char *, const struct qstr *);
     int (*d_delete)(const struct dentry *);
+    int (*d_init)(struct dentry *);
     void (*d_release)(struct dentry *);
     void (*d_prune)(struct dentry *);
     void (*d_iput)(struct dentry *, struct inode *);
     struct dentry *(*d_real)(struct dentry *, const struct inode *);
+    char *(*d_dname)(struct dentry *, char *, int);
 };
 struct super_operations {
     struct inode *(*alloc_inode)(struct super_block *);
@@ -450,6 +452,7 @@ struct dentry {
     const struct dentry_operations *d_op;
     struct super_block *d_sb;
     void *d_fsdata;
+    bool fs_memory; /* the filesystem keeps memory for it: d_init makes it, d_release frees it */
     struct list_head d_child, d_subdirs, d_all;
     union { struct hlist_node d_alias; struct rcu_head d_rcu; } d_u;
     bool hashed, pinned; /* pinned: a name of a tmpfs, which exists as a dentry only */
@@ -468,7 +471,7 @@ struct super_block {
 #else
     const struct xattr_handler **s_xattr;
 #endif
-    const struct dentry_operations *s_d_op;
+    union { const struct dentry_operations *s_d_op, *__s_d_op; }; /* the second name from 6.17 on */
     struct dentry *s_root;
     struct rw_semaphore s_umount;
     struct mutex s_vfs_rename_mutex;
@@ -482,7 +485,11 @@ struct super_block {
 struct vfsmount { struct dentry *mnt_root; struct super_block *mnt_sb; int mnt_flags; };
 struct mount { struct vfsmount mnt; struct mount *mnt_parent; struct dentry *mnt_mountpoint; int mnt_count; struct mount *next; };
 struct file {
+#if FROM(6, 18)
+    union { struct path f_path, __f_path; }; /* f_path is const there: only the real build sees a write to it */
+#else
     struct path f_path;
+#endif
     struct inode *f_inode;
     struct address_space *f_mapping;
     const struct file_operations *f_op;
@@ -808,6 +815,7 @@ static struct dentry *d_alloc(struct super_block *sb, struct dentry *parent, con
     d->d_parent = parent ? dget(parent) : d;
     if (parent) list_add(&d->d_child, &parent->d_subdirs);
     if (sb->s_d_op) d_set_d_op(d, sb->s_d_op);
+    if (d->d_op && d->d_op->d_init) CALL(d->d_op, d_init, d);
     return d;
 }
 
@@ -844,6 +852,7 @@ static struct dentry *dentry_kill(struct dentry *d)
     list_del_init(&d->d_child);
     if (d->d_inode) dentry_unlink_inode(d);
     if (d->d_op && d->d_op->d_release) CALLV(d->d_op, d_release, d);
+    if (d->fs_memory) fault("what the filesystem keeps for the entry %s is never freed", d->d_name.name);
     list_del(&d->d_all);
     queue_rcu(&d->d_u.d_rcu, free_dentry, false);
     return parent;
@@ -1159,6 +1168,7 @@ static char *d_path(const struct path *p, char *buf, int len)
     struct mount *m = real_mount(p->mnt);
     bool gone = d_unlinked(d);
 
+    if (d->d_op && d->d_op->d_dname && (!IS_ROOT(d) || d != p->mnt->mnt_root)) return d->d_op->d_dname(d, buf, len);
     if (len < 1) return ERR_PTR(-ENAMETOOLONG);
     *--s = 0;
     if (gone) {

@@ -575,6 +575,144 @@ CASE(chmod_through_rule, "chmod and chown through the rule reach the real file a
     expect_str("the open file", file_path(f), "/disk/tool");
     sys_close(f);
 }
+/* /proc/<pid>/maps and fd: the cache entry of a path goes when an excluded app and another one take turns with it */
+CASE(turns_open_path, "an excluded app and another one take turns with a path: the open files of both keep their path, without (deleted)")
+{
+    struct file *a, *b, *c;
+    boot();
+    make_file("/data/m/hosts", "module");
+    must(rule("/system/etc/hosts", "/data/m/hosts"));
+    must(uid_exclude(10256));
+    for (int round = 0; round < 2; round++) {
+        a = open_as_uid(10100, "/system/etc/hosts", O_RDONLY);
+        expect_str("the app, alone", file_path(a), "/system/etc/hosts");
+        b = open_as_uid(10256, "/system/etc/hosts", O_RDONLY);
+        c = open_as_uid(10101, "/system/etc/hosts", O_RDONLY);
+        expect_str("the app", file_path(a), "/system/etc/hosts");
+        expect_str("the excluded app", file_path(b), "/system/etc/hosts");
+        expect_str("another app", file_path(c), "/system/etc/hosts");
+        expect_str("the content for the excluded app", cat(10256, "/system/etc/hosts"), "stock hosts");
+        sys_close(a); sys_close(b); sys_close(c);
+    }
+    a = open_as_uid(10100, "/system/etc/hosts", O_RDONLY);
+    must(rule_del("/system/etc/hosts"));
+    expect_str("stock again", cat(10100, "/system/etc/hosts"), "stock hosts");
+    expect_str("open since before the rule went", file_path(a), "/system/etc/hosts");
+    sys_close(a);
+}
+CASE(turns_folder, "the same in an injected folder and its subfolder, and in one on another mount")
+{
+    struct file *f[3];
+    static const char *const at[] = { "/system/etc/new/a", "/system/etc/new/sub/b", "/vendor/etc/c" };
+    boot();
+    mount_fs(FS_EXT4, "/vendor", 0);
+    make_file("/data/m/new/a", "a"); make_file("/data/m/new/sub/b", "b"); make_file("/data/m/c", "c"); make_dir("/vendor/etc", 0755); make_file("/vendor/etc/c", "stock c");
+    must(rule("/system/etc/new", "/data/m/new"));
+    must(rule("/vendor/etc/c", "/data/m/c"));
+    must(uid_exclude(10256));
+    for (int i = 0; i < 3; i++) f[i] = open_as_uid(10100, at[i], O_RDONLY);
+    for (int i = 0; i < 3; i++) cat(10256, at[i]);
+    for (int i = 0; i < 3; i++) { expect_str("the open file", file_path(f[i]), at[i]); sys_close(f[i]); }
+}
+CASE(turns_deleted, "a real file that is deleted while it is open is shown as deleted, also after an excluded app had its turn")
+{
+    struct file *a, *b;
+    boot();
+    mount_fs(FS_EXT4, "/vendor", 0);
+    make_file("/data/m/c", "c"); make_dir("/vendor/etc", 0755); make_file("/vendor/etc/c", "stock c");
+    must(rule("/vendor/etc/c", "/data/m/c"));
+    must(uid_exclude(10256));
+    a = open_as_uid(10100, "/vendor/etc/c", O_RDONLY);
+    b = open_as_uid(10256, "/vendor/etc/c", O_RDONLY);
+    cat(10100, "/vendor/etc/c");
+    must(sys_unlink("/data/m/c"));
+    expect_str("the real file is gone", file_path(a), "/vendor/etc/c (deleted)");
+    expect_str("the stock one is not", file_path(b), "/vendor/etc/c");
+    sys_close(a); sys_close(b);
+}
+static void turns_at(const char *path, const char *now)
+{
+    struct file *a = open_as_uid(10100, path, O_RDONLY), *b = open_as_uid(10256, path, O_RDONLY);
+    cat(10100, path);
+    expect_str("the open file of the app", file_path(a), now);
+    expect_str("the open file of the excluded app", file_path(b), now);
+    sys_close(a); sys_close(b);
+}
+CASE(turns_link, "a rule whose path goes through a link: the open files name the place the link leads to, as every file does")
+{
+    boot();
+    mount_fs(FS_EXT4, "/vendor", 0);
+    make_file("/system/product/etc/c", "stock"); make_link("/product", "/system/product");
+    make_file("/vendor/odm/etc/c", "stock"); make_link("/odm/etc", "/vendor/odm/etc"); make_link("/etc", "/system/etc");
+    make_file("/data/m/c", "module"); make_file("/data/m/sub/d", "module");
+    must(rule("/product/etc/c", "/data/m/c"));
+    must(rule("/odm/etc/c", "/data/m/c"));
+    must(rule("/etc/hosts", "/data/m/c"));
+    must(rule("/system/etc/passwd", "/data/m/c"));
+    must(rule("/product/new", "/data/m/sub"));
+    must(uid_exclude(10256));
+    turns_at("/product/etc/c", "/system/product/etc/c");
+    turns_at("/odm/etc/c", "/vendor/odm/etc/c");
+    turns_at("/system/etc/hosts", "/system/etc/hosts");
+    turns_at("/system/etc/passwd", "/system/etc/passwd");
+}
+CASE(turns_rule_gone, "the rules go while their files are open: the open files on another mount still have their whole path")
+{
+    struct file *a, *b;
+    boot();
+    mount_fs(FS_EXT4, "/vendor", 0);
+    make_dir("/vendor/etc", 0755); make_file("/vendor/etc/c", "stock"); make_file("/data/m/c", "module"); make_file("/data/m/new/d", "d");
+    must(rule("/vendor/etc/c", "/data/m/c")); must(rule("/vendor/etc/new", "/data/m/new"));
+    a = open_as_uid(10100, "/vendor/etc/c", O_RDONLY);
+    b = open_as_uid(10100, "/vendor/etc/new/d", O_RDONLY);
+    must(rule_del("/vendor/etc/c")); must(rule_del("/vendor/etc/new"));
+    expect_str("stock again", cat(10100, "/vendor/etc/c"), "stock");
+    expect_str("gone", cat(10100, "/vendor/etc/new/d"), "ENOENT");
+    expect_str("the open file", file_path(a), "/vendor/etc/c");
+    sys_close(a); sys_close(b);
+}
+CASE(turns_bind_mount, "a rule in a folder that is mounted from another one: the path of the mount")
+{
+    boot();
+    mount_fs(FS_EXT4, "/vendor", 0);
+    make_file("/vendor/media/x/c", "stock"); make_dir("/storage", 0755); make_file("/data/m/c", "module");
+    bind_mount("/vendor/media", "/storage");
+    must(rule("/storage/x/c", "/data/m/c"));
+    must(uid_exclude(10256));
+    turns_at("/storage/x/c", "/storage/x/c");
+}
+static void turns_dropped_mount(bool hide)
+{
+    boot();
+    mount_fs(FS_EXT4, "/vendor", 0);
+    make_file("/vendor/media/x/c", "stock"); make_dir("/storage", 0755); make_file("/data/m/c", "module"); make_dir("/data/m/media", 0755);
+    bind_mount("/vendor/media", "/storage");
+    must(hide ? rule_hide("/vendor/media") : rule_replace("/vendor/media", "/data/m/media"));
+    must(rule("/storage/x/c", "/data/m/c"));
+    must(uid_exclude(10256));
+    turns_at("/storage/x/c", "/storage/x/c");
+}
+CASE(turns_mount_replaced, "the same where the mounted folder is replaced, which drops its entry: no \" (deleted)\" in the middle of the path") { turns_dropped_mount(false); }
+CASE(turns_mount_hidden, "the same where the mounted folder is hidden") { turns_dropped_mount(true); }
+CASE(turns_short_buffer, "the path of such an open file does not fit into the buffer: an error, nothing outside it is written")
+{
+    struct file *a;
+    char buf[64];
+    boot();
+    make_file("/data/m/hosts", "module");
+    must(rule("/system/etc/hosts", "/data/m/hosts"));
+    must(uid_exclude(10256));
+    a = open_as_uid(10100, "/system/etc/hosts", O_RDONLY);
+    cat(10256, "/system/etc/hosts");
+    for (int len = 0; len < 30; len++) {
+        char *p;
+        memset(buf, 'x', sizeof(buf));
+        p = d_path(&a->f_path, buf + 8, len);
+        expect_str("the answer", IS_ERR(p) ? error_name(PTR_ERR(p)) : p, len < 18 ? "ENAMETOOLONG" : "/system/etc/hosts");
+        for (int i = 0; i < 64; i++) if ((i < 8 || i >= 8 + len) && buf[i] != 'x') expect_int("written outside at", i, -1);
+    }
+    sys_close(a);
+}
 CASE(real_chmod_excluded, "chmod of the real file changes nothing for an excluded uid")
 {
     const char *stock;
@@ -634,6 +772,137 @@ CASE(real_replaced, "the real file is replaced by a rename: the new text, size a
     expect_ok("execute", run(2000, "/system/etc/tool"));
     expect_int("the old file is still read", sys_read(f, buf, sizeof(buf)), 6);
     sys_close(f);
+}
+/* an editor saves by renaming the file to a backup and writing a new one with the name */
+static void save(const char *path, const char *content)
+{
+    struct file *f = sys_open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    must(IS_ERR(f) ? PTR_ERR(f) : 0);
+    expect_int("written", sys_write(f, content, strlen(content)), strlen(content));
+    sys_close(f);
+}
+static void edited(const char *when, uid_t uid, const char *want) { expect_str(when, cat(uid, "/system/etc/tool"), want); }
+CASE(real_saved_by_editor, "the real file is renamed to a backup and written anew, as vim does: the new file is there, also when the backup goes")
+{
+    struct file *f;
+    char buf[16] = "";
+    tool(0644);
+    f = open_as_uid(2000, "/system/etc/tool", O_RDONLY);
+    must(sys_rename(TOOL, TOOL "~"));
+    edited("while only the backup is there", 2000, "module");
+    save(TOOL, "new text");
+    edited("with the new file", 2000, "new text");
+    edited("another app", 10001, "new text");
+    expect_int("the size", stat_of("/system/etc/tool").size, 8);
+    must(sys_unlink(TOOL "~"));
+    edited("without the backup", 2000, "new text");
+    expect_int("the old file is still read", sys_read(f, buf, sizeof(buf)), 6);
+    sys_close(f);
+    for (int round = 0; round < 3; round++) {
+        must(sys_rename(TOOL, TOOL "~"));
+        save(TOOL, text("round %d", round));
+        edited("saved again", 2000, text("round %d", round));
+    }
+    must(rule_del("/system/etc/tool"));
+    edited("without the rule", 2000, "stock");
+}
+CASE(real_saved_unseen, "the real file is renamed, written anew and the backup deleted before anybody opens it again: the new file is there")
+{
+    tool(0644);
+    must(sys_rename(TOOL, TOOL "~"));
+    save(TOOL, "new text");
+    must(sys_unlink(TOOL "~"));
+    edited("the first open", 2000, "new text");
+    expect_str("the listing", ls(2000, "/system/etc"), "hosts passwd tool");
+}
+CASE(real_renamed_only, "the real file is only renamed: it is still used, one inode and the same open file, until it is deleted")
+{
+    tool(0644);
+    edited("before", 2000, "module");
+    must(sys_rename(TOOL, TOOL ".off"));
+    for (int i = 0; i < 3; i++) edited("renamed", 2000, "module");
+    must(sys_rename(TOOL ".off", TOOL));
+    edited("back again", 2000, "module");
+    must(sys_rename(TOOL, "/data/mod/dir-moved"));
+    save("/data/mod/tool.other", "other");
+    edited("another new file beside it", 2000, "module");
+    must(sys_unlink("/data/mod/dir-moved"));
+    expect_str("deleted", cat(2000, "/system/etc/tool"), "ENOENT");
+    save(TOOL, "made again");
+    edited("made again", 2000, "made again");
+}
+CASE(real_saved_twice, "saved with a backup, and then only renamed over that backup: the renamed file is used, until the new one is there")
+{
+    struct file *f;
+    tool(0644);
+    must(sys_rename(TOOL, TOOL "~"));
+    save(TOOL, "second");
+    edited("saved", 2000, "second");
+    must(sys_rename(TOOL, TOOL "~"));
+    edited("while only the backup is there", 2000, "second");
+    f = open_as_uid(2000, "/system/etc/tool", O_RDONLY);
+    for (int i = 0; i < 3; i++) edited("again", 2000, "second");
+    expect_str("the open file", file_path(f), "/system/etc/tool");
+    sys_close(f);
+    save(TOOL, "third");
+    edited("the next one", 2000, "third");
+}
+CASE(real_moved_away, "the real file goes to another folder, where a file with the name of the path lies: that one is never taken")
+{
+    tool(0644);
+    make_dir("/data/bak", 0755); make_file("/data/bak/tool", "foreign");
+    must(sys_rename(TOOL, "/data/bak/tool.1"));
+    edited("moved", 2000, "module");
+    save(TOOL, "new text");
+    edited("written anew", 2000, "new text");
+    must(sys_unlink("/data/bak/tool.1"));
+    edited("without the backup", 2000, "new text");
+    must(sys_rename(TOOL, TOOL "~"));
+    save(TOOL, "third");
+    edited("saved with a backup", 2000, "third");
+    must(sys_rename(TOOL "~", "/data/bak/tool.2"));
+    edited("the backup is moved", 2000, "third");
+}
+CASE(real_saved_listed, "the rule list names the file that is shown, and a rule made from it shows the same")
+{
+    tool(0644);
+    must(sys_rename(TOOL, TOOL "~"));
+    expect_str("only renamed", rules(), "/system/etc/tool -> " TOOL "~");
+    save(TOOL, "new text");
+    expect_str("saved", rules(), "/system/etc/tool -> " TOOL);
+    edited("saved", 2000, "new text");
+    expect_str("used", rules(), "/system/etc/tool -> " TOOL);
+}
+CASE(real_renamed_chmod, "the real file is only renamed and gets another mode: the inode in use has it, an open file keeps its path")
+{
+    struct file *f;
+    tool(0644);
+    f = open_as_uid(2000, "/system/etc/tool", O_RDONLY);
+    must(sys_rename(TOOL, TOOL ".off"));
+    must(sys_chmod(TOOL ".off", 0600));
+    expect_int("the mode", stat_of("/system/etc/tool").mode & 07777, 0600);
+    expect_str("the open file", file_path(f), "/system/etc/tool");
+    sys_close(f);
+}
+CASE(real_other_name, "a real file whose name is not that of the path: a file with the name of the path beside it is not taken")
+{
+    boot();
+    make_file("/data/mod/real", "module");
+    make_file("/data/mod/hosts", "not this one");
+    must(rule("/system/etc/hosts", "/data/mod/real"));
+    expect_str("the text", cat(2000, "/system/etc/hosts"), "module");
+    must(sys_rename("/data/mod/real", "/data/mod/real~"));
+    expect_str("renamed", cat(2000, "/system/etc/hosts"), "module");
+    save("/data/mod/new", "edited");
+    must(sys_rename("/data/mod/new", "/data/mod/real~"));
+    expect_str("replaced by a rename", cat(2000, "/system/etc/hosts"), "edited");
+}
+CASE(real_new_type, "the real file is renamed and a folder or a link has its name now: the file of the rule stays")
+{
+    tool(0644);
+    must(sys_rename(TOOL, TOOL "~"));
+    make_dir(TOOL, 0755);
+    edited("a folder with the name", 2000, "module");
 }
 static void read_tool(void *out) { *(const char **)out = cat(2000, "/system/etc/tool"); }
 CASE(real_chmod_race, "the real file is made private while another process opens the redirected one")

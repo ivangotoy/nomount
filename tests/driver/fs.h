@@ -323,7 +323,10 @@ static int fuse_d_revalidate(REVAL_ARG)
     return 1;
 }
 static int fuse_d_delete(const struct dentry *d) { return !d->d_fsdata; }
-static struct dentry_operations fuse_dops OPS = { .d_revalidate = fuse_d_revalidate, .d_delete = fuse_d_delete };
+/* CONFIG_FUSE_BPF, set in the kernels of Android from 5.15 on: each entry has a struct fuse_dentry of its own */
+static int fuse_d_init(struct dentry *d) { d->fs_memory = true; return 0; }
+static void fuse_d_release(struct dentry *d) { d->fs_memory = false; }
+static struct dentry_operations fuse_dops OPS = { .d_revalidate = fuse_d_revalidate, .d_delete = fuse_d_delete, .d_init = fuse_d_init, .d_release = fuse_d_release };
 static struct dentry *fuse_lookup(struct inode *dir, struct dentry *d, unsigned int flags)
 {
     struct entry *e = find_entry(NODE(dir), d->d_name.name, d->d_name.len);
@@ -1165,7 +1168,7 @@ static void fuse_link_entry(struct file *f, struct entry *e)
 retry:
     if (!d) d = d_alloc_parallel(parent, &q);
     if (!d_in_lookup(d)) {
-        if (!d->d_inode || node_of(d->d_inode, "readdir") != e->node) { d_invalidate(d); dput(d); d = NULL; goto retry; }
+        if (!d->d_inode || FS_I(d->d_inode)->node != e->node) { d_invalidate(d); dput(d); d = NULL; goto retry; }
     } else {
         alias = d_splice_alias(fs_iget(parent->d_sb, e->node), d);
         d_lookup_done(d);

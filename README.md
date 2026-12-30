@@ -86,7 +86,7 @@ The NoMount module includes a built-in **WebUI** that allows you to easily contr
 
 Since NoMount operates at the VFS layer, it requires kernel-level integration. However, how you get this integration depends on your device:
 
-* **Standard GKI Kernels (5.10+):** You **DO NOT** need to modify your kernel. The NoMount release ZIP includes pre-compiled LKMs (Loadable Kernel Modules) that will inject the VFS subsystem automatically upon flashing.
+* **Standard GKI Kernels (5.10+):** You **DO NOT** need to modify your kernel. The NoMount release ZIP includes pre-compiled LKMs (Loadable Kernel Modules) that will inject the VFS subsystem automatically upon flashing. Once a rule was used, `rmmod nomount` is refused: the driver stays loaded until the next reboot.
 * **Legacy Kernels (< 5.10) and Strict Kernels:** If you are on an older kernel (e.g., 4.14, 4.19) or a strictly locked kernel (e.g., Sultan kernels with `CONFIG_INTEGRATED_MODULES=y`), the pre-compiled LKMs will not load. You will need to integrate NoMount directly into your kernel source or compile a specific LKM for your device.
 
 For detailed instructions on how to patch your kernel source or compile a custom LKM, please read [kernel/README.md](kernel/README.md). Its setup script takes the source from upstream (maxsteeel/nomount), without this fork's changes; for these, use `kernel/src` of this repository.
@@ -118,9 +118,9 @@ The subsystem is controlled via the `nm` binary. The CLI uses a simple command s
 ### Rule Commands
 | Command | Description |
 | --- | --- |
-| `nm rule add <vpath> <rpath>` | Inject `rpath` file/directory at `vpath`. An `rpath` on the same filesystem as the place it is injected into is refused (`EXDEV`): a rename between the two would deadlock. A rule of any kind for a name that a tmpfs or ramfs (such as `/dev`, `/linkerconfig` or `/mnt`) already has is refused (`EOPNOTSUPP`, errno 95), because that name exists only in memory and would be gone until the reboot; a new name there works. |
+| `nm rule add <vpath> <rpath>` | Inject `rpath` file/directory at `vpath`. An `rpath` on the same filesystem as the place it is injected into is refused (`EXDEV`): a rename between the two would deadlock. A rule of any kind for a name that a tmpfs or ramfs (such as `/dev`, `/linkerconfig` or `/mnt`) already has is refused (`EOPNOTSUPP`, errno 95), because that name exists only in memory and would be gone until the reboot; a new name there works. A rule takes the place of a file that another tool has bind-mounted at `vpath`: the mount is not seen any more. A new SELinux label of `rpath` (`chcon`, `restorecon`) after the first use shows at `vpath` only after a reboot. |
 | `nm rule add --whiteout <vpath>` | Hide the file/directory at `vpath` (whiteout). |
-| `nm rule add --opaque <vdir> <rdir>` | Hide the original contents of `vdir`: the folder shows only what is injected into it, not the files of `rdir`. A plain `nm rule add <vdir> <rdir>` shows the files of `rdir`. |
+| `nm rule add --opaque <vdir> <rdir>` | Hide the original contents of `vdir`: the folder shows only what is injected into it, not the files of `rdir`. A plain `nm rule add <vdir> <rdir>` shows the files of `rdir`; another rule for a path inside a subfolder that `rdir` has too is not supported. |
 | `nm rule del [UID flags] <vpath>` | Remove the rule of `vpath` with exactly the given UID scope (`--uid`, `--uid-range`, `--uid-excluded` as in `add`, see below); without a UID flag, the rule for all UIDs. No fitting rule is no error: nothing is removed, exit code 0. |
 | `nm rule list [--json] [--mod=<id\|path>]` | Show currently active injection rules (optionally filtered by module, whose whiteouts are then not listed: a whiteout names no module, and neither are files reached through a link that leads out of the module's folder; `json` without the dashes works too). |
 | `nm rule clear` | Flush all rules immediately. |

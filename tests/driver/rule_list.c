@@ -11,14 +11,15 @@ static void two_modules(void)
     make_file("/data/adb/modules/b/hosts", "b");
     must(rule("/system/etc/hosts", "/data/adb/modules/a/hosts"));
 }
-CASE(file_deleted, "the list names a real file that was deleted with \" (deleted)\", its rule is deleted by its path")
+CASE(file_deleted, "the list names a real file that was deleted with \" (deleted)\" until there is a new one, its rule is deleted by its path")
 {
     two_modules();
     must(sys_unlink("/data/adb/modules/a/hosts"));
     expect_str("the list", rules(), LISTED " (deleted)");
     make_file("/data/adb/modules/a/other", "a new file of the module");
     must(sys_rename("/data/adb/modules/a/other", "/data/adb/modules/a/hosts"));
-    expect_str("the list with a new file of that name", rules(), LISTED " (deleted)");
+    expect_str("the list with a new file of that name", rules(), LISTED);
+    expect_str("which is the one that is shown", cat(10001, "/system/etc/hosts"), "a new file of the module");
     expect_int("delete", rule_del("/system/etc/hosts"), 0);
     expect_str("the list after it", rules(), "");
     expect_str("the file", cat(10001, "/system/etc/hosts"), "stock hosts");
@@ -89,7 +90,7 @@ CASE(own_scope, "a delete with the scope of the list takes that rule alone, with
     expect_int("the global rule", rule_del(path), 0);
     expect_str("the list at the end", rules(), "");
 }
-CASE(nested_known, "a replaced folder that had a rule before the one above it is given back after that one only, in one request or in two")
+CASE(nested_known, "a replaced folder that had a rule before the one above it is given back with that one, in whichever order they go")
 {
     const char *outer = "/system/app/Clock", *inner = "/system/app/Clock/lib";
     boot();
@@ -100,7 +101,7 @@ CASE(nested_known, "a replaced folder that had a rule before the one above it is
         must(rule("/system/app/Clock/lib/one", "/data/adb/modules/a/lib/one"));
         must(rule_replace(outer, "/data/adb/modules/b/Clock"));
         must(rule_replace(inner, "/data/adb/modules/b/Clock/lib"));
-        expect_int("delete the inner one first", rule_del(inner), -ENOENT);
+        if (requests == 2) expect_int("delete the inner one first", rule_del(inner), 0);
         request_begin(NM_CMD_DEL_RULE);
         put_del(outer, EVERYBODY);
         if (requests == 2) { expect_int("delete the outer one", request_send(), 0); request_begin(NM_CMD_DEL_RULE); }

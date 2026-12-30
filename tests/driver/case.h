@@ -375,11 +375,14 @@ static int load(void)
     return err;
 }
 
-/* rmmod: delete_module(), free_module() */
+/* delete_module(), free_module(), also with the use count that the driver keeps for itself: every case ends with it, to see
+ * that the exit gives everything back. rmmod() is what a user gets */
 static int unload(void)
 {
     if (!this_module.live) return -ENOENT;
-    if (this_module.refs) return -EAGAIN;
+    if (this_module.refs > this_module.pinned) return -EAGAIN;
+    this_module.refs = this_module.pinned = 0;
+    nm_pinned = false; /* the next load has new memory */
     this_module.live = false;
     driver_exit();
     driver_gone = true;
@@ -391,6 +394,8 @@ static int unload(void)
     done(0);
     return 0;
 }
+
+static int __attribute__((unused)) rmmod(void) { return this_module.live && this_module.refs ? -EAGAIN : unload(); }
 
 /* a request as nm sends it: the address of a page in the payload of add_key(); several rules go in one request */
 static size_t request_size;

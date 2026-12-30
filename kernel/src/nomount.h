@@ -31,6 +31,25 @@
 #endif
 
 #define NM_MAGIC_SIG 0x4E4F4D4F554E54ULL /* "NOMOUNT" in hex */
+/* atomic_open() before 4.19: one argument more, and finish_no_open() answers 1 */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
+#define OPENED_ARG , int *opened
+#define OPENED_VAL , opened
+#define NM_NO_OPEN 1
+#else
+#define OPENED_ARG
+#define OPENED_VAL
+#define NM_NO_OPEN 0
+#endif
+/* from 5.2 on, and in some kernels of Android before that */
+#ifndef IS_CASEFOLDED
+#define IS_CASEFOLDED(inode) false
+#endif
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+#define __s_d_op s_d_op
+#endif
+
 #define NM_FLAG_IS_DIR      (1 << 0)
 #define NM_FLAG_VIRTUAL_DIR (1 << 1)
 #define NM_FLAG_WHITEOUT    (1 << 2)
@@ -64,6 +83,7 @@ static u64 nm_name_salt;
 static struct nm_rule_array *nm_retired_arrays;
 static struct nm_node *nm_retired_nodes;
 static bool nm_shutdown_released;
+static bool nm_pinned;
 
 static void nm_reclaim(struct work_struct *work);
 static DECLARE_WORK(nm_reclaim_work, nm_reclaim);
@@ -86,8 +106,19 @@ struct nm_dir_ops {
 /* the d_op NoMount gives a real dentry: its original table with nm_d_revalidate, one per table and superblock */
 struct nm_fake_dops {
     struct dentry_operations fake;
+    struct dentry_operations dropped; /* the same with nm_dname */
     const struct dentry_operations *orig;
     struct nm_fake_dops *next;
+};
+
+/* where a mounted filesystem with rules lies: the root of the mount and its path, "" for /; ino: the pointer alone is no
+ * proof, the dentry is not held */
+struct nm_mount_at {
+    struct nm_mount_at *next;
+    const struct dentry *root;
+    unsigned long ino;
+    size_t len;
+    char path[];
 };
 
 struct nm_sop {
@@ -101,6 +132,7 @@ struct nm_sop {
     struct rcu_head rcu;
     struct list_head list;
     struct nm_fake_dops *fake_dops_list; /* a dentry may hold one until the superblock goes */
+    struct nm_mount_at *mounts; /* only added to, under nm_mutex */
 };
 
 struct nm_inode_info {
@@ -134,6 +166,7 @@ struct nm_rule {
     unsigned int deny_end;
     u16 flags;
     u8 d_type;
+    struct dentry *dir; /* the folder of the real file, when that has the name of the virtual one: the rule means the name in it */
 };
 
 struct nm_rule_array {
@@ -155,6 +188,7 @@ struct nm_node {
     u16 path_len;
     u16 name_len;
     u16 name_hash;
+    u16 own_names;      /* path[0..own_names] can lead through a link, what follows is the stock folder's own names */
     u8 flags;
     u8 stock_dtype;
     bool has_dates;
@@ -168,6 +202,7 @@ struct nm_node {
 struct nm_rule_info {
     u16 flags;
     bool backing_child;
+    struct dentry *dir;
     unsigned long v_ino;
     unsigned long key;
     struct path r_path;
@@ -221,7 +256,7 @@ static const struct file_operations nm_file_fops;
 static const struct inode_operations nm_file_iops;
 static const struct file_operations nm_dir_fops;
 static const struct inode_operations nm_dir_iops;
-static const struct dentry_operations nm_dops;
+static const struct dentry_operations nm_dops, nm_dropped_dops;
 
 /* inode flags a virtual inode takes from its backing inode (nm_init_prealloc_inode, compared by nm_inode_flags_match) */
 #define NM_BACKING_IFLAGS (S_IMMUTABLE | S_SYNC | S_DIRSYNC | S_APPEND | S_VERITY)
@@ -236,6 +271,7 @@ static void nm_unhook_superblock_locked(struct nm_sop *nm_sop);
 static void nm_node_put(struct nm_node *node);
 static void nm_retire_array_locked(struct nm_rule_array *arr);
 static void nm_shutdown_release(void);
+static int nm_del_one_rule_locked(const char *path, u16 len, unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end, bool dir_locked, bool *covered);
 static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end);
 static void nm_clear_state(int clear_flags);
 
@@ -479,13 +515,21 @@ static inline struct nm_sop *nm_get_nm_sop(const struct super_operations *sop) {
     return NULL;
 }
 
+/* the original table behind one that NoMount gave a dentry, NULL when it had none */
+static inline const struct dentry_operations *nm_dops_orig(const struct dentry_operations *dop)
+{
+    if (dop == &nm_dops || dop == &nm_dropped_dops) return NULL;
+    return dop->d_dname == nm_dropped_dops.d_dname ? container_of(dop, struct nm_fake_dops, dropped)->orig
+                                                   : container_of(dop, struct nm_fake_dops, fake)->orig;
+}
+
 /* the dentry's own table where it has a copy: one folder of proc holds entries of several tables (kernel files, pids) */
 static inline const struct dentry_operations *nm_get_orig_dops(struct nm_dir_ops *iop, const struct dentry *dentry)
 {
     const struct dentry_operations *dop = READ_ONCE(dentry->d_op);
 
     if (!iop) return NULL;
-    if (dop && dop != &nm_dops && dop->d_revalidate == nm_dops.d_revalidate) return container_of(dop, struct nm_fake_dops, fake)->orig;
+    if (dop && dop->d_revalidate == nm_dops.d_revalidate && (dop = nm_dops_orig(dop))) return dop;
     return smp_load_acquire(&iop->orig_dops);
 }
 
@@ -535,7 +579,7 @@ static inline bool nm_inode_is_virtual(struct inode *inode) {
 }
 
 static bool nm_is_our_dops(struct nm_dir_ops *iop, const struct dentry_operations *dop) {
-    return dop == &nm_dops || (iop && dop && dop->d_revalidate == nm_dops.d_revalidate);
+    return dop == &nm_dops || dop == &nm_dropped_dops || (iop && dop && dop->d_revalidate == nm_dops.d_revalidate);
 }
 
 static inline umode_t nm_visible_mode(umode_t mode) {
@@ -641,10 +685,26 @@ static bool nm_is_kernfs(struct super_block *sb)
     }
 }
 
+/* one name has one cache entry: an excluded app and another one that take turns with a path drop each other's. Whoever has
+ * the file open would see it as "(deleted)" in /proc: a dropped file gets the table that names it */
+static inline void nm_name_dropped(struct dentry *dentry)
+{
+    const struct dentry_operations *dop;
+
+    if (!d_inode(dentry) || d_is_dir(dentry)) return;
+    spin_lock(&dentry->d_lock);
+    dop = dentry->d_op;
+    if (dop == &nm_dops) WRITE_ONCE(dentry->d_op, &nm_dropped_dops);
+    else if (dop && dop->d_revalidate == nm_dops.d_revalidate && !dop->d_dname)
+        WRITE_ONCE(dentry->d_op, &container_of(dop, struct nm_fake_dops, fake)->dropped);
+    spin_unlock(&dentry->d_lock);
+}
+
 static inline int nm_drop_dentry(struct dentry *dentry, unsigned int flags)
 {
     if (flags & LOOKUP_RCU) return -ECHILD;
     d_drop(dentry);
+    nm_name_dropped(dentry);
     return 0;
 }
 
