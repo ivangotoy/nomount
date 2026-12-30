@@ -2051,6 +2051,8 @@ static int nm_note_mount(const struct path *in)
     p = d_path(&at, buf, PATH_MAX);
     if (!IS_ERR(p)) {
         len = strlen(p);
+        /* a rule for the mounted folder itself drops its entry, and d_path() says so */
+        if (d_unhashed(root) && len > 10 && !strcmp(p + len - 10, " (deleted)")) len -= 10;
         if (len == 1 && *p == '/') len = 0;
         if ((m = kmalloc(sizeof(*m) + len, GFP_KERNEL))) {
             m->next = nm_sop->mounts;

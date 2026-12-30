@@ -681,6 +681,19 @@ CASE(turns_bind_mount, "a rule in a folder that is mounted from another one: the
     must(uid_exclude(10256));
     turns_at("/storage/x/c", "/storage/x/c");
 }
+static void turns_dropped_mount(bool hide)
+{
+    boot();
+    mount_fs(FS_EXT4, "/vendor", 0);
+    make_file("/vendor/media/x/c", "stock"); make_dir("/storage", 0755); make_file("/data/m/c", "module"); make_dir("/data/m/media", 0755);
+    bind_mount("/vendor/media", "/storage");
+    must(hide ? rule_hide("/vendor/media") : rule_replace("/vendor/media", "/data/m/media"));
+    must(rule("/storage/x/c", "/data/m/c"));
+    must(uid_exclude(10256));
+    turns_at("/storage/x/c", "/storage/x/c");
+}
+CASE(turns_mount_replaced, "the same where the mounted folder is replaced, which drops its entry: no \" (deleted)\" in the middle of the path") { turns_dropped_mount(false); }
+CASE(turns_mount_hidden, "the same where the mounted folder is hidden") { turns_dropped_mount(true); }
 CASE(turns_short_buffer, "the path of such an open file does not fit into the buffer: an error, nothing outside it is written")
 {
     struct file *a;
