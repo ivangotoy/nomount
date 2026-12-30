@@ -95,11 +95,19 @@ static bool nm_rules_overlap(const struct nm_rule *a, const struct nm_rule *b)
     return !(b->deny_start && b->deny_start <= lo && b->deny_end >= hi);
 }
 
-static struct nm_rule *nm_select_rule(struct nm_node *node, unsigned int uid)
+/* the node whose rules one task leaves out while it looks for the stock folder; written under nm_mutex */
+static struct nm_node *nm_ask_node;
+static const void *nm_ask_task;
+static __always_inline bool nm_asked(const struct nm_node *node)
+{
+    return unlikely(READ_ONCE(nm_ask_node) == node) && READ_ONCE(nm_ask_task) == current;
+}
+
+static struct nm_rule *nm_select_any(struct nm_node *node, unsigned int uid)
 {
     struct nm_rule_array *arr = rcu_dereference_check(node->rules, lockdep_is_held(&nm_mutex));
     struct nm_rule *fallback = NULL;
-    if (!arr) return NULL;
+    if (!arr || nm_asked(node)) return NULL;
     if (!arr->uid_count) return arr->rules;
 
     struct nm_rule *r = arr->rules, *end = r + arr->count;
@@ -113,6 +121,38 @@ static struct nm_rule *nm_select_rule(struct nm_node *node, unsigned int uid)
         r++;
     }
     return fallback;
+}
+
+static bool nm_shows_for(struct nm_node *node, unsigned int uid, int depth)
+{
+    struct nm_child_array *ch = rcu_dereference_check(node->children, lockdep_is_held(&nm_mutex));
+    if (depth >= 8) return true;
+    for (int i = 0; ch && i < ch->count; i++) {
+        struct nm_node *child = nm_entries(ch)[i].node;
+        struct nm_rule *r = nm_select_any(child, uid);
+        if (!r || (r->flags & NM_FLAG_WHITEOUT)) continue;
+        if (!(r->flags & NM_FLAG_VIRTUAL_DIR) || nm_shows_for(child, uid, depth + 1)) return true;
+    }
+    return false;
+}
+
+static struct nm_rule *nm_select_rule(struct nm_node *node, unsigned int uid)
+{
+    struct nm_rule *r = nm_select_any(node, uid);
+    struct nm_rule_array *arr;
+    if (likely(!r || !(READ_ONCE(node->flags) & NM_NODE_SCOPED) || !(r->flags & NM_FLAG_VIRTUAL_DIR)) || nm_shows_for(node, uid, 0)) return r;
+    arr = rcu_dereference_check(node->rules, lockdep_is_held(&nm_mutex));
+    return arr && arr->uid_count != arr->count && !(arr->rules[0].flags & NM_FLAG_VIRTUAL_DIR) ? arr->rules : NULL;
+}
+
+/* the same for a name in the hooked stock folder: a placeholder that yields is no rule there, a rule for everybody beside it is */
+static struct nm_rule *nm_select_in(struct nm_node *node, unsigned int uid, bool stock)
+{
+    struct nm_rule *r = nm_select_rule(node, uid);
+    struct nm_rule_array *arr;
+    if (likely(!r || !stock || !(r->flags & NM_FLAG_VIRTUAL_DIR) || !(READ_ONCE(node->flags) & NM_NODE_YIELDS))) return r;
+    arr = rcu_dereference_check(node->rules, lockdep_is_held(&nm_mutex));
+    return arr && arr->uid_count != arr->count && !(arr->rules[0].flags & NM_FLAG_VIRTUAL_DIR) ? arr->rules : NULL;
 }
 
 static struct nm_node *nm_find_child_h(struct nm_node *parent, const char *name, size_t len, u32 hash)
@@ -181,9 +221,9 @@ static __always_inline struct nm_node *nm_child_in(struct nm_node *parent, const
     return node;
 }
 
-static bool nm_resolve_rule_from_node(struct nm_node *node, uid_t fsuid, struct nm_rule_info *out)
+static bool nm_resolve_rule_from_node(struct nm_node *node, uid_t fsuid, struct nm_rule_info *out, bool stock)
 {
-    struct nm_rule *rule = nm_select_rule(node, fsuid);
+    struct nm_rule *rule = nm_select_in(node, fsuid, stock);
     if (!rule) return false;
 
     out->flags = rule->flags;
@@ -509,8 +549,8 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         node = (parent_node && rcu_access_pointer(parent_node->children)) ? nm_child_in(parent_node, parent_inode, READ_ONCE(dentry->d_parent), name->name, name->len) : NULL;
     if (node) {
         struct nm_rule_array *arr = rcu_dereference(node->rules);
-        if (likely(!nm_uid_check_live()) && arr && !arr->uid_count) rule = arr->rules;
-        else if (!(uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val)))) rule = nm_select_rule(node, fsuid);
+        if (likely(!nm_uid_check_live()) && arr && !arr->uid_count && !(READ_ONCE(node->flags) & (NM_NODE_SCOPED | NM_NODE_YIELDS)) && !nm_asked(node)) rule = arr->rules;
+        else if (!(uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val)))) rule = nm_select_in(node, fsuid, parent_iop != &nm_dir_iops);
         if (rule) {
             has_rule = true;
             if (rule->flags & NM_FLAG_WHITEOUT) whiteout = true;
@@ -728,7 +768,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     if (likely(namelen > 0 && !(namelen <= 2 && name[0] == '.' && (namelen == 1 || name[1] == '.')))) {
         rcu_guard();
         struct nm_node *node = nm_child_in(proxy->dir_node, proxy->dir ? d_inode(proxy->dir) : NULL, proxy->dir, name, namelen);
-        struct nm_rule *rule = node ? nm_select_rule(node, proxy->fsuid) : NULL;
+        struct nm_rule *rule = node ? nm_select_in(node, proxy->fsuid, proxy->native_view) : NULL;
         if (unlikely(rule && (!proxy->native_view || nm_rule_needs_readdir(node, rule)))) {
             proxy->ctx.pos = offset;
             return NM_ACTOR_CONTINUE;
@@ -790,7 +830,7 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
         struct nm_child_array *array = rcu_dereference(dir_node->children);
         if (array && id < (u32)array->count) {
             struct nm_node *node = nm_entries(array)[id].node;
-            struct nm_rule *rule = nm_select_rule(node, fsuid);
+            struct nm_rule *rule = nm_select_in(node, fsuid, native_view);
             cur_frag = nm_child_frag(nm_entries(array)[id].hash);
             has_more = true;
             if (rule && !(rule->flags & NM_FLAG_WHITEOUT) && (!native_view || nm_rule_needs_readdir(node, rule))) {
@@ -905,7 +945,7 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
         has_node = node != NULL;
         if (has_node) {
             uid_t fsuid = current_fsuid().val;
-            if (likely(!nm_is_uid_blocked_rcu(fsuid))) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
+            if (likely(!nm_is_uid_blocked_rcu(fsuid))) found = nm_resolve_rule_from_node(node, fsuid, &rule_info, true);
         }
     }
     rcu_read_unlock();
@@ -1734,7 +1774,7 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
     if (node) {
         uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val));
         have_uid = true;
-        if (!uid_blocked) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
+        if (!uid_blocked) found = nm_resolve_rule_from_node(node, fsuid, &rule_info, false);
     }
     rcu_read_unlock();
     if (found) return nm_materialize_rule(dir, dentry, &rule_info, flags);
@@ -2686,14 +2726,14 @@ static void nm_set_node_dates(struct nm_node *node, const struct path *real)
     smp_store_release(&node->has_dates, true);
 }
 
-static void nm_resolve_anchor_locked(struct nm_node *node)
+static void nm_resolve_anchor_locked(struct nm_node *node, bool hidden)
 {
     struct path anchor;
     struct inode *inode;
 
-    if (kern_path(node->path, LOOKUP_FOLLOW, &anchor)) return;
+    if (kern_path(node->path, hidden ? 0 : LOOKUP_FOLLOW, &anchor)) return;
     inode = d_backing_inode(anchor.dentry);
-    if (!S_ISDIR(inode->i_mode)) {
+    if (!S_ISDIR(inode->i_mode) || (hidden && nm_is_pseudo_fs(inode->i_sb))) {
         path_put(&anchor);
         return;
     }
@@ -2704,7 +2744,7 @@ static void nm_resolve_anchor_locked(struct nm_node *node)
         node->flags |= NM_NODE_HAS_ANCHOR;
         node->own_names = nm_own_names(anchor.dentry, node, 1);
     }
-    d_drop(anchor.dentry);
+    if (!hidden) d_drop(anchor.dentry);
     path_put(&anchor);
 }
 
@@ -2722,7 +2762,7 @@ static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *
     bool proxy_after;
 
     if (!array)
-        node->flags &= ~(NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT | NM_NODE_STOCK_SAME_TYPE | NM_NODE_NATIVE_FILE);
+        node->flags &= ~(NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT | NM_NODE_STOCK_SAME_TYPE | NM_NODE_NATIVE_FILE | NM_NODE_YIELDS | NM_NODE_SCOPED);
 
     if ((node->flags & NM_NODE_STOCK_EXISTS) && array) {
         bool same = true;
@@ -2810,6 +2850,16 @@ static int nm_unlink_branch_locked(struct nm_node *node, bool keep_anchor)
     return 0;
 }
 
+/* true when something is mounted on a name in dir: without its entry in the cache nobody comes to the mount any more */
+static bool nm_mounted_on(struct dentry *dir, const char *name, size_t len)
+{
+    struct dentry *d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(name, len));
+    bool mounted = d && d_mountpoint(d);
+
+    dput(d);
+    return mounted;
+}
+
 static void nm_drop_child_dentry(struct dentry *dir, const char *name, size_t len)
 {
     struct dentry *d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(name, len));
@@ -2835,6 +2885,31 @@ static int nm_open_native_dir(const char *path, struct path *out)
         return 0;
     path_put(out);
     return -ENOTDIR;
+}
+
+/* the stock folder of node, asked without its rules; for the other tasks they hold */
+static int nm_open_stock_dir(struct nm_node *node, struct path *out)
+{
+    int err;
+    WRITE_ONCE(nm_ask_task, current);
+    WRITE_ONCE(nm_ask_node, node);
+    err = nm_open_native_dir(node->path, out);
+    WRITE_ONCE(nm_ask_node, NULL);
+    WRITE_ONCE(nm_ask_task, NULL);
+    return err;
+}
+
+static bool nm_stock_hooked(struct nm_node *node, bool dir_locked)
+{
+    struct path stock;
+    struct nm_dir_ops *ops;
+    bool hooked;
+    if (dir_locked) return node->pinned_path.dentry;
+    if (nm_open_stock_dir(node, &stock)) return false;
+    ops = nm_get_dir_ops(d_backing_inode(stock.dentry));
+    hooked = ops && rcu_access_pointer(ops->node) == node;
+    path_put(&stock);
+    return hooked;
 }
 
 /* a stock file on a tmpfs or ramfs is in the name cache only: with its name dropped for a rule it is gone for good */
@@ -3094,6 +3169,60 @@ static void nm_real_dir_up(struct path *real, const char *name, int name_len)
     dput(up);
 }
 
+static int nm_cover_uids_locked(struct nm_node *node, struct nm_rule_array *old);
+static bool nm_new_folder_has(struct nm_node *node);
+
+/* a rule came to target. For single uids: the placeholders above it are there only for whom something below shows. For everybody: a new
+ * folder above it that has rules for single uids only gets a placeholder for the others, up to the first with a folder of its own */
+static void nm_scope_above_locked(struct nm_node *target, bool everybody)
+{
+    for (struct nm_node *above = target->parent; above; above = above->parent) {
+        struct nm_rule_array *rules = rcu_dereference_protected(above->rules, lockdep_is_held(&nm_mutex));
+        bool placeholder = false;
+
+        for (int i = 0; rules && i < rules->count; i++) placeholder |= !!(rules->rules[i].flags & NM_FLAG_VIRTUAL_DIR);
+        if (everybody && rules && rules->uid_count == rules->count) {
+            if ((above->flags & NM_NODE_HAS_ANCHOR) || nm_new_folder_has(above) || nm_cover_uids_locked(above, rules)) break;
+        } else if (everybody || !placeholder) break;
+        above->flags |= NM_NODE_SCOPED;
+    }
+}
+
+/* true when a uid that the rules of a folder above leave out sees a stock folder at node: a placeholder would take it away */
+static bool nm_left_out_sees(struct nm_node *node)
+{
+    struct nm_rule_array *own = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
+
+    for (int len = node->path_len - 1; len > 1; len--) {
+        struct nm_node *above = node->path[len] == '/' ? nm_find_node(node->path, len, nm_name_hash(node->path, len)) : NULL;
+        struct nm_rule_array *rules = above ? rcu_dereference_protected(above->rules, lockdep_is_held(&nm_mutex)) : NULL;
+        struct path there;
+        bool stock;
+
+        if (!rules || (above->flags & NM_NODE_YIELDS)) continue;
+        if (rules->uid_count != rules->count) return false;
+        RCU_INIT_POINTER(node->rules, NULL);
+        WRITE_ONCE(nm_ask_task, current);
+        WRITE_ONCE(nm_ask_node, above);
+        stock = !kern_path(node->path, LOOKUP_FOLLOW, &there);
+        WRITE_ONCE(nm_ask_node, NULL);
+        WRITE_ONCE(nm_ask_task, NULL);
+        rcu_assign_pointer(node->rules, own);
+        if (!stock) continue;
+        stock = !nm_inode_is_virtual(d_backing_inode(there.dentry));
+        path_put(&there);
+        if (stock) return true;
+    }
+    return false;
+}
+
+/* a folder that is hidden for some uids and has no other rule: the others see the stock one */
+static bool nm_only_hidden(struct nm_rule_array *rules)
+{
+    for (int i = 0; i < rules->count; i++) if (!(rules->rules[i].flags & NM_FLAG_WHITEOUT)) return false;
+    return rules->uid_count == rules->count;
+}
+
 static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid)
 {
     struct nm_node *anc, *child = target, *parent;
@@ -3129,6 +3258,16 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
             struct nm_rule_array *prules = rcu_dereference_protected(parent->rules, lockdep_is_held(&nm_mutex));
             if (!prules) {
                 if (!parent->pinned_path.dentry) { err = -ENOENT; break; }
+                if (IS_DEADDIR(d_backing_inode(parent->pinned_path.dentry))) {
+                    struct path again;
+                    if (!nm_open_native_dir(parent->path, &again)) {
+                        if (!nm_hijack_dir_ops(parent, &again)) {
+                            swap(parent->pinned_path, again);
+                            nm_drop_child_dentries(parent, parent->pinned_path.dentry);
+                        }
+                        path_put(&again);
+                    }
+                }
                 nm_prepare_native_file(child, parent, &parent->pinned_path, name);
                 if (!(err = nm_hijack_dir_ops(parent, &parent->pinned_path)) &&
                     !(err = nm_inject_child_locked(parent, child, name, name_len)))
@@ -3142,20 +3281,47 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
 
             for (int i = 0; !parent_is_dir && i < prules->count; i++)
                 if (prules->rules[i].flags & NM_FLAG_IS_DIR) parent_is_dir = true;
+            if (!parent_is_dir && (!rule || (rule->flags & NM_FLAG_IS_DIR)) && nm_only_hidden(prules)) {
+                nm_resolve_anchor_locked(parent, true);
+                parent_is_dir = !!(parent->flags & NM_NODE_HAS_ANCHOR);
+                /* a new folder, or one that is not in the replaced folder above */
+                if (!parent_is_dir && !nm_new_folder_has(parent) && !nm_left_out_sees(parent) && !nm_cover_uids_locked(parent, prules)) {
+                    parent->flags |= NM_NODE_SCOPED;
+                    prules = rcu_dereference_protected(parent->rules, lockdep_is_held(&nm_mutex));
+                    rule = nm_select_rule(parent, uid);
+                    parent_is_dir = true;
+                }
+            }
             if ((rule && !(rule->flags & NM_FLAG_IS_DIR)) || !parent_is_dir) { err = -ENOTDIR; break; }
 
-            have_anchor = (parent->flags & NM_NODE_HAS_ANCHOR) && !nm_open_native_dir(parent->path, &anchor);
-            if (have_anchor)
+            bool left_out = false;
+            int there = (parent->flags & NM_NODE_HAS_ANCHOR) ? nm_open_native_dir(parent->path, &anchor) : -ENOENT;
+            if (there == -ENOTDIR && prules->uid_count == prules->count && !(there = nm_open_stock_dir(parent, &anchor))) {
+                left_out = nm_is_native_fs_supported(anchor.dentry->d_sb);
+                if (!left_out) { path_put(&anchor); there = -ENOTDIR; }
+            }
+            have_anchor = !there;
+            if (have_anchor) {
+                char saved = target->path[len];
+                target->path[len] = '\0';
                 nm_prepare_native_file(child, parent, &anchor, name);
-            if (have_anchor && (err = nm_hijack_dir_ops(parent, &anchor))) {
-                path_put(&anchor);
-                break;
+                target->path[len] = saved;
+                err = nm_hijack_dir_ops(parent, &anchor);
+                if (err == -EBUSY && left_out) { path_put(&anchor); have_anchor = left_out = false; err = 0; }
+                else if (err) { path_put(&anchor); break; }
+                if (left_out && (child->flags & NM_NODE_STOCK_EXISTS)) child->flags |= NM_NODE_YIELDS;
             }
 
             nm_set_node_dates(parent, &real);
-            if (!(err = nm_inject_child_locked(parent, child, name, name_len)) && have_anchor)
-                nm_drop_child_dentry(anchor.dentry, name, name_len);
-            if (have_anchor) path_put(&anchor);
+            if (!(err = nm_inject_child_locked(parent, child, name, name_len)) && have_anchor) {
+                if (left_out && child != target && nm_mounted_on(anchor.dentry, name, name_len)) child->flags |= NM_NODE_YIELDS;
+                else nm_drop_child_dentry(anchor.dentry, name, name_len);
+            }
+            if (!err && have_anchor && !nm_is_pseudo_fs(anchor.dentry->d_sb) && anchor.dentry != anchor.mnt->mnt_root && !path_equal(&parent->pinned_path, &anchor)) {
+                if (parent->pinned_path.dentry) nm_drop_child_dentries(parent, anchor.dentry);
+                swap(parent->pinned_path, anchor);
+                if (anchor.dentry) path_put(&anchor);
+            } else if (have_anchor) path_put(&anchor);
             break;
         }
 
@@ -3337,6 +3503,42 @@ static bool nm_shows_files(struct nm_node *node)
     return false;
 }
 
+/* node came into a folder that yields to its stock one for who is left out of the rule above: the stock folders on the way to node are hooked
+ * too, as far as they exist. Without memory only node is not seen there */
+static void nm_follow_stock_locked(struct nm_node *node)
+{
+    struct nm_node *n = NULL, *up;
+
+    for (up = node->parent; up; up = up->parent) if (up->flags & NM_NODE_YIELDS) n = up;
+    while (n && n != node && rcu_dereference_protected(n->rules, lockdep_is_held(&nm_mutex)) == &nm_virtual_parent_rules && n->parent->pinned_path.dentry) {
+        struct path stock;
+        struct inode *inode;
+        int err;
+
+        WRITE_ONCE(nm_ask_task, current);
+        WRITE_ONCE(nm_ask_node, n);
+        err = vfs_path_lookup(n->parent->pinned_path.dentry, n->parent->pinned_path.mnt, nm_node_name(n), 0, &stock);
+        WRITE_ONCE(nm_ask_node, NULL);
+        WRITE_ONCE(nm_ask_task, NULL);
+        if (err) return;
+        inode = d_backing_inode(stock.dentry);
+        if (!S_ISDIR(inode->i_mode) || nm_inode_is_virtual(inode) || stock.dentry->d_parent != n->parent->pinned_path.dentry || nm_hijack_dir_ops(n, &stock)) {
+            path_put(&stock);
+            /* a mount, a link or a file: who is left out sees that, without node */
+            n->flags |= NM_NODE_YIELDS;
+            if (!nm_mounted_on(n->parent->pinned_path.dentry, nm_node_name(n), n->name_len)) nm_drop_child_dentry(n->parent->pinned_path.dentry, nm_node_name(n), n->name_len);
+            return;
+        }
+        nm_put_pinned_path_locked(n);
+        n->pinned_path = stock;
+        n->flags |= NM_NODE_YIELDS;
+        nm_drop_child_dentries(n, stock.dentry);
+        nm_drop_child_dentry(n->parent->pinned_path.dentry, nm_node_name(n), n->name_len);
+        for (up = node; up->parent != n; up = up->parent) {}
+        n = up;
+    }
+}
+
 /* true when node has a rule for everybody that is a folder in the place of the stock one, rules for single uids beside it or not */
 static bool nm_covers_all(struct nm_node *node)
 {
@@ -3397,11 +3599,16 @@ again:
         if (nm_new_folder_has(node)) continue;
         if (rules) {
             if (nm_cover_uids_locked(node, rules)) continue;
+            node->flags |= NM_NODE_SCOPED;
             goto again;
         }
         rcu_assign_pointer(node->rules, &nm_virtual_parent_rules);
         /* this put nodes into the table */
-        if (!nm_generate_virtual_topology(node, 0)) goto again;
+        if (!nm_generate_virtual_topology(node, 0)) {
+            node->flags |= NM_NODE_SCOPED;
+            nm_scope_above_locked(node, false);
+            goto again;
+        }
         RCU_INIT_POINTER(node->rules, NULL);
     }
 }
@@ -3453,7 +3660,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
     }
 
     if (fresh && (new_rule.flags & NM_FLAG_IS_DIR))
-        nm_resolve_anchor_locked(node);
+        nm_resolve_anchor_locked(node, false);
 
     if (new_rule.flags & NM_FLAG_OPAQUE)
         node->flags |= NM_NODE_HAS_OPAQUE;
@@ -3515,6 +3722,7 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
 
     if (!attach_parent || !node->parent || rcu_dereference_protected(node->parent->rules, lockdep_is_held(&nm_mutex)) != &nm_virtual_parent_rules)
         nm_invalidate_cached_child(node->path, node->path_len);
+    if (uid || uid_end || !(new_rule.flags & NM_FLAG_WHITEOUT)) nm_scope_above_locked(node, !uid && !uid_end);
     if (nm_covers_all(node)) nm_cover_locked(node);
     if (!(new_rule.flags & NM_FLAG_WHITEOUT)) {
         /* the first file in a stock folder that stood alone because it had hidden names only, or rules for single uids only */
@@ -3527,12 +3735,13 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         for (int len = top ? top->path_len - 1 : 0; len > 1; len--) {
             struct nm_node *above = top->path[len] == '/' ? nm_find_node(top->path, len, nm_name_hash(top->path, len)) : NULL;
             if (!above || !nm_covers_all(above)) continue;
-            /* a stock folder behind a link does not lie in the replaced one; a file for single uids is nothing the others see */
+            /* a stock folder behind a link does not lie in the replaced one; who sees nothing below does not see the folder */
             if (!rules) nm_cover_locked(above);
-            else if (!uid && !uid_end && (!(top->flags & NM_NODE_HAS_ANCHOR) || nm_lies_below(top, above)) && !nm_new_folder_has(top)) nm_cover_uids_locked(top, rules);
+            else if ((!(top->flags & NM_NODE_HAS_ANCHOR) || nm_lies_below(top, above)) && !nm_new_folder_has(top) && !nm_cover_uids_locked(top, rules)) top->flags |= NM_NODE_SCOPED;
             break;
         }
     }
+    nm_follow_stock_locked(node);
     return 0;
 
 out_node: if (fresh) kfree(node);
@@ -3598,9 +3807,9 @@ static int nm_uncover_uids_locked(struct nm_node *node, struct nm_rule_array *ol
 
 /* a rule for path went that covered what lies below: folders that only have rules below them get their stock folder back.
  * The nodes there need not hang on the one of path: a stock folder lies between them */
-static void nm_uncover_locked(const char *path, u16 len)
+static void nm_uncover_locked(const char *path, u16 len, bool attached)
 {
-    struct nm_node *node;
+    struct nm_node *node, *up;
     struct nm_rule_array *rules;
     struct hlist_node *tmp;
     int bkt;
@@ -3610,6 +3819,9 @@ again:
         if (node->path_len <= len || memcmp(node->path, path, len) || (node->path[len] != '/' && len > 1)) continue;
         rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
         if (!rules || !(rules->rules[0].flags & NM_FLAG_VIRTUAL_DIR) || rules->uid_count != rules->count - 1 || !rcu_access_pointer(node->children)) continue;
+        /* rules for single uids that stay at path need what hangs on it */
+        for (up = attached ? NULL : node->parent; up && up->path_len > len; up = up->parent) {}
+        if (up && up->path_len == len && rcu_access_pointer(up->rules)) continue;
         /* one below it can be looked up now; this took nodes out of the table */
         if (!(rules->uid_count ? nm_uncover_uids_locked(node, rules) : nm_revert_to_anchor_locked(node, rules, false))) goto again;
     }
@@ -3646,6 +3858,8 @@ static int nm_del_one_rule_locked(const char *path, u16 len, unsigned int uid, u
         if (old->rules[pos].flags & NM_FLAG_VIRTUAL_DIR) return 0;
         if (old->count == 1) {
             err = nm_revert_to_anchor_locked(node, old, dir_locked);
+            /* what lies below may have a placeholder because this folder was covered for uid 0 */
+            if (!err) *covered = true;
             if (!err || ((node->flags & NM_NODE_HAS_ANCHOR) && err != -ENOENT && err != -ENOTDIR)) return err;
             /* no stock folder there now, one above covers it: only the children need this one, until that one goes */
             if (old->uid_count && (node->flags & NM_NODE_HAS_ANCHOR)) {
@@ -3657,9 +3871,17 @@ static int nm_del_one_rule_locked(const char *path, u16 len, unsigned int uid, u
         }
         if (!old->uid_count) {
             nm_publish_rules_locked(node, &nm_virtual_parent_rules, old);
+            /* who is left out above would see the stock folder without the rules below it */
+            if (!nm_left_out_sees(node)) node->flags |= NM_NODE_SCOPED;
             return 0;
         }
-        stub_virtual = !pos || old->uid_count == old->count;
+        /* no stand-in when a rule for everybody stays or the stock folder is hooked: the uid sees that */
+        stub_virtual = old->uid_count != old->count ? !pos : old->count == 1 || !nm_stock_hooked(node, dir_locked);
+        if (!stub_virtual && old->uid_count == old->count) {
+            stub_virtual = true;
+            node->flags |= NM_NODE_YIELDS;
+        }
+        if (stub_virtual) node->flags |= NM_NODE_SCOPED;
     }
     if (pos && old->count == 2 && !stub_virtual && old->uid_count == 1 && (old->rules[0].flags & NM_FLAG_VIRTUAL_DIR)) {
         if (!rcu_access_pointer(node->children)) return nm_unlink_branch_locked(node, false);
@@ -3698,7 +3920,7 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
 
     while (len > 1 && path[len - 1] == '/') len--;
     err = nm_del_one_rule_locked(path, len, uid, uid_end, deny_start, deny_end, false, &covered);
-    if (!err && covered) nm_uncover_locked(path, len);
+    if (!err && covered) nm_uncover_locked(path, len, !uid_end);
     return err;
 }
 
