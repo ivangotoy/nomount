@@ -2783,7 +2783,7 @@ static int nm_unlink_branch_locked(struct nm_node *node, bool keep_anchor)
 static void nm_drop_child_dentry(struct dentry *dir, const char *name, size_t len)
 {
     struct dentry *d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(name, len));
-    if (d) { d_drop(d); dput(d); }
+    if (d) { d_drop(d); nm_name_dropped(d); dput(d); }
 }
 
 /* the names below node that its stock folder has cached from before their rules */
@@ -3480,14 +3480,22 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         nm_invalidate_cached_child(node->path, node->path_len);
     if (nm_covers_all(node)) nm_cover_locked(node);
     if (!(new_rule.flags & NM_FLAG_WHITEOUT)) {
-        /* the first file in a stock folder that stood alone because it had hidden names only */
-        struct nm_node *top = node;
-        while (top->parent) top = top->parent;
-        if (top != node && !rcu_access_pointer(top->rules))
-            for (int len = top->path_len - 1; len > 1; len--) {
-                struct nm_node *above = top->path[len] == '/' ? nm_find_node(top->path, len, nm_name_hash(top->path, len)) : NULL;
-                if (above && nm_covers_all(above)) { nm_cover_locked(above); break; }
-            }
+        /* the first file in a stock folder that stood alone because it had hidden names only, or rules for single uids only */
+        struct nm_rule_array *rules = NULL;
+        struct nm_node *top = node->parent;
+        for (; top; top = top->parent) {
+            rules = rcu_dereference_protected(top->rules, lockdep_is_held(&nm_mutex));
+            if (rules ? rules->uid_count == rules->count && (top->flags & NM_NODE_HAS_ANCHOR) : !top->parent) break;
+        }
+        for (int len = top ? top->path_len - 1 : 0; len > 1; len--) {
+            struct nm_node *above = top->path[len] == '/' ? nm_find_node(top->path, len, nm_name_hash(top->path, len)) : NULL;
+            struct path there;
+            if (!above || !nm_covers_all(above)) continue;
+            if (!rules) nm_cover_locked(above);
+            else if (kern_path(top->path, LOOKUP_FOLLOW, &there)) nm_cover_uids_locked(top, rules);
+            else path_put(&there);
+            break;
+        }
     }
     return 0;
 

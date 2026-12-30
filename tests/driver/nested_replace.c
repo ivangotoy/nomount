@@ -540,3 +540,65 @@ CASE(uid_rule_covered_file, "a file for one uid is deleted while the folder abov
 CASE(uid_rule_covered_hidden, "the same with a hidden name below") { uid_rule_covered(false, true); }
 CASE(uid_rule_covered_dir, "the same with a folder for the uid") { uid_rule_covered(true, false); }
 CASE(uid_rule_covered_dir_hidden, "the same with a folder for the uid and a hidden name below") { uid_rule_covered(true, true); }
+
+/* a file comes below the folder of a rule for one uid while a folder above it is replaced: the others see the file */
+static void uid_folder_covered(bool was_loaded)
+{
+    const char *arm = "/system/app/Foo/lib/arm64", *file = "/system/app/Foo/lib/arm64/m.so";
+
+    boot();
+    make_file("/system/app/Foo/lib/stock.so", "stock"); make_file("/system/app/Foo/lib/arm64/deep.so", "deep");
+    make_dir("/data/adb/modules/r/Foo", 0755); make_dir("/data/adb/modules/a/arm64", 0755); make_file("/data/adb/modules/m/m.so", "file of m");
+    make_file("/data/local/tmp/dir/u.so", "file of u");
+    must(rule_for(arm, "/data/local/tmp/dir", REPLACE, ONLY(10123)));
+    if (was_loaded) {
+        must(rule_replace("/system/app/Foo", "/data/adb/modules/r/Foo")); must(rule_replace(arm, "/data/adb/modules/a/arm64"));
+        must(rule(text("%s/a.so", arm), "/data/adb/modules/m/m.so"));
+        must(rule_del("/system/app/Foo")); must(rule_del(arm)); must(rule_del(text("%s/a.so", arm)));
+    }
+    must(rule_replace("/system/app/Foo", "/data/adb/modules/r/Foo"));
+    must(rule(file, "/data/adb/modules/m/m.so"));
+    expect_str("another app, the file", cat(10001, file), "file of m");
+    expect_str("another app, its folder", ls(10001, arm), "m.so");
+    expect_str("the uid, its own folder", ls(10123, arm), "m.so");
+    drop_caches();
+    expect_str("another app, the file, after memory pressure", cat(10001, file), "file of m");
+    expect_ok("the rule for the uid is deleted", rule_del_for(arm, ONLY(10123)));
+    expect_str("another app, the file, without the rule for the uid", cat(10001, file), "file of m");
+    must(rule_del("/system/app/Foo"));
+    expect_str("the stock folder with the file", ls(10001, arm), "deep.so m.so");
+    must(rule_del(file));
+    expect_str("no rule is left", rules(), "");
+}
+CASE(uid_folder_covered, "a folder for one uid, the folder above is replaced, then a file comes below") { uid_folder_covered(false); }
+CASE(uid_folder_covered_again, "the same after a module that replaced the folder too was loaded and unloaded") { uid_folder_covered(true); }
+
+/* an app that sees the stock files has one open whose name has a rule: its path stays when the folder above is given back */
+static void open_stock_file(bool as_file)
+{
+    const char *lib = "/system/app/Foo/lib", *so = "/system/app/Foo/lib/arm64/s.so";
+    struct task_struct *old;
+    struct file *f;
+
+    boot();
+    make_file(so, "stock"); make_file("/data/adb/modules/m/s.so", "file of m"); make_file("/data/adb/modules/b/Foo", "a file");
+    make_dir("/data/adb/modules/r/Foo", 0755);
+    must(uid_exclude(10256));
+    must(rule(so, "/data/adb/modules/m/s.so"));
+    if (as_file) must(rule_replace(lib, "/data/adb/modules/r/Foo"));
+    must(as_file ? rule("/system/app/Foo", "/data/adb/modules/b/Foo") : rule_replace("/system/app/Foo", "/data/adb/modules/r/Foo"));
+    if (as_file) must(rule_del(lib));
+    old = as(10256);
+    f = sys_open(so, O_RDONLY, 0);
+    current = old;
+    if (IS_ERR(f)) case_error("open: %s", error_name(PTR_ERR(f)));
+    must(rule_del("/system/app/Foo"));
+    expect_str("the path of the open stock file", file_path(f), so);
+    expect_str("another app, the file of the module", cat(10001, so), "file of m");
+    expect_str("the path of the open stock file, after another app was there", file_path(f), so);
+    sys_close(f);
+    must(rule_del(so));
+    expect_str("the stock file", cat(10001, so), "stock");
+}
+CASE(open_stock_replace, "a stock file is open while the replaced folder above it is given back") { open_stock_file(false); }
+CASE(open_stock_file, "the same with a file in the place of the folder, after a folder between them was given back") { open_stock_file(true); }
