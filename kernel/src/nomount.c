@@ -529,7 +529,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 
     if (unlikely(renamed && match_rule)) {
         if (flags & LOOKUP_RCU) return -ECHILD;
-        struct dentry *now = nm_lookup_backing(bound->r_path.dentry, rule_dir, name->name, name->len, inode->i_mode);
+        struct dentry *now = nm_lookup_backing(bound->r_path.dentry, rule_dir, nm_node_name(bound->node), bound->node->name_len, inode->i_mode);
         dput(rule_dir);
         if (!IS_ERR(now)) {
             match_rule = now == bound->r_path.dentry;
@@ -880,6 +880,13 @@ emit_virtual:
 }
 
 /*** i_op / s_op / f_op Hijacking Hooks ***/
+/* an entry of the filesystem itself, for a name with a rule: without memory for its table the next one looks it up */
+static void nm_take_dentry(struct inode *dir, struct dentry *d)
+{
+    nm_hijack_dentry_ops(dir, d, false);
+    if (unlikely(!nm_is_our_dops(nm_get_nm_iop(smp_load_acquire(&dir->i_op)), READ_ONCE(d->d_op)))) d_drop(d);
+}
+
 static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 {
     const struct inode_operations *orig_iop;
@@ -909,14 +916,14 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
     if (likely(orig_iop && orig_iop->lookup)) {
         target = (res = orig_iop->lookup(dir, dentry, flags)) ? res : dentry;
         if (likely(!IS_ERR(target)) && has_node && !sb_pseudo)
-            nm_hijack_dentry_ops(dir, target, false);
+            nm_take_dentry(dir, target);
         return res;
     }
     return ERR_PTR(-EOPNOTSUPP);
 }
 
 /* FUSE looks a name up itself when it is opened: a path with a rule goes through the lookup above, as on other filesystems */
-static int nm_hijacked_atomic_open(struct inode *dir, struct dentry *dentry, struct file *file, unsigned int open_flag, umode_t mode)
+static int nm_hijacked_atomic_open(struct inode *dir, struct dentry *dentry, struct file *file, unsigned int open_flag, umode_t mode OPENED_ARG)
 {
     const struct inode_operations *orig_iop;
     struct nm_dir_ops *nm_iop;
@@ -943,14 +950,15 @@ static int nm_hijacked_atomic_open(struct inode *dir, struct dentry *dentry, str
 #else
             file->f_path.dentry = res;
 #endif
-            return 0;
+            return NM_NO_OPEN;
         }
     }
-    return orig_iop->atomic_open(dir, dentry, file, open_flag, mode);
+    return orig_iop->atomic_open(dir, dentry, file, open_flag, mode OPENED_VAL);
 }
 
-/* FUSE puts the names it lists into the cache itself, past the lookup above: those with a rule need its check too */
-static void nm_check_listed(struct dentry *dir)
+/* FUSE puts the names it lists into the cache itself, past the lookup above: those with a rule need its check too. It also
+ * drops the entries of the driver, which are not its own: before the listing they are dropped here, with their path kept */
+static void nm_check_listed(struct dentry *dir, bool before)
 {
     struct nm_child_array *children, *seen = NULL;
     struct nm_node *node, *child;
@@ -973,9 +981,13 @@ static void nm_check_listed(struct dentry *dir)
         if (!child) continue;
 
         if ((d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(nm_node_name(child), child->name_len)))) {
-            nm_hijack_dentry_ops(d_inode(dir), d, false);
-            /* no memory for the table: the next one looks it up */
-            if (unlikely(!nm_is_our_dops(nm_get_nm_iop(smp_load_acquire(&d_inode(dir)->i_op)), READ_ONCE(d->d_op)))) d_drop(d);
+            if (before) {
+                if (d_really_is_positive(d) && !d_is_dir(d) && nm_inode_is_virtual(d_inode(d))) nm_drop_dentry(d, 0);
+                dput(d);
+                nm_node_put(child);
+                continue;
+            }
+            nm_take_dentry(d_inode(dir), d);
             dput(d);
         }
         nm_node_put(child);
@@ -1020,8 +1032,10 @@ static int nm_iterate_stock_dir(struct file *file, struct dir_context *ctx)
 
 static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
 {
-    int res = nm_iterate_stock_dir(file, ctx);
-    nm_check_listed(file->f_path.dentry);
+    int res;
+    nm_check_listed(file->f_path.dentry, true);
+    res = nm_iterate_stock_dir(file, ctx);
+    nm_check_listed(file->f_path.dentry, false);
     return res;
 }
 
@@ -1861,10 +1875,18 @@ static int nm_d_revalidate_wrapper(struct dentry *dentry, unsigned int flags) {
 /* after the shutdown release a virtual dentry goes with its last user: a cached one keeps the backing mount busy */
 static int nm_d_delete(const struct dentry *dentry) { return READ_ONCE(nm_shutdown_released); }
 
+/* what the filesystem made for the entry (its d_init) is freed by the table that made it: FUSE of Android has such memory */
+static void nm_d_release(struct dentry *dentry)
+{
+    const struct dentry_operations *orig = dentry->d_sb->__s_d_op;
+    if (orig && orig->d_release) orig->d_release(dentry);
+}
+
 static const struct dentry_operations nm_dops = {
     .d_revalidate = nm_d_revalidate_fn,
     .d_weak_revalidate = nm_d_revalidate_wrapper,
     .d_delete = nm_d_delete,
+    .d_release = nm_d_release,
 };
 
 static bool nm_prepend(char *buf, char **at, const char *s, size_t len)
@@ -1918,6 +1940,7 @@ static const struct dentry_operations nm_dropped_dops = {
     .d_revalidate = nm_d_revalidate_fn,
     .d_weak_revalidate = nm_d_revalidate_wrapper,
     .d_delete = nm_d_delete,
+    .d_release = nm_d_release,
     .d_dname = nm_dname,
 };
 
@@ -2339,7 +2362,9 @@ static void nm_clear_dops_sb(struct super_block *sb)
                     if (!orig->d_revalidate)
                         dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
                 } else {
-                    dentry->d_op = NULL;
+                    /* no operation is called but the one that frees the filesystem's memory for it */
+                    orig = sb->__s_d_op;
+                    dentry->d_op = orig && orig->d_release && !orig->d_iput ? orig : NULL;
                     dentry->d_flags &= ~(DCACHE_OP_REVALIDATE | DCACHE_OP_WEAK_REVALIDATE |
                                          DCACHE_OPS | DCACHE_DONTCACHE);
                 }

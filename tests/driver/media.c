@@ -126,3 +126,61 @@ CASE(folded_not, "beside it a folder that is not case-insensitive: every spellin
     expect_str("the other file", cat(0, "/data/media/x/A"), "big");
     expect_str("the list", ls(0, "/data/media/x"), "A");
 }
+CASE(folded_saved, "a case-insensitive folder: the real file is saved with a backup: every spelling shows the new one")
+{
+    boot();
+    mount_fs(FS_F2FS, "/data/media", CASEFOLD);
+    make_casefold("/data/media/0");
+    make_file("/data/media/0/hosts", "stock"); make_file("/data/m/hosts", "old");
+    must(rule("/data/media/0/hosts", "/data/m/hosts"));
+    expect_str("before", cat(0, "/data/media/0/HOSTS"), "old");
+    must(sys_rename("/data/m/hosts", "/data/m/hosts~"));
+    make_file("/data/m/hosts", "new");
+    for (int i = 0; i < 2; i++) {
+        expect_str("another spelling", cat(0, "/data/media/0/HOSTS"), "new");
+        expect_str("its own", cat(0, "/data/media/0/hosts"), "new");
+    }
+}
+static void open_while_listed(bool plain)
+{
+    storage();
+    fuse_plain_readdir = plain;
+    struct task_struct *old = as(10001);
+    struct file *f = sys_open("/sdcard/hosts", O_RDONLY, 0);
+    current = old;
+    if (IS_ERR(f)) { must(PTR_ERR(f)); return; }
+    for (int i = 0; i < 2; i++) {
+        ls(i ? 10256 : 10002, "/sdcard");
+        expect_str("the open file", file_path(f), "/sdcard/hosts");
+        expect_str("opened again", cat(10001, "/sdcard/hosts"), "module");
+    }
+    sys_close(f);
+}
+CASE(fuse_list_open, "FUSE: an app has the redirected file open, another one lists the folder: its path stays without \"(deleted)\"") { open_while_listed(false); }
+CASE(fuse_list_open_plain, "the same with a listing that gives names only") { open_while_listed(true); }
+CASE(fuse_entry_memory, "FUSE: entries of redirected, new and hidden files come and go: what FUSE keeps for each is freed")
+{
+    storage();
+    make_file("/data/m/new", "new");
+    must(rule("/sdcard/added", "/data/m/new")); must(rule_hide("/sdcard/gone"));
+    for (int i = 0; i < 3; i++) {
+        ls(10001, "/sdcard");
+        expect_str("redirected", cat(10001, "/sdcard/hosts"), "module");
+        expect_str("new", cat(10001, "/sdcard/added"), "new");
+        expect_str("hidden", cat(10001, "/sdcard/gone"), "ENOENT");
+        expect_str("the excluded app", cat(10256, "/sdcard/hosts"), "stock hosts");
+    }
+    must(rule_del("/sdcard/added")); must(rule_del("/sdcard/hosts"));
+    expect_str("no rule", cat(10001, "/sdcard/hosts"), "stock hosts");
+    drop_caches();
+}
+static void open_without_memory(int at)
+{
+    storage();
+    fail_alloc_at = at;
+    cat(10256, "/sdcard/hosts");
+    fail_alloc_at = 0;
+    expect_str("another app", cat(10001, "/sdcard/hosts"), "module");
+}
+CASE(fuse_open_no_memory, "FUSE: an excluded app opens the path first and there is no memory for the driver: the others still get the module's file") { open_without_memory(1); }
+CASE(fuse_open_no_memory_later, "FUSE: the same when a later allocation fails") { open_without_memory(2); }
