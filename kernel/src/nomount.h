@@ -238,6 +238,7 @@ static void nm_unhook_superblock_locked(struct nm_sop *nm_sop);
 static void nm_node_put(struct nm_node *node);
 static void nm_retire_array_locked(struct nm_rule_array *arr);
 static void nm_shutdown_release(void);
+static int nm_del_one_rule_locked(const char *path, u16 len, unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end, bool dir_locked, bool *covered);
 static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end);
 static void nm_clear_state(int clear_flags);
 

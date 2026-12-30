@@ -496,6 +496,63 @@ if [ "$(grep '^uid' "$L")" = "$(printf 'uid add 10123 99999999999 10456\nuid add
     ok "service.sh: one uid nm refuses does not drop the other saved exclusions"
 else bad "service.sh with a uid nm refuses"; cat "$W/script.out" "$L"; fi
 
+# an app that is installed again has another uid: service.sh takes the one Android has for the package now
+# (packages.list: name, uid without the user) and saves it, so the page shows and removes the right one
+ex_run() { # packages, saved list, uid calls, saved list after it
+    reset_state; printf '%s' "$2" > "$D/.exclusion_list.json"
+    if [ -n "$1" ]; then printf "$1" > "$W/packages.list"; else rm -f "$W/packages.list"; fi
+    PACKAGES_LIST="$W/packages.list" $ex_sh "$M/service.sh" > "$W/script.out" 2>&1
+    ex_uid=$(grep '^uid' "$L"); ex_list=$(cat "$D/.exclusion_list.json"); ex_rest=$(find "$D" -name '.exclusion_list.json?*')
+    [ "$ex_uid" = "$(printf "$3")" ] && [ "$ex_list" = "$4" ] && [ -z "$ex_rest" ] ||
+        ex_bad="$ex_bad [$at: sent '$ex_uid', saved '$ex_list' $ex_rest]"
+}
+ex_end() { if [ -z "$ex_bad" ]; then ok "$1"; else bad "$1:$ex_bad"; fi; ex_bad=; }
+ex_bad=
+# the phone runs it in the BusyBox of the root manager, awk and all: there as well when this machine has one
+for ex_sh in sh "env ASH_STANDALONE=1 busybox ash"; do
+[ "$ex_sh" = sh ] || have busybox || { skp "service.sh: new uids in BusyBox (busybox missing)"; continue; }
+ex_in=; [ "$ex_sh" = sh ] || ex_in=' (BusyBox)'
+ex_pk='p.bank 10301 0 /data/user/0/p.bank default 3003 0 1 1 @null\np.game 10234 0 /data/user/0/p.game default none 0 1 1 @null\n'
+at='one app'; ex_run "$ex_pk" '[{"uid":"10234","label":"Bank","pkg":"p.bank"}]' 'uid del 10234\nuid add 10301' '[{"uid":"10301","label":"Bank","pkg":"p.bank"}]'
+at='second user'; ex_run "$ex_pk" '[{"uid":"1010234","label":"Bank","pkg":"p.bank"}]' 'uid del 1010234\nuid add 1010301' '[{"uid":"1010301","label":"Bank","pkg":"p.bank"}]'
+at='the new owner of the old uid is excluded too'; ex_run "$ex_pk" '[{"uid":"10234","label":"Bank","pkg":"p.bank"},{"uid":"10234","label":"Game","pkg":"p.game"}]' \
+    'uid add 10301 10234' '[{"uid":"10301","label":"Bank","pkg":"p.bank"},{"uid":"10234","label":"Game","pkg":"p.game"}]'
+at='excluded again by hand meanwhile'; ex_run "$ex_pk" '[{"uid":"10234","label":"Bank","pkg":"p.bank"},{"uid":"10301","label":"Bank","pkg":"p.bank"}]' \
+    'uid del 10234\nuid add 10301' '[{"uid":"10301","label":"Bank","pkg":"p.bank"},{"uid":"10301","label":"Bank","pkg":"p.bank"}]'
+ex_end "service.sh: an excluded app that was installed again is excluded under its new uid, and saved with it$ex_in"
+ex_l='[{"uid":"10234","label":"a \"uid\":\"5\"},{\"uid\":\"6\" & \\ \u0001 b","pkg":"p.bank"},{"uid":"10400","label":"Бг","pkg":"p.x"}]'
+at='label'; ex_run "$ex_pk" "$ex_l" 'uid del 10234\nuid add 10301 10400' "$(printf '%s' "$ex_l" | sed 's/10234/10301/')"
+for ex_n in '},{' 'x\"},{' '\"},{\"uid\":\"7\",\"label\":\"' '\\'; do
+    ex_l='[{"uid":"10234","label":"'$ex_n'","pkg":"p.bank"},{"uid":"10234","label":"'$ex_n'","pkg":"p.bank"},{"uid":"10400","label":"x","pkg":"p.x"}]'
+    at="label $ex_n"; ex_run "$ex_pk" "$ex_l" 'uid del 10234\nuid add 10301 10400' "$(printf '%s' "$ex_l" | sed 's/10234/10301/g')"
+done
+ex_end "service.sh: a new uid leaves the names in the saved list as they are$ex_in"
+ex_l='[{"uid":"10234","label":"Bank","pkg":"p.bank"}]'
+at='no packages.list'; ex_run '' "$ex_l" 'uid add 10234' "$ex_l"
+at='app not installed'; ex_run 'p.bank2 10301 0 /d\nxp.bank 10302 0 /d\n' "$ex_l" 'uid add 10234' "$ex_l"
+at='same uid'; ex_run 'p.bank 10234 0 /d\n' "$ex_l" 'uid add 10234' "$ex_l"
+at='no uid in the line'; ex_run 'p.bank\np.bank x 0\n' "$ex_l" 'uid add 10234' "$ex_l"
+at='typed by hand'; ex_l='[{"uid":"10234","label":"UID: 10234","pkg":"System/Manual"}]'; ex_run "$ex_pk" "$ex_l" 'uid add 10234' "$ex_l"
+at='another shape'; ex_l='[ {"pkg": "p.bank", "uid":"10234"} ]'; ex_run "$ex_pk" "$ex_l" 'uid add 10234' "$ex_l"
+ex_end "service.sh: a saved exclusion stays as it is when Android names no other uid for the app$ex_in"
+done
+# a power cut after the rename must not leave the new list empty: its text is on the disk before
+reset_state; printf '%s' '[{"uid":"10234","label":"Bank","pkg":"p.bank"}]' > "$D/.exclusion_list.json"; printf "$ex_pk" > "$W/packages.list"
+printf '#!/bin/sh\necho "sync $(cat "%s"/.exclusion_list.json.tmp* 2>&1)" >> "%s"\n' "$D" "$W/order" > "$S/sync"
+printf '#!/bin/sh\necho mv >> "%s"\nPATH="%s" exec mv "$@"\n' "$W/order" "${PATH#"$S:"}" > "$S/mv"; chmod +x "$S/sync" "$S/mv"; : > "$W/order"
+PACKAGES_LIST="$W/packages.list" run_script service.sh; rm -f "$S/sync" "$S/mv"
+if [ "$(cat "$W/order")" = "$(printf '%s\nmv' 'sync [{"uid":"10301","label":"Bank","pkg":"p.bank"}]')" ]; then ok "service.sh: the list with a new uid is on the disk before it replaces the old one"
+else bad "service.sh writes the list without a sync"; cat "$W/order"; fi
+reset_state; echo keep > "$D/.exclusion_list.json"; : > "$D/.exclusion_list.json.tmp77"; run_script boot-completed.sh
+if [ "$(cat "$D/.exclusion_list.json")" = keep ] && [ ! -e "$D/.exclusion_list.json.tmp77" ]; then ok "boot-completed.sh: clears a new list that service.sh could not finish"
+else bad "boot-completed.sh leaves .exclusion_list.json.tmp77"; ls -A "$D"; fi
+# the list cannot be written: the new uid is sent all the same, the saved list stays whole
+reset_state; printf '%s' '[{"uid":"10234","label":"Bank","pkg":"p.bank"}]' > "$D/.exclusion_list.json"; printf "$ex_pk" > "$W/packages.list"
+printf '#!/bin/sh\nexit 1\n' > "$S/mv"; chmod +x "$S/mv"; PACKAGES_LIST="$W/packages.list" run_script service.sh; rm -f "$S/mv"
+if [ "$(grep '^uid' "$L")" = "$(printf 'uid del 10234\nuid add 10301')" ] && [ "$(ls -A "$D")" = .exclusion_list.json ] &&
+   [ "$(cat "$D/.exclusion_list.json")" = '[{"uid":"10234","label":"Bank","pkg":"p.bank"}]' ]; then ok "service.sh: a new uid is excluded also when it cannot be saved"
+else bad "service.sh with a list that cannot be written"; cat "$W/script.out" "$L"; ls -A "$D"; fi
+
 # file locks (nm --try-lock on fd 9): a free lock is taken, a held one is polled until the timeout
 reset_state
 MODDIR=$M sh -c '. "$MODDIR/common.sh"; _lock_acquire "$NOMOUNT_DATA/.boot.flock" 5' > "$W/script.out" 2>&1; rc=$?
