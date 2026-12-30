@@ -529,7 +529,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 
     if (unlikely(renamed && match_rule)) {
         if (flags & LOOKUP_RCU) return -ECHILD;
-        struct dentry *now = nm_lookup_backing(bound->r_path.dentry, rule_dir, name->name, name->len, inode->i_mode);
+        struct dentry *now = nm_lookup_backing(bound->r_path.dentry, rule_dir, nm_node_name(bound->node), bound->node->name_len, inode->i_mode);
         dput(rule_dir);
         if (!IS_ERR(now)) {
             match_rule = now == bound->r_path.dentry;
@@ -880,6 +880,13 @@ emit_virtual:
 }
 
 /*** i_op / s_op / f_op Hijacking Hooks ***/
+/* an entry of the filesystem itself, for a name with a rule: without memory for its table the next one looks it up */
+static void nm_take_dentry(struct inode *dir, struct dentry *d)
+{
+    nm_hijack_dentry_ops(dir, d, false);
+    if (unlikely(!nm_is_our_dops(nm_get_nm_iop(smp_load_acquire(&dir->i_op)), READ_ONCE(d->d_op)))) d_drop(d);
+}
+
 static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 {
     const struct inode_operations *orig_iop;
@@ -909,14 +916,14 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
     if (likely(orig_iop && orig_iop->lookup)) {
         target = (res = orig_iop->lookup(dir, dentry, flags)) ? res : dentry;
         if (likely(!IS_ERR(target)) && has_node && !sb_pseudo)
-            nm_hijack_dentry_ops(dir, target, false);
+            nm_take_dentry(dir, target);
         return res;
     }
     return ERR_PTR(-EOPNOTSUPP);
 }
 
 /* FUSE looks a name up itself when it is opened: a path with a rule goes through the lookup above, as on other filesystems */
-static int nm_hijacked_atomic_open(struct inode *dir, struct dentry *dentry, struct file *file, unsigned int open_flag, umode_t mode)
+static int nm_hijacked_atomic_open(struct inode *dir, struct dentry *dentry, struct file *file, unsigned int open_flag, umode_t mode OPENED_ARG)
 {
     const struct inode_operations *orig_iop;
     struct nm_dir_ops *nm_iop;
@@ -943,14 +950,15 @@ static int nm_hijacked_atomic_open(struct inode *dir, struct dentry *dentry, str
 #else
             file->f_path.dentry = res;
 #endif
-            return 0;
+            return NM_NO_OPEN;
         }
     }
-    return orig_iop->atomic_open(dir, dentry, file, open_flag, mode);
+    return orig_iop->atomic_open(dir, dentry, file, open_flag, mode OPENED_VAL);
 }
 
-/* FUSE puts the names it lists into the cache itself, past the lookup above: those with a rule need its check too */
-static void nm_check_listed(struct dentry *dir)
+/* FUSE puts the names it lists into the cache itself, past the lookup above: those with a rule need its check too. It also
+ * drops the entries of the driver, which are not its own: before the listing they are dropped here, with their path kept */
+static void nm_check_listed(struct dentry *dir, bool before)
 {
     struct nm_child_array *children, *seen = NULL;
     struct nm_node *node, *child;
@@ -973,9 +981,13 @@ static void nm_check_listed(struct dentry *dir)
         if (!child) continue;
 
         if ((d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(nm_node_name(child), child->name_len)))) {
-            nm_hijack_dentry_ops(d_inode(dir), d, false);
-            /* no memory for the table: the next one looks it up */
-            if (unlikely(!nm_is_our_dops(nm_get_nm_iop(smp_load_acquire(&d_inode(dir)->i_op)), READ_ONCE(d->d_op)))) d_drop(d);
+            if (before) {
+                if (d_really_is_positive(d) && !d_is_dir(d) && nm_inode_is_virtual(d_inode(d))) nm_drop_dentry(d, 0);
+                dput(d);
+                nm_node_put(child);
+                continue;
+            }
+            nm_take_dentry(d_inode(dir), d);
             dput(d);
         }
         nm_node_put(child);
@@ -1020,8 +1032,10 @@ static int nm_iterate_stock_dir(struct file *file, struct dir_context *ctx)
 
 static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
 {
-    int res = nm_iterate_stock_dir(file, ctx);
-    nm_check_listed(file->f_path.dentry);
+    int res;
+    nm_check_listed(file->f_path.dentry, true);
+    res = nm_iterate_stock_dir(file, ctx);
+    nm_check_listed(file->f_path.dentry, false);
     return res;
 }
 
@@ -1861,10 +1875,18 @@ static int nm_d_revalidate_wrapper(struct dentry *dentry, unsigned int flags) {
 /* after the shutdown release a virtual dentry goes with its last user: a cached one keeps the backing mount busy */
 static int nm_d_delete(const struct dentry *dentry) { return READ_ONCE(nm_shutdown_released); }
 
+/* what the filesystem made for the entry (its d_init) is freed by the table that made it: FUSE of Android has such memory */
+static void nm_d_release(struct dentry *dentry)
+{
+    const struct dentry_operations *orig = dentry->d_sb->__s_d_op;
+    if (orig && orig->d_release) orig->d_release(dentry);
+}
+
 static const struct dentry_operations nm_dops = {
     .d_revalidate = nm_d_revalidate_fn,
     .d_weak_revalidate = nm_d_revalidate_wrapper,
     .d_delete = nm_d_delete,
+    .d_release = nm_d_release,
 };
 
 static bool nm_prepend(char *buf, char **at, const char *s, size_t len)
@@ -1918,6 +1940,7 @@ static const struct dentry_operations nm_dropped_dops = {
     .d_revalidate = nm_d_revalidate_fn,
     .d_weak_revalidate = nm_d_revalidate_wrapper,
     .d_delete = nm_d_delete,
+    .d_release = nm_d_release,
     .d_dname = nm_dname,
 };
 
@@ -2339,7 +2362,9 @@ static void nm_clear_dops_sb(struct super_block *sb)
                     if (!orig->d_revalidate)
                         dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
                 } else {
-                    dentry->d_op = NULL;
+                    /* no operation is called but the one that frees the filesystem's memory for it */
+                    orig = sb->__s_d_op;
+                    dentry->d_op = orig && orig->d_release && !orig->d_iput ? orig : NULL;
                     dentry->d_flags &= ~(DCACHE_OP_REVALIDATE | DCACHE_OP_WEAK_REVALIDATE |
                                          DCACHE_OPS | DCACHE_DONTCACHE);
                 }
@@ -2717,9 +2742,11 @@ static void nm_retire_node_locked(struct nm_node *node)
     else schedule_work(&nm_reclaim_work);
 }
 
+static void nm_drop_placeholder_locked(struct nm_node *node);
+
 static int nm_unlink_branch_locked(struct nm_node *node, bool keep_anchor)
 {
-    struct nm_node *top = node, *parent;
+    struct nm_node *top = node, *parent, *above;
     while ((parent = top->parent)) {
         struct nm_child_array *ch = rcu_dereference_protected(parent->children, lockdep_is_held(&nm_mutex));
         struct nm_rule_array *rules = rcu_dereference_protected(parent->rules, lockdep_is_held(&nm_mutex));
@@ -2732,6 +2759,7 @@ static int nm_unlink_branch_locked(struct nm_node *node, bool keep_anchor)
         }
         top = parent;
     }
+    above = top->parent;
     parent = nm_delete_child_locked(top, false);
     if (IS_ERR(parent)) return PTR_ERR(parent);
     for (;;) {
@@ -2748,6 +2776,7 @@ static int nm_unlink_branch_locked(struct nm_node *node, bool keep_anchor)
         if (node == top) break;
         node = parent;
      }
+    if (above) nm_drop_placeholder_locked(above);
     return 0;
 }
 
@@ -2755,6 +2784,16 @@ static void nm_drop_child_dentry(struct dentry *dir, const char *name, size_t le
 {
     struct dentry *d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(name, len));
     if (d) { d_drop(d); dput(d); }
+}
+
+/* the names below node that its stock folder has cached from before their rules */
+static void nm_drop_child_dentries(struct nm_node *node, struct dentry *dir)
+{
+    struct nm_child_array *ch = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
+    for (int i = 0; ch && i < ch->count; i++) {
+        struct nm_node *child = nm_entries(ch)[i].node;
+        nm_drop_child_dentry(dir, nm_node_name(child), child->name_len);
+    }
 }
 
 static int nm_open_native_dir(const char *path, struct path *out)
@@ -2768,9 +2807,24 @@ static int nm_open_native_dir(const char *path, struct path *out)
     return -ENOTDIR;
 }
 
+/* a stock file on a tmpfs or ramfs is in the name cache only: with its name dropped for a rule it is gone for good */
+static bool nm_hides_tmpfs_file(struct nm_node *node, struct dentry *dir)
+{
+    struct nm_child_array *ch = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
+    bool hides = false;
+
+    if (dir->d_sb->s_magic != TMPFS_MAGIC && dir->d_sb->s_magic != RAMFS_MAGIC) return false;
+    for (int i = 0; ch && i < ch->count && !hides; i++) {
+        struct nm_node *child = nm_entries(ch)[i].node;
+        struct dentry *stock = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(nm_node_name(child), child->name_len));
+        hides = stock && d_is_positive(stock) && !nm_inode_is_virtual(d_inode(stock));
+        dput(stock);
+    }
+    return hides;
+}
+
 static int nm_revert_to_anchor_locked(struct nm_node *node, struct nm_rule_array *old, bool dir_locked)
 {
-    struct nm_child_array *ch;
     struct path anchor;
     int err;
 
@@ -2785,6 +2839,10 @@ static int nm_revert_to_anchor_locked(struct nm_node *node, struct nm_rule_array
         rcu_assign_pointer(node->rules, old);
         if (err) return err;
     }
+    if (nm_hides_tmpfs_file(node, anchor.dentry)) {
+        path_put(&anchor);
+        return -ENOTDIR;
+    }
     err = nm_hijack_dir_ops(node, &anchor);
     if (!err) err = nm_unlink_branch_locked(node, true);
     if (err) {
@@ -2796,11 +2854,7 @@ static int nm_revert_to_anchor_locked(struct nm_node *node, struct nm_rule_array
     nm_put_pinned_path_locked(node);
     node->pinned_path = anchor;
     node->flags |= NM_NODE_HAS_ANCHOR;
-    ch = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
-    for (int i = 0; i < ch->count; i++) {
-        struct nm_node *child = nm_entries(ch)[i].node;
-        nm_drop_child_dentry(anchor.dentry, nm_node_name(child), child->name_len);
-    }
+    nm_drop_child_dentries(node, anchor.dentry);
     return 0;
 }
 
@@ -3443,6 +3497,28 @@ out_rule: dput(new_rule.dir);
           return err;
 }
 
+/* rules for single uids behind a placeholder for the others: the same without that one, NULL without memory */
+static struct nm_rule_array *nm_without_placeholder(struct nm_rule_array *old)
+{
+    struct nm_rule_array *array = nm_alloc_rule_array(old->count - 1);
+
+    if (!array) return NULL;
+    for (int i = 1; i < old->count; i++) nm_copy_rule(&array->rules[i - 1], &old->rules[i]);
+    array->uid_count = array->count;
+    return array;
+}
+
+/* the last rule below node went: its placeholder would be an empty folder for everybody without a rule of their own */
+static void nm_drop_placeholder_locked(struct nm_node *node)
+{
+    struct nm_rule_array *old = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex)), *array;
+
+    if (rcu_access_pointer(node->children) || !old || !old->uid_count || old->uid_count != old->count - 1) return;
+    if (!(old->rules[0].flags & NM_FLAG_VIRTUAL_DIR) || !(array = nm_without_placeholder(old))) return;
+    nm_publish_rules_locked(node, array, old);
+    nm_invalidate_cached_child(node->path, node->path_len);
+}
+
 /* the folder of a node with rules for single uids is there again for the others: their placeholder goes */
 static int nm_uncover_uids_locked(struct nm_node *node, struct nm_rule_array *old)
 {
@@ -3450,24 +3526,23 @@ static int nm_uncover_uids_locked(struct nm_node *node, struct nm_rule_array *ol
     struct path stock;
     int err;
 
-    if (!(array = nm_alloc_rule_array(old->count - 1))) return -ENOMEM;
+    if (!(array = nm_without_placeholder(old))) return -ENOMEM;
     RCU_INIT_POINTER(node->rules, NULL);
     err = nm_open_native_dir(node->path, &stock);
     rcu_assign_pointer(node->rules, old);
     if (!err) {
-        err = nm_hijack_dir_ops(node, &stock);
+        err = nm_hides_tmpfs_file(node, stock.dentry) ? -ENOTDIR : nm_hijack_dir_ops(node, &stock);
         if (err) path_put(&stock);
     }
     if (err) {
-        kfree(array);
+        nm_rule_array_free(array);
         return err;
     }
     nm_put_pinned_path_locked(node);
     node->pinned_path = stock;
-    for (int i = 1; i < old->count; i++) nm_copy_rule(&array->rules[i - 1], &old->rules[i]);
-    array->uid_count = array->count;
     node->flags |= NM_NODE_HAS_ANCHOR;
     nm_publish_rules_locked(node, array, old);
+    nm_drop_child_dentries(node, stock.dentry);
     nm_invalidate_cached_child(node->path, node->path_len);
     return 0;
 }
@@ -3485,7 +3560,7 @@ again:
     hash_for_each_safe(nm_nodes_ht, bkt, tmp, node, ht_node) {
         if (node->path_len <= len || memcmp(node->path, path, len) || (node->path[len] != '/' && len > 1)) continue;
         rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
-        if (!rules || !(rules->rules[0].flags & NM_FLAG_VIRTUAL_DIR) || rules->uid_count != rules->count - 1) continue;
+        if (!rules || !(rules->rules[0].flags & NM_FLAG_VIRTUAL_DIR) || rules->uid_count != rules->count - 1 || !rcu_access_pointer(node->children)) continue;
         /* one below it can be looked up now; this took nodes out of the table */
         if (!(rules->uid_count ? nm_uncover_uids_locked(node, rules) : nm_revert_to_anchor_locked(node, rules, false))) goto again;
     }
@@ -3504,11 +3579,12 @@ static int nm_del_one_rule_locked(const char *path, u16 len, unsigned int uid, u
            (old->rules[pos].target_uid != uid || old->rules[pos].uid_end != uid_end ||
             old->rules[pos].deny_start != deny_start || old->rules[pos].deny_end != deny_end)) pos++;
     if (pos == old->count) return 0;
-    *covered = !uid && !uid_end && (old->rules[pos].flags & (NM_FLAG_IS_DIR | NM_FLAG_WHITEOUT));
+    /* a file covers what lies below too, when it stands in the place of a folder */
+    *covered = !uid && !uid_end && ((old->rules[pos].flags & (NM_FLAG_IS_DIR | NM_FLAG_WHITEOUT)) || !(node->flags & NM_NODE_STOCK_SAME_TYPE));
 
     if (rcu_access_pointer(node->children) && ((old->rules[pos].flags & NM_FLAG_IS_DIR) || !pos || old->uid_count == old->count)) {
         if (old->rules[pos].flags & NM_FLAG_VIRTUAL_DIR) return 0;
-        if (old->count == 1 && ((node->flags & NM_NODE_HAS_ANCHOR) || (old->rules[0].flags & NM_FLAG_OPAQUE))) {
+        if (old->count == 1) {
             err = nm_revert_to_anchor_locked(node, old, dir_locked);
             if (!err || ((node->flags & NM_NODE_HAS_ANCHOR) && err != -ENOENT && err != -ENOTDIR)) return err;
             /* no stock folder there now, one above covers it: only the children need this one, until that one goes */
@@ -3521,6 +3597,7 @@ static int nm_del_one_rule_locked(const char *path, u16 len, unsigned int uid, u
         stub_virtual = !pos || !(old->rules[0].flags & NM_FLAG_VIRTUAL_DIR) || old->uid_count == old->count;
     }
     if (pos && old->count == 2 && !stub_virtual && old->uid_count == 1 && (old->rules[0].flags & NM_FLAG_VIRTUAL_DIR)) {
+        if (!rcu_access_pointer(node->children)) return nm_unlink_branch_locked(node, false);
         nm_publish_rules_locked(node, &nm_virtual_parent_rules, old);
         return 0;
     }

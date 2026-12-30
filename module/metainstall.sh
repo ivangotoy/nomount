@@ -34,14 +34,20 @@ nm_hides() {
 }
 
 # true when a rule for the path $1 with the file $2, or without $2 a rule that hides it, is one that the boot gives to this module
-# or takes for it: from this module, or from one that is injected before it
+# or takes for it: from this module, or from one that is injected before it. With $3 only from one before it
 nm_of_earlier() {
 	earlier=1
 	before=true
+	boot=$(awk '$1 == "btime" { print $2 }' /proc/stat)
 	for dir in /data/adb/modules/*; do
-		# a rule with a file of a module that the boot does not inject was set by hand or by a script
+		[ -z "$3" ] || [ "$dir" != "$MODDIR_INTERNAL" ] || return "$earlier"
+		# a rule with a file of a module that the boot did not inject was set by hand or by a script. One that was
+		# switched off since is still injected
 		injects=true
-		for file in disable remove skip_mount; do [ ! -f "$dir/$file" ] || injects=false; done
+		[ ! -f "$dir/skip_mount" ] || injects=false
+		for file in disable remove; do
+			[ ! -f "$dir/$file" ] || [ "$(stat -c %Y "$dir/$file")" -ge "${boot:-0}" ] || injects=false
+		done
 		[ "$dir" != "$MODDIR_INTERNAL" ] || injects=true
 		for file in "$dir$1" "$dir/system$1"; do
 			if [ -n "$2" ]; then
@@ -59,7 +65,8 @@ nm_of_earlier() {
 }
 
 # puts back the rules of the list $1 that are gone. Loading and unloading this module also takes the rules for its paths that
-# were set by hand, by a script or by a module that comes later at boot: they win there
+# were set by hand, by a script or by a module that comes later at boot: they win there. With $2 it puts back those of a module
+# that comes before, for the paths that have no rule now
 nm_put_back() {
 	{ nm_rules; echo; printf '%s\n' "$1"; } |
 		awk 'old { if ($0 != "" && !($0 in now)) print; next } $0 == "" { old = 1; next } { now[$0] }' | (
@@ -72,7 +79,12 @@ nm_put_back() {
 				*) path=${rule%%" -> "*}; real=${rule#*" -> "} ;;
 			esac
 			case $real in *" (opaque)") opaque=--opaque; real=${real%" (opaque)"} ;; esac
-			nm_of_earlier "$path" "$real" && continue
+			if [ -n "$2" ]; then
+				nm_of_earlier "$path" "$real" before || continue
+				! nm_rules | NM_PATH=$path awk 'index($0, ENVIRON["NM_PATH"] " ") == 1 { found = 1 } END { exit !found }' || continue
+			else
+				nm_of_earlier "$path" "$real" && continue
+			fi
 			if [ -z "$real" ]; then
 				"$NM_INTERNAL" rule add --whiteout "$path"
 			elif [ -e "$real" ] || [ -L "$real" ]; then
@@ -122,10 +134,12 @@ metamodule_hot_install() {
 	driver=
 	[ "$MODID" = nomount ] || ! "$NM_INTERNAL" version >/dev/null 2>&1 || driver=true
 	had=$(nm_rules)
+	taken=
 	if [ -n "$driver" ] && { [ ! -f "$MODDIR_INTERNAL/skip_mount" ] && [ ! -f "$NMDATA_INTERNAL/disable" ] ||
 		printf '%s\n' "$had" | grep -qF -- " -> $MODDIR_INTERNAL/"; }; then
 		"$NM_INTERNAL" module unload "$MODDIR_INTERNAL" >/dev/null 2>&1 || injected=false
-		nm_put_back "$(printf '%s\n' "$had" | grep -vF -- " -> $MODDIR_INTERNAL/")" || injected=false
+		taken=$(printf '%s\n' "$had" | grep -vF -- " -> $MODDIR_INTERNAL/")
+		nm_put_back "$taken" || injected=false
 	fi
 
 	# hot install. The next boot replaces the module by what is in modules_update: only a whole module may ever be there, and
@@ -153,6 +167,8 @@ metamodule_hot_install() {
 	fi
 
 	[ -z "$driver" ] || nm_hot_load || injected=false
+	# what the old version and an earlier module both hid, where the new version has nothing
+	[ -z "$taken" ] || nm_put_back "$taken" before || injected=false
 
 	# out of modules_update in one step: a deletion that is cut off would leave half a module there
 	( sleep 3 ; 

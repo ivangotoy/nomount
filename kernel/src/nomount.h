@@ -31,6 +31,25 @@
 #endif
 
 #define NM_MAGIC_SIG 0x4E4F4D4F554E54ULL /* "NOMOUNT" in hex */
+/* atomic_open() before 4.19: one argument more, and finish_no_open() answers 1 */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
+#define OPENED_ARG , int *opened
+#define OPENED_VAL , opened
+#define NM_NO_OPEN 1
+#else
+#define OPENED_ARG
+#define OPENED_VAL
+#define NM_NO_OPEN 0
+#endif
+/* from 5.2 on, and in some kernels of Android before that */
+#ifndef IS_CASEFOLDED
+#define IS_CASEFOLDED(inode) false
+#endif
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+#define __s_d_op s_d_op
+#endif
+
 #define NM_FLAG_IS_DIR      (1 << 0)
 #define NM_FLAG_VIRTUAL_DIR (1 << 1)
 #define NM_FLAG_WHITEOUT    (1 << 2)
