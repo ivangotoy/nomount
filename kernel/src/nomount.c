@@ -161,6 +161,7 @@ static bool nm_resolve_rule_from_node(struct nm_node *node, uid_t fsuid, struct 
     if (!rule) return false;
 
     out->flags = rule->flags;
+    out->same_name = rule->same_name;
     out->v_ino = node->v_ino;
     out->r_path = rule->r_path;
     out->key = (unsigned long)node;
@@ -274,7 +275,52 @@ static bool nm_inode_matches_binding(struct inode *inode, const struct path *pat
     return nm_inode_matches_attrs(inode, info->r_inode);
 }
 
-static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *rule)
+/* what has the name now in the folder of the real file dentry; without a name, the one dentry has or had */
+static struct dentry *nm_lookup_backing(struct dentry *dentry, const char *name, u16 len, umode_t mode)
+{
+    struct dentry *parent, *new;
+    struct inode *inode;
+    bool own = !name;
+    unsigned seq;
+
+    for (;;) {
+        seq = raw_seqcount_begin(&dentry->d_seq);
+        parent = dget_parent(dentry);
+        if (own) {
+            name = dentry->d_name.name;
+            len = dentry->d_name.len;
+        }
+        if (!read_seqcount_retry(&dentry->d_seq, seq)) break;
+        dput(parent);
+    }
+
+    if (!d_backing_inode(parent)) {
+        dput(parent);
+        return ERR_PTR(-ENOENT);
+    }
+
+    new = nm_lookup_one_len_unlocked(name, parent, len);
+    dput(parent);
+    if (IS_ERR(new)) return new;
+
+    inode = d_backing_inode(new);
+    if (!d_is_positive(new) || new->d_sb != dentry->d_sb || !inode || nm_inode_is_virtual(inode)
+        || d_mountpoint(new) || ((inode->i_mode ^ mode) & S_IFMT)) {
+        dput(new);
+        return ERR_PTR(-ENOENT);
+    }
+    return new;
+}
+
+/* an editor saves by renaming the file to a backup and writing a new one: the rule means the name, not the old file */
+static __always_inline bool nm_has_name(struct dentry *dentry, const char *name, size_t len)
+{
+    unsigned int hash;
+    return nm_backing_name_matches(dentry, READ_ONCE(dentry->d_parent), &(struct qstr)QSTR_INIT(name, len), &hash);
+}
+
+/* renamed: it is the file of the rule, but under another name now */
+static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *rule, struct nm_node *node, bool *renamed)
 {
     struct nm_inode_info *info = READ_ONCE(inode->i_private);
     struct dentry *d, *rd;
@@ -284,6 +330,10 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
         return false;
     if (unlikely(!(r_inode = READ_ONCE(info->r_inode)) || !r_inode->i_nlink || !(d = READ_ONCE(info->r_path.dentry))))
         return false;
+    if (rule->same_name && unlikely(!nm_has_name(d, nm_node_name(node), node->name_len))) {
+        *renamed = d == READ_ONCE(rule->r_path.dentry) && nm_inode_matches_attrs(inode, r_inode);
+        return false;
+    }
     if (likely(d == READ_ONCE(rule->r_path.dentry))) {
         if (likely(nm_inode_matches_attrs(inode, r_inode))) return true;
         if (!nm_inode_flags_match(inode, r_inode)) return false;
@@ -294,8 +344,8 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
         inode->i_gid = r_inode->i_gid;
         return true;
     }
-    if (unlikely(!(rd = READ_ONCE(rule->r_path.dentry)) || d->d_parent != rd->d_parent ||
-              d->d_name.len != rd->d_name.len || memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len)))
+    if (unlikely(!(rd = READ_ONCE(rule->r_path.dentry)) || d->d_parent != rd->d_parent)) return false;
+    if (!rule->same_name && (d->d_name.len != rd->d_name.len || memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len)))
         return false;
     return nm_inode_matches_attrs(inode, r_inode);
 }
@@ -409,7 +459,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct inode *inode = READ_ONCE(dentry->d_inode);
     struct nm_dir_ops *iop = NULL;
     struct nm_rule *rule = NULL;
-    bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false;
+    bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false, renamed = false;
     uid_t fsuid;
 
     if (unlikely(!parent_inode)) return 1;
@@ -445,12 +495,18 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
                 if (rule->flags & NM_FLAG_IS_DIR)
                     match_rule = nm_inode_matches_binding(inode, &rule->r_path, node, rule->flags & NM_FLAG_OPAQUE) &&
                                  (!rule->r_path.dentry || !nm_backing_gone(rule->r_path.dentry));
-                else match_rule = nm_binding_matches_rule(inode, rule);
+                else match_rule = nm_binding_matches_rule(inode, rule, node, &renamed);
             }
         }
     }
     rcu_read_unlock();
 
+    if (unlikely(renamed)) {
+        if (flags & LOOKUP_RCU) return -ECHILD;
+        struct dentry *now = nm_lookup_backing(bound->r_path.dentry, name->name, name->len, inode->i_mode);
+        if (IS_ERR(now)) return 1;
+        dput(now);
+    }
     if ((whiteout && !inode) || match_rule) return 1;
     if (inode && nm_inode_is_virtual(inode)) {
         if (!has_rule && bound && bound->backing_child)
@@ -476,44 +532,27 @@ static int nm_cached_inode_test(struct inode *inode, void *data)
 static int nm_rebind_path(struct nm_rule_info *rule_info)
 {
     struct dentry *dentry = rule_info->r_path.dentry;
-    struct inode *old_inode = READ_ONCE(dentry->d_inode), *new_inode;
-    struct dentry *parent, *new;
+    struct inode *old_inode = READ_ONCE(dentry->d_inode);
+    bool there = old_inode && old_inode->i_nlink;
+    struct dentry *new;
+    const char *name = NULL;
     umode_t mode;
-    const char *name;
-    unsigned seq;
-    u16 len;
+    u16 len = 0;
 
-    if (old_inode && old_inode->i_nlink) return 0;
+    if (rule_info->same_name) {
+        name = nm_node_name(rule_info->node);
+        len = rule_info->node->name_len;
+    }
+    if (there && (!name || nm_has_name(dentry, name, len))) return 0;
 
-    if (old_inode) mode = old_inode->i_mode & S_IFMT;
+    if (old_inode) mode = old_inode->i_mode;
     else if (rule_info->flags & NM_FLAG_WHITEOUT) return -ENOENT;
     else if (rule_info->flags & NM_FLAG_IS_DIR) mode = S_IFDIR;
     else mode = S_IFREG;
 
-    for (;;) {
-        seq = raw_seqcount_begin(&dentry->d_seq);
-        parent = dget_parent(dentry);
-        name = dentry->d_name.name;
-        len = dentry->d_name.len;
-        if (!read_seqcount_retry(&dentry->d_seq, seq)) break;
-        dput(parent);
-    }
-
-    if (!d_backing_inode(parent)) {
-        dput(parent);
-        return -ENOENT;
-    }
-
-    new = nm_lookup_one_len_unlocked(name, parent, len);
-    dput(parent);
-    if (IS_ERR(new)) return PTR_ERR(new);
-
-    new_inode = d_backing_inode(new);
-    if (!d_is_positive(new) || new->d_sb != dentry->d_sb || !new_inode || nm_inode_is_virtual(new_inode)
-        || d_mountpoint(new) || ((new_inode->i_mode ^ mode) & S_IFMT)) {
-        dput(new);
-        return -ENOENT;
-    }
+    new = nm_lookup_backing(dentry, name, len, mode);
+    /* renamed and nothing in its place: the file of the rule, as long as it is there */
+    if (IS_ERR(new)) return there ? 0 : PTR_ERR(new);
 
     dput(rule_info->r_path.dentry);
     rule_info->r_path.dentry = new;
@@ -3004,6 +3043,11 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
 
     if (new_rule.flags & NM_FLAG_OPAQUE)
         node->flags |= NM_NODE_HAS_OPAQUE;
+    if (new_rule.r_path.dentry && !(new_rule.flags & NM_FLAG_IS_DIR)) {
+        const char *name = v_path + v_len;
+        while (name[-1] != '/') name--;
+        new_rule.same_name = nm_has_name(new_rule.r_path.dentry, name, v_path + v_len - name);
+    }
 
     old = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
     attach_parent = !old;
