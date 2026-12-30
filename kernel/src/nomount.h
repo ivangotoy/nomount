@@ -188,6 +188,7 @@ struct nm_node {
     u16 path_len;
     u16 name_len;
     u16 name_hash;
+    u16 own_names;      /* path[0..own_names] can lead through a link, what follows is the stock folder's own names */
     u8 flags;
     u8 stock_dtype;
     bool has_dates;
