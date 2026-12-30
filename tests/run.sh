@@ -454,7 +454,10 @@ reset_state; export NOMOUNT_MODULES_DIR="$W/modules"
 for m in nomount alpha beta gamma delta; do mkdir -p "$W/modules/$m"; done
 touch "$W/modules/beta/disable" "$W/modules/gamma/skip_mount" "$W/modules/delta/remove"
 sed -i 's/^description=.*/description=[old status] x/' "$M/module.prop"
+echo alpha > "$D/.skipped_modules"
 run_script metamount.sh; rc=$?
+if [ "$(cat "$D/.skipped_modules")" = "$(printf 'beta\ndelta\ngamma')" ]; then ok "metamount.sh: writes down the modules it leaves out, the list of the boot before is gone"
+else bad "metamount.sh, the modules it leaves out: $(tr '\n' ' ' < "$D/.skipped_modules")"; fi
 if [ "$rc" -eq 0 ] && [ "$(grep '^module' "$L")" = "module load $W/modules/alpha" ] &&
    grep -q '^description=A kernel-level VFS' "$M/module.prop"; then ok "metamount.sh: loads enabled modules only, resets description"
 else bad "metamount.sh (rc=$rc)"; cat "$W/script.out" "$L"; fi
@@ -1978,9 +1981,16 @@ for c in skip_mount disable remove; do
         hi_nm rule add /system/etc/both.conf "$m/system/etc/both.conf"'; hi_see
     hi_is "hot install: the rule that an earlier module with $c set itself stays" "both=aa added=new dropped=stock other=other same=same" "$hi_seen"
 done
+# KernelSU makes the flag of a module anew at the boot that installs its update, just before the injection
 for c in disable remove; do
     # shellcheck disable=SC2016
-    hi_run "HI_FLAG=$c" HI_BEFORE='m="$HI/adb/modules/aa"; mkdir -p "$m/system/etc"; echo aa > "$m/system/etc/added.conf"; hi_nm module load "$m" 2>/dev/null; : > "$m/$HI_FLAG"'; hi_see
+    hi_run "HI_FLAG=$c" HI_BEFORE='m="$HI/adb/modules/aa"; mkdir -p "$m/system/etc"; echo aa > "$m/system/etc/both.conf"; : > "$m/$HI_FLAG"
+        printf "a\naa\n" > "$HI/adb/nomount/.skipped_modules"; hi_nm rule add /system/etc/both.conf "$m/system/etc/both.conf"'; hi_see
+    hi_is "hot install: the same when the boot itself made its $c anew" "both=aa added=new dropped=stock other=other same=same" "$hi_seen"
+done
+for c in disable remove; do
+    # shellcheck disable=SC2016
+    hi_run "HI_FLAG=$c" HI_BEFORE='printf "a\naaa\n" > "$HI/adb/nomount/.skipped_modules"; m="$HI/adb/modules/aa"; mkdir -p "$m/system/etc"; echo aa > "$m/system/etc/added.conf"; hi_nm module load "$m" 2>/dev/null; : > "$m/$HI_FLAG"'; hi_see
     hi_is "hot install: an earlier module that got $c after the boot gives a path to the new version" "both=new added=new dropped=stock other=other same=same" "$hi_seen"
 done
 # shellcheck disable=SC2016

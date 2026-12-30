@@ -42,11 +42,13 @@ nm_of_earlier() {
 	for dir in /data/adb/modules/*; do
 		[ -z "$3" ] || [ "$dir" != "$MODDIR_INTERNAL" ] || return "$earlier"
 		# a rule with a file of a module that the boot did not inject was set by hand or by a script. One that was
-		# switched off since is still injected
+		# switched off since is still injected. KernelSU makes the flag anew at the boot that installs an update of the module:
+		# metamount.sh has written down whom it left out
 		injects=true
 		[ ! -f "$dir/skip_mount" ] || injects=false
 		for file in disable remove; do
-			[ ! -f "$dir/$file" ] || [ "$(stat -c %Y "$dir/$file")" -ge "${boot:-0}" ] || injects=false
+			[ ! -f "$dir/$file" ] || { [ "$(stat -c %Y "$dir/$file")" -ge "${boot:-0}" ] &&
+				! grep -qxF -- "${dir##*/}" "$NMDATA_INTERNAL/.skipped_modules" 2>/dev/null; } || injects=false
 		done
 		[ "$dir" != "$MODDIR_INTERNAL" ] || injects=true
 		for file in "$dir$1" "$dir/system$1"; do

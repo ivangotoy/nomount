@@ -28,6 +28,8 @@ trap 'exit 1' INT TERM
 klog "Injection started"
 set -o pipefail
 status=0
+# the modules that this boot leaves out, for metainstall.sh: their flags can be newer than the boot
+rm -f "$NOMOUNT_DATA/.skipped_modules"
 
 for mod_path in "$MODULES_DIR"/*; do
     [ -d "$mod_path" ] || continue
@@ -36,6 +38,7 @@ for mod_path in "$MODULES_DIR"/*; do
 
     if [ -f "$mod_path/disable" ] || [ -f "$mod_path/remove" ] || [ -f "$mod_path/skip_mount" ]; then
         klog "SKIPPED module $mod_name, it is disabled/removed/skipped"
+        echo "$mod_name" >> "$NOMOUNT_DATA/.skipped_modules"
         continue
     fi
 
