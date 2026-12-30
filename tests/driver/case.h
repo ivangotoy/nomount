@@ -577,6 +577,23 @@ static const char *ls_with(uid_t uid, const char *path, size_t size, bool compat
     return out;
 }
 static const char *ls(uid_t uid, const char *path) { return ls_with(uid, path, 32768, false); }
+/* an inotify watch of @uid on a folder; events(): what came since the last call, "open x, access x", "/" behind a folder */
+static struct watch *watch(uid_t uid, const char *path)
+{
+    struct task_struct *was = as(uid);
+    struct watch *w = sys_inotify_watch(path);
+    if (IS_ERR(w)) case_error("no watch on %s: %s", path, error_name(PTR_ERR(w)));
+    current = was;
+    return w;
+}
+static const char *events(struct watch *w)
+{
+    const char *out = *w->log ? text("%s", w->log) : "nothing";
+    *w->log = 0;
+    w->last = 0;
+    return out;
+}
+#define unwatch(w) sys_inotify_unwatch(w)
 /* what /proc shows for an open file or a mapping (d_path) */
 static const char *file_path(struct file *f)
 {
@@ -678,6 +695,7 @@ static void check_references(void)
             int want = 0;
             struct hlist_node *a;
             for (a = inode->i_dentry.first; a; a = a->next) want++;
+            for (struct watch *w = all_watches; w; w = w->next) want += w->dir == inode;
             if (atomic_read(&inode->i_count) != want) fault("the inode of %s has %d references too many", inode_path(inode), atomic_read(&inode->i_count) - want);
         }
     }

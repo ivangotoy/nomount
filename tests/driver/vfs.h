@@ -142,6 +142,18 @@ enum { DT_UNKNOWN, DT_FIFO, DT_CHR, DT_DIR = 4, DT_BLK = 6, DT_REG = 8, DT_LNK =
 #define FMODE_CAN_WRITE 0x40000U
 #define FMODE_OPENED 0x80000U
 #define FMODE_CREATED 0x100000U
+/* events of an open file: one bit up to 6.13, from 6.14 on a field of two bits in which FMODE_NONOTIFY alone means none */
+#if FROM(6, 14)
+#define FMODE_NONOTIFY (1U << 25)
+#define FMODE_NONOTIFY_PERM (1U << 26)
+#define FMODE_FSNOTIFY_MASK (FMODE_NONOTIFY | FMODE_NONOTIFY_PERM)
+#define FMODE_FSNOTIFY_NONE(mode) (((mode) & FMODE_FSNOTIFY_MASK) == FMODE_NONOTIFY)
+#define OPEN_FMODE(flag) (((flag) + 1) & O_ACCMODE)
+#else
+#define FMODE_NONOTIFY 0x4000000U
+#define __FMODE_NONOTIFY ((int)FMODE_NONOTIFY)
+#define OPEN_FMODE(flag) ((((flag) + 1) & O_ACCMODE) | ((flag) & __FMODE_NONOTIFY))
+#endif
 #define IOCB_APPEND 2
 #define IOCB_DIRECT 4
 #define IOCB_NOWAIT 8
@@ -1239,6 +1251,59 @@ static int inode_permission(NS_ARG struct inode *inode, int mask)
     return generic_permission(NS_PASS inode, mask);
 }
 
+/* ---- events (include/linux/fsnotify.h, fs/notify): what an inotify watch on a folder is told about the entries in it ---- */
+struct watch { struct inode *dir; char *log; size_t last; struct watch *next; };
+static struct watch *all_watches;
+#if FROM(6, 14)
+static void file_set_fsnotify_mode(struct file *f, fmode_t mode)
+{
+    f->f_mode &= ~FMODE_FSNOTIFY_MASK;
+    f->f_mode |= mode;
+}
+/* what fsnotify_open_perm_and_set_mode() finds: nobody asks for permission events, or a case sets another value */
+static fmode_t perm_watchers = FMODE_NONOTIFY_PERM;
+#endif
+/* fsnotify_dentry(), __fsnotify_parent(): the parent of the dentry gets the name, also when the name was dropped from the
+ * cache. An event like the last one that waits is left out (inotify_merge()) */
+static void fsnotify_dentry(struct dentry *d, const char *event)
+{
+    if (IS_ROOT(d)) return;
+    for (struct watch *w = all_watches; w; w = w->next) {
+        size_t len = strlen(w->log), more = strlen(event) + d->d_name.len + 5;
+        char *one = malloc(more);
+        if (w->dir == d->d_parent->d_inode) {
+            snprintf(one, more, "%s %.*s%s", event, (int)d->d_name.len, d->d_name.name, S_ISDIR(d->d_inode->i_mode) ? "/" : "");
+            if (!len || strcmp(w->log + w->last, one)) {
+                w->last = len ? len + 2 : 0;
+                w->log = realloc(w->log, len + more + 2);
+                sprintf(w->log + len, "%s%s", len ? ", " : "", one);
+            }
+        }
+        free(one);
+    }
+}
+static void fsnotify_file(struct file *f, const char *event)
+{
+#if FROM(6, 14)
+    if (FMODE_FSNOTIFY_NONE(f->f_mode)) return;
+#else
+    if (f->f_mode & (FMODE_NONOTIFY | FMODE_PATH)) return;
+#endif
+    fsnotify_dentry(f->f_path.dentry, event);
+}
+static void fsnotify_open(struct file *f) { fsnotify_file(f, "open"); }
+static void fsnotify_access(struct file *f) { fsnotify_file(f, "access"); }
+static void fsnotify_modify(struct file *f) { fsnotify_file(f, "modify"); }
+static void fsnotify_close(struct file *f) { fsnotify_file(f, f->f_mode & FMODE_WRITE ? "close_write" : "close_nowrite"); }
+/* fsnotify_change(): it has the dentry only, no flag of a file counts */
+static void fsnotify_change(struct dentry *d, unsigned int valid)
+{
+    bool both = (valid & (ATTR_ATIME | ATTR_MTIME)) == (ATTR_ATIME | ATTR_MTIME);
+    if ((valid & ATTR_SIZE) || (!both && (valid & ATTR_MTIME))) fsnotify_dentry(d, "modify");
+    if (!both && (valid & ATTR_ATIME)) fsnotify_dentry(d, "access");
+    if (both || (valid & (ATTR_UID | ATTR_GID | ATTR_MODE))) fsnotify_dentry(d, "attrib");
+}
+
 /* ---- extended attributes (fs/xattr.c) ---- */
 /* xattr_resolve_name() */
 static const struct xattr_handler *xattr_resolve_name(struct inode *inode, const char **name)
@@ -1302,6 +1367,7 @@ static int vfs_setxattr(NS_ARG struct dentry *d, const char *name, const void *v
     if (!(err = IS_IMMUTABLE(d->d_inode) || IS_APPEND(d->d_inode) ? -EPERM : 0) &&
         !(err = strncmp(name, "user.", 5) ? 0 : inode_permission(NS d->d_inode, MAY_WRITE)))
         err = set_xattr(d, name, value ? value : "", size, flags);
+    if (!err) fsnotify_dentry(d, "attrib");
     inode_unlock(d->d_inode);
     return err;
 }
@@ -1310,6 +1376,7 @@ static int vfs_removexattr(NS_ARG struct dentry *d, const char *name)
     int err;
     inode_lock(d->d_inode);
     err = IS_IMMUTABLE(d->d_inode) || IS_APPEND(d->d_inode) ? -EPERM : set_xattr(d, name, NULL, 0, 0);
+    if (!err) fsnotify_dentry(d, "attrib");
     inode_unlock(d->d_inode);
     return err;
 }
@@ -1393,10 +1460,10 @@ static int notify_change(NS_ARG struct dentry *d, struct iattr *attr, struct ino
     }
     attr->ia_valid &= ~(ATTR_KILL_SUID | ATTR_KILL_SGID);
     if (!(attr->ia_valid & ~(ATTR_CTIME | ATTR_FILE))) return 0;
-    if (inode->i_op->setattr) return CALL(inode->i_op, setattr, NS d, attr);
-    if ((err = setattr_prepare(inode, attr))) return err;
-    setattr_copy(inode, attr);
-    return 0;
+    if (inode->i_op->setattr) err = CALL(inode->i_op, setattr, NS d, attr);
+    else if (!(err = setattr_prepare(inode, attr))) setattr_copy(inode, attr);
+    if (!err) fsnotify_change(d, attr->ia_valid);
+    return err;
 }
 
 /* ---- files (fs/open.c, fs/file_table.c, fs/read_write.c) ---- */
@@ -1405,7 +1472,10 @@ static struct file *alloc_file(unsigned int flags, const struct cred *cred)
     struct file *f = calloc(1, sizeof(*f));
     f->f_count = 1;
     f->f_flags = flags;
-    f->f_mode = ((flags + 1) & O_ACCMODE) | FMODE_LSEEK;
+    f->f_mode = OPEN_FMODE(flags) | FMODE_LSEEK;
+#if FROM(6, 14)
+    file_set_fsnotify_mode(f, FMODE_NONOTIFY_PERM);
+#endif
     f->cred = *cred;
     f->f_cred = &f->cred;
     f->next_open = open_files;
@@ -1418,6 +1488,7 @@ static void close_file(struct file *f)
 {
     struct file **p = &open_files;
     if (f->f_mode & FMODE_OPENED) {
+        fsnotify_close(f);
         if (f->f_op && f->f_op->release) CALL(f->f_op, release, f->f_inode, f);
         if (f->f_op) module_put(f->f_op->owner);
         path_put(&f->f_path);
@@ -1454,11 +1525,17 @@ static int do_dentry_open(struct file *f, struct inode *inode)
     f->f_mapping = inode->i_mapping;
     if (f->f_flags & O_PATH) {
         f->f_mode = FMODE_PATH | FMODE_OPENED;
+#if FROM(6, 14)
+        file_set_fsnotify_mode(f, FMODE_NONOTIFY);
+#endif
         f->f_op = &empty_fops;
         return 0;
     }
     f->f_op = inode->i_fop;
     if (!module_get(f->f_op->owner)) { f->f_op = NULL; path_put(&f->f_path); return -ENODEV; }
+#if FROM(6, 14)
+    if (!FMODE_FSNOTIFY_NONE(f->f_mode)) file_set_fsnotify_mode(f, perm_watchers);
+#endif
     if (f->f_op->open && (err = CALL(f->f_op, open, inode, f))) {
         module_put(f->f_op->owner);
         f->f_op = NULL;
@@ -1477,7 +1554,16 @@ static int do_dentry_open(struct file *f, struct inode *inode)
 #else
     if ((f->f_flags & O_DIRECT) && (!f->f_mapping->a_ops || !f->f_mapping->a_ops->direct_IO)) return -EINVAL;
 #endif
+    if (FROM(6, 6) && !FROM(6, 12)) fsnotify_open(f); /* before, the calls that open do it, afterwards vfs_open() */
     return 0;
+}
+static int vfs_open(const struct path *path, struct file *f)
+{
+    int err;
+    f->f_path = *path;
+    err = do_dentry_open(f, d_backing_inode(path->dentry));
+    if (!err && FROM(6, 12)) fsnotify_open(f);
+    return err;
 }
 
 static struct file *dentry_open(const struct path *path, int flags, const struct cred *cred)
@@ -1486,8 +1572,7 @@ static struct file *dentry_open(const struct path *path, int flags, const struct
     int err;
     might_sleep();
     point("dentry_open");
-    f->f_path = *path;
-    if (!(err = do_dentry_open(f, d_backing_inode(path->dentry)))) return f;
+    if (!(err = vfs_open(path, f))) return f;
     fput(f);
     return ERR_PTR(err);
 }

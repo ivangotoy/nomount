@@ -1258,6 +1258,14 @@ static int nm_open(struct inode *inode, struct file *file)
     struct file *real_file;
 
     if (unlikely(!info)) return -ENODEV;
+    /* an excluded app can watch the stock folder: a name that is not there for it gives no events. Every kernel looks at this
+     * after the open; the backing open below can wait, and the rule can go meanwhile */
+    if (info->node && (READ_ONCE(info->node->flags) & NM_NODE_STOCK_ABSENT)) {
+#ifdef FMODE_FSNOTIFY_MASK
+        file->f_mode &= ~FMODE_FSNOTIFY_MASK; /* from 6.14 on a field of two bits */
+#endif
+        file->f_mode |= FMODE_NONOTIFY;
+    }
     if (unlikely(!info->r_path.dentry)) {
         file->private_data = NULL;
         return 0;
@@ -2911,12 +2919,31 @@ static void nm_drop_child_dentry(struct dentry *dir, const char *name, size_t le
     if (d) { d_drop(d); nm_name_dropped(d); dput(d); }
 }
 
+/* a name whose rule came while its stock folder was covered: only now it can be asked whether that has it, for nm_open */
+static void nm_note_absent_locked(struct nm_node *child, struct dentry *dir)
+{
+    struct dentry *stock;
+
+    if ((child->flags & (NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT)) || !sb_rdonly(dir->d_sb) || nm_is_pseudo_fs(dir->d_sb)) return;
+    WRITE_ONCE(nm_ask_task, current);
+    WRITE_ONCE(nm_ask_node, child);
+    stock = nm_lookup_one_len_unlocked(nm_node_name(child), dir, child->name_len);
+    WRITE_ONCE(nm_ask_node, NULL);
+    WRITE_ONCE(nm_ask_task, NULL);
+    if (IS_ERR(stock)) return;
+    if (d_is_negative(stock)) child->flags |= NM_NODE_STOCK_ABSENT;
+    dput(stock);
+    /* a name that is only hidden opens nothing, and readdir_count has it as it was */
+    if (!nm_rules_need_readdir(child, rcu_dereference_protected(child->rules, lockdep_is_held(&nm_mutex)))) child->flags &= ~NM_NODE_STOCK_ABSENT;
+}
+
 /* the names below node that its stock folder has cached from before their rules */
 static void nm_drop_child_dentries(struct nm_node *node, struct dentry *dir)
 {
     struct nm_child_array *ch = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
     for (int i = 0; ch && i < ch->count; i++) {
         struct nm_node *child = nm_entries(ch)[i].node;
+        nm_note_absent_locked(child, dir);
         nm_drop_child_dentry(dir, nm_node_name(child), child->name_len);
     }
 }
@@ -3141,12 +3168,13 @@ static inline void nm_copy_rule(struct nm_rule *dst, const struct nm_rule *src)
 static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_node, const struct path *parent, const char *name)
 {
     struct nm_rule_array *rules;
-    bool record, nativable;
+    bool record, nativable, native = nm_is_native_fs_supported(parent->dentry->d_sb);
 
     if (READ_ONCE(node->parent) != parent_node)
         node->flags &= ~(NM_NODE_STOCK_EXISTS | NM_NODE_STOCK_ABSENT | NM_NODE_STOCK_SAME_TYPE | NM_NODE_NATIVE_FILE);
 
-    if (!nm_is_native_fs_supported(parent->dentry->d_sb)) return;
+    /* another read-only filesystem, such as overlayfs: only that there is no stock entry is noted, for nm_open */
+    if (!native && (!sb_rdonly(parent->dentry->d_sb) || nm_is_pseudo_fs(parent->dentry->d_sb))) return;
 
     rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
     {
@@ -3178,7 +3206,7 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
     if (err) return;
 
     struct inode *inode = d_backing_inode(path.dentry);
-    if (path.dentry->d_parent == parent->dentry) {
+    if (native && path.dentry->d_parent == parent->dentry) {
         if (record) {
             u8 stock = nm_mode_to_dtype(inode->i_mode);
             bool same = true;

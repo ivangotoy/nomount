@@ -151,6 +151,8 @@ Instead of scoping rules, you can globally isolate a UID so it sees the stock fi
 | `nm uid block_isolated on/off` | Toggle blocking for Android isolated processes (UIDs 90000-99999 of every Android user); `1` and `0` work too. |
 | `nm uid block_isolated` | Print the blocking state: `1` (on) or `0` (off). |
 
+An isolated app can still watch a stock folder with inotify, so opening, reading or closing an injected file or folder whose name has no stock entry there sends no inotify event to any app; what replaces a stock entry is reported as before. Not covered: on a partition mounted writable new names are reported when they are opened, written, changed or deleted, and a watch that an app set on an injected or replaced folder before it was isolated goes on naming the files in it.
+
 ### Module Commands
 | Command | Description |
 | --- | --- |
