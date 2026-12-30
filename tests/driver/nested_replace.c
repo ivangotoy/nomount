@@ -605,3 +605,26 @@ static void open_stock_file(bool as_file)
 }
 CASE(open_stock_replace, "a stock file is open while the replaced folder above it is given back") { open_stock_file(false); }
 CASE(open_stock_file, "the same with a file in the place of the folder, after a folder between them was given back") { open_stock_file(true); }
+
+/* a filesystem in memory is mounted below a folder and has a file of a module: the file stays when the folder is replaced */
+CASE(tmpfs_mounted_below, "a file on a tmpfs below a folder, the folder is replaced and given back, twice")
+{
+    const char *lib = "/system/app/Foo/lib", *box = "/system/app/Foo/lib/box", *so = "/system/app/Foo/lib/box/n.so";
+
+    boot();
+    make_file("/system/app/Foo/lib/stock.so", "stock"); make_dir(box, 0755);
+    mount_fs(FS_TMPFS, box, 0); make_file("/system/app/Foo/lib/box/conf", "conf");
+    make_file("/data/adb/modules/m/n.so", "file of m"); make_dir("/data/adb/modules/r/lib", 0755);
+    must(rule(so, "/data/adb/modules/m/n.so"));
+    for (int i = 0; i < 2; i++) {
+        must(rule_replace(lib, "/data/adb/modules/r/lib"));
+        expect_str("the replaced folder", ls(10001, lib), "box");
+        expect_str("the file in it", cat(10001, so), "file of m");
+        must(rule_del(lib));
+        expect_str("the folder is back", ls(10001, lib), "box stock.so");
+        expect_str("the tmpfs is back", ls(10001, box), "conf n.so");
+        expect_str("the file on it", cat(10001, so), "file of m");
+    }
+    must(rule_del(so));
+    expect_str("no rule is left", rules(), "");
+}

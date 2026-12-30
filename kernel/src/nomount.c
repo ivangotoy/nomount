@@ -3289,6 +3289,8 @@ static bool nm_lies_below(struct nm_node *node, struct nm_node *top)
     bool same = true;
 
     while (same && end >= top->path_len) {
+        /* the root of a mount has no name to compare; one in memory is mounted where it is seen, no link leads there from top */
+        if (IS_ROOT(d) && (d->d_sb->s_magic == TMPFS_MAGIC || d->d_sb->s_magic == RAMFS_MAGIC)) break;
         for (start = end; node->path[start - 1] != '/'; start--) {}
         spin_lock(&d->d_lock);
         same = d->d_name.len == end - start && !memcmp(d->d_name.name, node->path + start, end - start);
