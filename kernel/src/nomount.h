@@ -555,6 +555,8 @@ static inline int nm_call_orig_revalidate(const struct dentry_operations *dops, 
                                           const struct qstr *name, struct dentry *dentry, unsigned int flags)
 {
     if (!dops || !dops->d_revalidate) return 1;
+    /* overlayfs has the check off for an entry without an inode and answers -ECHILD; only the table of the driver put it on */
+    if (!READ_ONCE(dentry->d_inode) && dentry->d_sb->s_magic == OVERLAYFS_SUPER_MAGIC) return 1;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
     return dops->d_revalidate(parent_inode, name, dentry, flags);
 #else

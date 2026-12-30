@@ -277,6 +277,101 @@ CASE(new_after_folder, "a new file in a replaced folder stays silent after the r
     }
 }
 
+/* ---- a stock link that leads nowhere is a stock entry: a rule below its name puts a folder in its place ---- */
+/* the folder of the link has no rule yet, one for another name in it, or one of its own for one uid */
+enum { NO_RULE_YET, ANOTHER_NAME, HIDDEN_FOLDER, FOLDERS };
+static void with_dead_link(void)
+{
+    prepare();
+    make_link("/system/etc/link", "/gone");
+    mount_overlay("/lay", NULL, "/system");
+}
+static const char *dead_link(bool overlay, int folder)
+{
+    const char *at = overlay ? "/lay/etc" : "/system/etc";
+    if (folder == ANOTHER_NAME) must(rule(text("%s/other", at), "/data/mod/new"));
+    if (folder == HIDDEN_FOLDER) must(rule_for(at, NULL, HIDE, ONLY(10002)));
+    must(rule(text("%s/link/new", at), "/data/mod/new"));
+    return at;
+}
+CASE(link_replaced, "a folder for a rule below a stock link that leads nowhere is reported, it is in the place of a stock entry")
+{
+    with_dead_link();
+    for (int i = 0; i < 2 * FOLDERS; i++) {
+        const char *at = dead_link(i / FOLDERS, i % FOLDERS);
+        struct watch *w = watch(EXCLUDED, at);
+        expect_str("the excluded app sees the link", look(EXCLUDED, text("%s/link", at)), "link to /gone");
+        expect_str("the folder", ls(OTHER, text("%s/link", at)), "new");
+        expect_str(text("its events, way %d", i), events(w), SAID("link/"));
+        unwatch(w);
+        must(clear_rules());
+    }
+}
+CASE(link_hidden, "a stock link that leads nowhere has a rule below its name and is hidden from one app: the app does not find it in the listing")
+{
+    with_dead_link();
+    for (int i = 0; i < 2 * FOLDERS; i++) {
+        const char *at = dead_link(i / FOLDERS, i % FOLDERS), *other = i % FOLDERS == ANOTHER_NAME ? " other" : "";
+        must(rule_for(text("%s/link", at), NULL, HIDE, ONLY(OTHER)));
+        expect_str("the app looks the name up", look(OTHER, text("%s/link", at)), "ENOENT");
+        expect_str(text("the app lists the folder, way %d", i), ls(OTHER, at), text("hosts%s passwd", other));
+        expect_str("another app", ls(10003, at), text("hosts link%s passwd", other));
+        must(clear_rules());
+    }
+}
+
+/* ---- what is known of a hidden name, and of one that an app asked for ---- */
+CASE(new_after_hidden, "a name is hidden in a replaced folder, that rule goes, a module adds a file with the name: it is silent, listed while it has its rule, and hidden again after")
+{
+    prepare();
+    make_file("/data/mod/Clock/new", "of the folder");
+    make_file("/data/mod/Clock/Clock.apk", "of the folder");
+    must(rule_replace("/system/app/Clock", "/data/mod/Clock"));
+    must(rule_hide("/system/app/Clock/new"));
+    must(rule_hide("/system/app/Clock/Clock.apk"));
+    must(rule_del("/system/app/Clock"));
+    expect_str("the stock file is still hidden", ls(OTHER, "/system/app/Clock"), "");
+    must(rule_del("/system/app/Clock/Clock.apk"));
+    for (int i = 0; i < 2; i++) {
+        struct watch *w = watch(EXCLUDED, "/system/app/Clock");
+        must(rule("/system/app/Clock/new", "/data/mod/new"));
+        expect_str("the excluded app does not see the file", look(EXCLUDED, "/system/app/Clock/new"), "ENOENT");
+        use("/system/app/Clock/new", "new");
+        expect_str("its events", events(w), "nothing");
+        expect_str("the folder", ls(OTHER, "/system/app/Clock"), "Clock.apk new");
+        must(rule_hide("/system/app/Clock/new"));
+        expect_str("the folder, the name hidden again", ls(OTHER, "/system/app/Clock"), "Clock.apk");
+        unwatch(w);
+    }
+    must(rule("/system/app/Clock", "/data/mod/Clock"));
+    expect_str("the folder replaced again, the name hidden", ls(OTHER, "/system/app/Clock"), "Clock.apk");
+}
+static void again_overlay(bool alone)
+{
+    struct watch *w = on_overlay();
+    if (alone) must(rule_del("/system/lay/hosts"));
+    for (int i = 0; i < 2; i++) {
+        expect_str("the excluded app does not see the file", look(EXCLUDED, "/system/lay/new"), "ENOENT");
+        must(rule_del("/system/lay/new"));
+        must(rule("/system/lay/new", "/data/mod/new"));
+        use("/system/lay/new", "new");
+        expect_str("its events", events(w), "nothing");
+    }
+    unwatch(w);
+}
+CASE(again_overlay, "on a read-only overlayfs an excluded app asks for a new name, its rule goes and comes again: the file stays silent") { again_overlay(false); }
+CASE(again_overlay_alone, "the same when no other name in the folder has a rule") { again_overlay(true); }
+CASE(missing_overlay, "on a read-only overlayfs a new name is missing (ENOENT) for an excluded app each time it asks, and for all when the rules are gone")
+{
+    unwatch(on_overlay());
+    for (int i = 0; i < 3; i++) expect_str("the excluded app", look(EXCLUDED, "/system/lay/new"), "ENOENT");
+    must(rule_del("/system/lay/new"));
+    expect_str("another app, the rule deleted", look(OTHER, "/system/lay/new"), "ENOENT");
+    must(rule_del("/system/lay/hosts"));
+    expect_str("another app, no rule in the folder", look(OTHER, "/system/lay/new"), "ENOENT");
+    expect_str("the excluded app, no rule in the folder", look(EXCLUDED, "/system/lay/new"), "ENOENT");
+}
+
 /* ---- something happens while the file is open, or is just being opened ---- */
 CASE(open_meanwhile, "a new file is open while its rule is deleted, or while the excluded app asks for its name: read and close stay silent")
 {
