@@ -333,8 +333,8 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
     if (likely(named || d == READ_ONCE(rule->r_path.dentry))) {
         if (likely(nm_inode_matches_attrs(inode, r_inode))) return true;
         if (!nm_inode_flags_match(inode, r_inode)) return false;
-        /* a chmod or chown of the backing goes into the inode in use: a new one would show open files as deleted and
-         * take a mount off the name */
+        /* a chmod or chown of the backing goes into the inode in use: a new one would take a
+         * mount off the name */
         WRITE_ONCE(inode->i_mode, nm_visible_mode(r_inode->i_mode));
         inode->i_uid = r_inode->i_uid;
         inode->i_gid = r_inode->i_gid;
@@ -1771,39 +1771,41 @@ static bool nm_prepend(char *buf, char **at, const char *s, size_t len)
     return true;
 }
 
-/* the path of a dropped dentry for /proc, from the names up to a folder of the rules; "(deleted)" only when the file is */
+/* the path of a dropped dentry for /proc, from the names up to the root of the mount; "(deleted)" only when the file is */
 static char *nm_dname(struct dentry *dentry, char *buf, int len)
 {
     struct inode *inode = d_inode(dentry);
+    const struct nm_mount_at *mounts = NULL, *m;
     struct nm_inode_info *info;
-    struct nm_node *node = NULL;
     struct dentry *d, *parent;
+    struct nm_sop *nm_sop;
     char *at = buf + len;
     bool fits, gone;
 
     rcu_read_lock();
+    list_for_each_entry_rcu(nm_sop, &nm_sb_list, list)
+        if (nm_sop->sb == dentry->d_sb) {
+            mounts = smp_load_acquire(&nm_sop->mounts);
+            break;
+        }
     info = inode && nm_inode_is_virtual(inode) ? rcu_dereference(inode->i_private) : NULL;
     gone = !inode || (info ? info->r_path.dentry && nm_backing_gone(info->r_path.dentry) : !inode->i_nlink);
     fits = len > 0 && nm_prepend(buf, &at, "", 1) && (!gone || nm_prepend(buf, &at, " (deleted)", 10));
-    for (d = dentry; fits && !node && !IS_ROOT(d); d = parent) {
+    for (d = dentry; fits; d = parent) {
         char *end = at;
         unsigned int seq;
+
+        inode = READ_ONCE(d->d_inode);
+        for (m = mounts; m && !(m->root == d && inode && m->ino == inode->i_ino); m = m->next);
+        if (m) fits = nm_prepend(buf, &at, m->path, m->len);
+        if (m || IS_ROOT(d)) break;
         do {
             at = end;
             seq = raw_seqcount_begin(&d->d_seq);
             parent = READ_ONCE(d->d_parent);
             fits = nm_prepend(buf, &at, READ_ONCE(d->d_name.name), READ_ONCE(d->d_name.len)) && nm_prepend(buf, &at, "/", 1);
         } while (read_seqcount_retry(&d->d_seq, seq));
-        if (!(inode = READ_ONCE(parent->d_inode))) continue;
-        if (nm_inode_is_virtual(inode)) {
-            info = rcu_dereference(inode->i_private);
-            if (info && !info->backing_child) node = info->node;
-        } else {
-            struct nm_dir_ops *ops = nm_get_dir_ops(inode);
-            if (ops) node = READ_ONCE(ops->node);
-        }
     }
-    if (node && fits && !(node->path_len == 1 && node->path[0] == '/')) fits = nm_prepend(buf, &at, node->path, node->path_len);
     rcu_read_unlock();
     return fits ? at : ERR_PTR(-ENAMETOOLONG);
 }
@@ -2026,8 +2028,46 @@ static int nm_hijacked_dir_release(struct inode *inode, struct file *file)
     return ops && ops->orig_fop && ops->orig_fop->release ? ops->orig_fop->release(inode, file) : 0;
 }
 
-static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
+/* the names of a dropped dentry end at the root of its filesystem: nm_dname needs the place of that */
+static int nm_note_mount(const struct path *in)
 {
+    const struct dentry *root = in->mnt->mnt_root;
+    const unsigned long ino = d_backing_inode(root)->i_ino;
+    struct path at = { .mnt = in->mnt, .dentry = in->mnt->mnt_root };
+    struct nm_mount_at *m;
+    struct nm_sop *nm_sop;
+    char *buf, *p;
+    int err = 0;
+    size_t len;
+
+    lockdep_assert_held(&nm_mutex);
+    list_for_each_entry(nm_sop, &nm_sb_list, list)
+        if (nm_sop->sb == root->d_sb) break;
+    if (&nm_sop->list == &nm_sb_list) return 0;
+    for (m = nm_sop->mounts; m; m = m->next)
+        if (m->root == root && m->ino == ino) return 0;
+
+    if (!(buf = kmalloc(PATH_MAX, GFP_KERNEL))) return -ENOMEM;
+    p = d_path(&at, buf, PATH_MAX);
+    if (!IS_ERR(p)) {
+        len = strlen(p);
+        if (len == 1 && *p == '/') len = 0;
+        if ((m = kmalloc(sizeof(*m) + len, GFP_KERNEL))) {
+            m->next = nm_sop->mounts;
+            m->root = root;
+            m->ino = ino;
+            m->len = len;
+            memcpy(m->path, p, len);
+            smp_store_release(&nm_sop->mounts, m);
+        } else err = -ENOMEM;
+    }
+    kfree(buf);
+    return err;
+}
+
+static inline int nm_hijack_dir_ops(struct nm_node *node, const struct path *at)
+{
+    struct inode *inode = d_backing_inode(at->dentry);
     const struct inode_operations *iop = smp_load_acquire(&inode->i_op);
     const struct file_operations *fop = smp_load_acquire(&inode->i_fop);
     struct nm_dir_ops *ops = nm_get_nm_iop(iop);
@@ -2053,7 +2093,7 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
 
     if (!iop && !iterate) return -EOPNOTSUPP;
     if (!(ops = kmalloc(sizeof(*ops), GFP_KERNEL))) return -ENOMEM;
-    if ((err = nm_hijack_superblock(inode->i_sb, true))) {
+    if ((err = nm_hijack_superblock(inode->i_sb, true)) || (err = nm_note_mount(at))) {
         kfree(ops);
         return err;
     }
@@ -2211,8 +2251,13 @@ static void nm_sop_rcu_free(struct rcu_head *head)
 {
     struct nm_sop *nm_sop = container_of(head, struct nm_sop, rcu);
     struct nm_fake_dops *f, *next;
+    struct nm_mount_at *m;
 
     kfree(nm_sop->fake_xattr);
+    while ((m = nm_sop->mounts)) {
+        nm_sop->mounts = m->next;
+        kfree(m);
+    }
     /* the superblock's dentries are gone (put_super) or reset (nm_clear_dops_sb at exit) */
     for (f = nm_sop->fake_dops_list; f; f = next) {
         next = f->next;
@@ -2626,7 +2671,7 @@ static int nm_revert_to_anchor_locked(struct nm_node *node, struct nm_rule_array
     err = nm_open_native_dir(node->path, &anchor);
     rcu_assign_pointer(node->rules, old);
     if (err) return err;
-    err = nm_hijack_dir_ops(node, d_backing_inode(anchor.dentry));
+    err = nm_hijack_dir_ops(node, &anchor);
     if (!err) err = nm_unlink_branch_locked(node, true);
     if (err) {
         d_drop(anchor.dentry);
@@ -2873,7 +2918,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
             if (!prules) {
                 if (!parent->pinned_path.dentry) { err = -ENOENT; break; }
                 nm_prepare_native_file(child, parent, &parent->pinned_path, name);
-                if (!(err = nm_hijack_dir_ops(parent, d_backing_inode(parent->pinned_path.dentry))) &&
+                if (!(err = nm_hijack_dir_ops(parent, &parent->pinned_path)) &&
                     !(err = nm_inject_child_locked(parent, child, name, name_len)))
                     nm_drop_child_dentry(parent->pinned_path.dentry, name, name_len);
                 break;
@@ -2890,7 +2935,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
             have_anchor = (parent->flags & NM_NODE_HAS_ANCHOR) && !nm_open_native_dir(parent->path, &anchor);
             if (have_anchor)
                 nm_prepare_native_file(child, parent, &anchor, name);
-            if (have_anchor && (err = nm_hijack_dir_ops(parent, d_backing_inode(anchor.dentry)))) {
+            if (have_anchor && (err = nm_hijack_dir_ops(parent, &anchor))) {
                 path_put(&anchor);
                 break;
             }
@@ -2942,7 +2987,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
             }
             if (!err && !virtual) {
                 nm_prepare_native_file(child, anchor, &path, name);
-                err = nm_hijack_dir_ops(anchor, inode);
+                err = nm_hijack_dir_ops(anchor, &path);
             }
             if (!err && !(err = nm_inject_child_locked(anchor, child, name, name_len))) {
                 if (anchor_fresh) {

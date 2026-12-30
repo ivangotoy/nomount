@@ -630,6 +630,57 @@ CASE(turns_deleted, "a real file that is deleted while it is open is shown as de
     expect_str("the stock one is not", file_path(b), "/vendor/etc/c");
     sys_close(a); sys_close(b);
 }
+static void turns_at(const char *path, const char *now)
+{
+    struct file *a = open_as_uid(10100, path, O_RDONLY), *b = open_as_uid(10256, path, O_RDONLY);
+    cat(10100, path);
+    expect_str("the open file of the app", file_path(a), now);
+    expect_str("the open file of the excluded app", file_path(b), now);
+    sys_close(a); sys_close(b);
+}
+CASE(turns_link, "a rule whose path goes through a link: the open files name the place the link leads to, as every file does")
+{
+    boot();
+    mount_fs(FS_EXT4, "/vendor", 0);
+    make_file("/system/product/etc/c", "stock"); make_link("/product", "/system/product");
+    make_file("/vendor/odm/etc/c", "stock"); make_link("/odm/etc", "/vendor/odm/etc"); make_link("/etc", "/system/etc");
+    make_file("/data/m/c", "module"); make_file("/data/m/sub/d", "module");
+    must(rule("/product/etc/c", "/data/m/c"));
+    must(rule("/odm/etc/c", "/data/m/c"));
+    must(rule("/etc/hosts", "/data/m/c"));
+    must(rule("/system/etc/passwd", "/data/m/c"));
+    must(rule("/product/new", "/data/m/sub"));
+    must(uid_exclude(10256));
+    turns_at("/product/etc/c", "/system/product/etc/c");
+    turns_at("/odm/etc/c", "/vendor/odm/etc/c");
+    turns_at("/system/etc/hosts", "/system/etc/hosts");
+    turns_at("/system/etc/passwd", "/system/etc/passwd");
+}
+CASE(turns_rule_gone, "the rules go while their files are open: the open files on another mount still have their whole path")
+{
+    struct file *a, *b;
+    boot();
+    mount_fs(FS_EXT4, "/vendor", 0);
+    make_dir("/vendor/etc", 0755); make_file("/vendor/etc/c", "stock"); make_file("/data/m/c", "module"); make_file("/data/m/new/d", "d");
+    must(rule("/vendor/etc/c", "/data/m/c")); must(rule("/vendor/etc/new", "/data/m/new"));
+    a = open_as_uid(10100, "/vendor/etc/c", O_RDONLY);
+    b = open_as_uid(10100, "/vendor/etc/new/d", O_RDONLY);
+    must(rule_del("/vendor/etc/c")); must(rule_del("/vendor/etc/new"));
+    expect_str("stock again", cat(10100, "/vendor/etc/c"), "stock");
+    expect_str("gone", cat(10100, "/vendor/etc/new/d"), "ENOENT");
+    expect_str("the open file", file_path(a), "/vendor/etc/c");
+    sys_close(a); sys_close(b);
+}
+CASE(turns_bind_mount, "a rule in a folder that is mounted from another one: the path of the mount")
+{
+    boot();
+    mount_fs(FS_EXT4, "/vendor", 0);
+    make_file("/vendor/media/x/c", "stock"); make_dir("/storage", 0755); make_file("/data/m/c", "module");
+    bind_mount("/vendor/media", "/storage");
+    must(rule("/storage/x/c", "/data/m/c"));
+    must(uid_exclude(10256));
+    turns_at("/storage/x/c", "/storage/x/c");
+}
 CASE(turns_short_buffer, "the path of such an open file does not fit into the buffer: an error, nothing outside it is written")
 {
     struct file *a;

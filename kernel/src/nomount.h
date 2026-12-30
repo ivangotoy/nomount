@@ -91,6 +91,16 @@ struct nm_fake_dops {
     struct nm_fake_dops *next;
 };
 
+/* where a mounted filesystem with rules lies: the root of the mount and its path, "" for /; ino: the pointer alone is no
+ * proof, the dentry is not held */
+struct nm_mount_at {
+    struct nm_mount_at *next;
+    const struct dentry *root;
+    unsigned long ino;
+    size_t len;
+    char path[];
+};
+
 struct nm_sop {
     struct super_operations fake_sop; /* MUST be exactly at offset 0 */
     const struct super_operations *orig_sop;
@@ -102,6 +112,7 @@ struct nm_sop {
     struct rcu_head rcu;
     struct list_head list;
     struct nm_fake_dops *fake_dops_list; /* a dentry may hold one until the superblock goes */
+    struct nm_mount_at *mounts; /* only added to, under nm_mutex */
 };
 
 struct nm_inode_info {
@@ -482,7 +493,6 @@ static inline struct nm_sop *nm_get_nm_sop(const struct super_operations *sop) {
     return NULL;
 }
 
-/* the dentry's own table where it has a copy: one folder of proc holds entries of several tables (kernel files, pids) */
 /* the original table behind one that NoMount gave a dentry, NULL when it had none */
 static inline const struct dentry_operations *nm_dops_orig(const struct dentry_operations *dop)
 {
@@ -491,6 +501,7 @@ static inline const struct dentry_operations *nm_dops_orig(const struct dentry_o
                                                    : container_of(dop, struct nm_fake_dops, fake)->orig;
 }
 
+/* the dentry's own table where it has a copy: one folder of proc holds entries of several tables (kernel files, pids) */
 static inline const struct dentry_operations *nm_get_orig_dops(struct nm_dir_ops *iop, const struct dentry *dentry)
 {
     const struct dentry_operations *dop = READ_ONCE(dentry->d_op);
