@@ -3728,6 +3728,12 @@ grep -qi 'incfs' "$W/readme-mmap" &&
 grep -q 'FUSE' "$W/readme-mmap" && grep -q 'tmpfs' "$W/readme-mmap" && grep -qi 'overlayfs' "$W/readme-mmap" && grep -q 'EACCES' "$W/readme-mmap" &&
     ok "README: mmap is named as refused on FUSE, tmpfs and overlayfs, and as read-only when shared" || bad "README: the sentence on mmap lacks FUSE, tmpfs, overlayfs or the read-only shared mapping"
 
+# --- what README.md says on a rename that the driver never sees (it starts in a folder without any rule), by an app that a
+# rule leaves out: the others read that app's file. The words are its own matter, as long as one line names both; the cases
+# of tests/driver/rename.c leave this rename out
+grep -i 'renam' "$R/README.md" | grep -qiE 'exclu|le(aves?|ft) out|outside|not cover|not apply' &&
+    ok "README: a rename onto a name with a rule by an app that the rule leaves out" || bad "README: no line on renames names an app that a rule leaves out"
+
 # --- what README.md says on nm module unload: the rules of a module's own scripts go too, and what becomes of the file of
 # another module at the same path. Which words it uses is its own matter, as long as a line with "unload" names both
 grep -i 'unload' "$R/README.md" | grep -qi 'script' &&

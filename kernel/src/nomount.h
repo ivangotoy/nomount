@@ -546,9 +546,9 @@ static inline const struct dentry_operations *nm_get_orig_dops(struct nm_dir_ops
 {
     const struct dentry_operations *dop = READ_ONCE(dentry->d_op);
 
-    if (!iop) return NULL;
+    /* also in a folder without rules: a rename takes the entry there with its table */
     if (dop && dop->d_revalidate == nm_dops.d_revalidate && (dop = nm_dops_orig(dop))) return dop;
-    return smp_load_acquire(&iop->orig_dops);
+    return iop ? smp_load_acquire(&iop->orig_dops) : NULL;
 }
 
 static inline int nm_call_orig_revalidate(const struct dentry_operations *dops, struct inode *parent_inode,

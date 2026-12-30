@@ -527,8 +527,6 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     uid_t fsuid;
 
     if (unlikely(!parent_inode)) return 1;
-    if ((flags & LOOKUP_RENAME_TARGET) && inode && nm_inode_is_virtual(inode))
-        return (flags & LOOKUP_RCU) ? -ECHILD : -EPERM;
 
     rcu_read_lock();
     const struct inode_operations *parent_iop = rcu_dereference(parent_inode->i_op);
@@ -561,12 +559,17 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
                                  (!rule->r_path.dentry || !nm_backing_gone(rule->r_path.dentry));
                 else {
                     match_rule = nm_binding_matches_rule(inode, rule, node, &renamed);
-                    if (unlikely(renamed && match_rule) && !(flags & LOOKUP_RCU)) rule_dir = dget(rule->dir);
+                    if (unlikely(renamed && match_rule) && !(flags & (LOOKUP_RCU | LOOKUP_RENAME_TARGET))) rule_dir = dget(rule->dir);
                 }
             }
         }
     }
     rcu_read_unlock();
+
+    /* nothing is renamed onto a file of the driver by whom its rule is for, nor in a folder of the driver. Who is left out
+     * gets the stock file below */
+    if (unlikely((flags & LOOKUP_RENAME_TARGET) && bound) && (has_rule || parent_iop == &nm_dir_iops))
+        return (flags & LOOKUP_RCU) ? -ECHILD : -EPERM;
 
     if (unlikely(renamed && match_rule)) {
         if (flags & LOOKUP_RCU) return -ECHILD;
@@ -930,6 +933,21 @@ static void nm_take_dentry(struct inode *dir, struct dentry *d)
     if (unlikely(!nm_is_our_dops(nm_get_nm_iop(smp_load_acquire(&dir->i_op)), READ_ONCE(d->d_op)))) d_drop(d);
 }
 
+/* d is about to get the name of the entry to in dir, past the lookup below: with a rule for that name it needs the check too */
+static int nm_take_renamed(struct inode *dir, struct dentry *to, struct dentry *d)
+{
+    struct nm_dir_ops *iop;
+    bool has_node;
+
+    rcu_read_lock();
+    iop = nm_get_nm_iop(smp_load_acquire(&dir->i_op));
+    has_node = iop && !iop->sb_pseudo && nm_child_in(rcu_dereference(iop->node), dir, to->d_parent, to->d_name.name, to->d_name.len);
+    rcu_read_unlock();
+    if (likely(!has_node)) return 0;
+    nm_hijack_dentry_ops(dir, d, false);
+    return nm_is_our_dops(iop, READ_ONCE(d->d_op)) ? 0 : -ENOMEM;
+}
+
 static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 {
     const struct inode_operations *orig_iop;
@@ -1139,9 +1157,13 @@ static int nm_hijacked_rename(IDMAP_ARG struct inode *old_dir, struct dentry *ol
     const struct inode_operations *orig_iop;
     struct inode *old_inode = d_inode(old_dentry);
     struct inode *new_inode = d_inode(new_dentry);
+    int err;
 
     if ((old_inode && nm_inode_is_virtual(old_inode)) || (new_inode && nm_inode_is_virtual(new_inode)))
         return -EPERM;
+
+    if ((err = nm_take_renamed(new_dir, new_dentry, old_dentry))) return err;
+    if ((flags & RENAME_EXCHANGE) && (err = nm_take_renamed(old_dir, old_dentry, new_dentry))) return err;
 
     orig_iop = nm_get_real_iop(old_dir);
     if (orig_iop && orig_iop->rename)
@@ -1820,6 +1842,11 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
     }
 
 negative_dentry:
+    /* the filesystem below would take this folder for one of its own */
+    if (flags & LOOKUP_RENAME_TARGET) {
+        int err = nm_inode_permission(dir, MAY_WRITE | MAY_EXEC);
+        return ERR_PTR(err ? err : -EPERM);
+    }
     nm_hijack_dentry_ops(dir, dentry, true);
     d_drop(dentry);
     return NULL;
