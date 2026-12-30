@@ -2922,6 +2922,41 @@ nm_${a}_status=1" || { r=1; break 2; }
         ul_nm module unload "$um/A"; ul_want '/system/app/Own/f B/system/app/Own/f;/system/etc/b B/system/etc/b;'
         ul_end "nm module unload: the files below a link to a folder of another module go, that one's own file at such a path stays"
 
+        # both have the path, one of them through a folder link into the other: the rule belongs to the one whose file it names
+        ul_linked() {
+            ul_new; ul_files A/system/etc/a B/files/dir/f B/files/rep/.replace B/files/rep/h B/system/app/Own/f B/system/app/R/.replace B/system/app/R/h
+            mkdir -p "$um/A/system/app"; ln -s ../../../B/files/dir "$um/A/system/app/Own"; ln -s ../../../B/files/rep "$um/A/system/app/R"
+        }
+        ul_resolved() { sed -e "s|$um/A/system/app/Own/|$um/B/files/dir/|" -e "s|$um/A/system/app/R|$um/B/files/rep|" "$ul/state/rules" > "$ul/rules.new"; mv "$ul/rules.new" "$ul/state/rules"; }
+        for drv in $ul_drivers; do
+            ul_driver "$drv"; ul_linked; ul_load B A; ul_resolved
+            # shellcheck disable=SC2086
+            ul_nm $o module unload "$um/A"; ul_want ''
+        done
+        ul_end "nm module unload: files through a link to a folder of another module go, also where that one has files of its own"
+        ul_new; ul_files A/system/etc/a B/files/rep/.replace B/files/rep/h B/system/app/R/own; mkdir -p "$um/A/system/app"; ln -s ../../../B/files/rep "$um/A/system/app/R"; ul_load B A; ul_resolved
+        ul_nm module unload "$um/B"; ul_want '/system/app/R/h B/files/rep/h;/system/etc/a A/system/etc/a;8 0 0 0 0 /system/app/R B/files/rep;'
+        ul_end "nm module unload: a folder that another module replaces through a link into this one stays replaced, also where this one has files in it"
+        ul_own_files='/system/app/Own/f B/system/app/Own/f;/system/app/R/h B/system/app/R/h;8 0 0 0 0 /system/app/R B/system/app/R;'
+        ul_linked; ul_load A; ul_resolved; ul_load B; ul_nm module unload "$um/A"; ul_want "$ul_own_files"
+        at='a link to the very folder'; ul_linked; ln -sfn ../../../B/system/app/Own "$um/A/system/app/Own"; ln -sfn ../../../B/system/app/R "$um/A/system/app/R"; ul_load B; ul_nm module unload "$um/A"; ul_want "$ul_own_files"
+        at='the file is a link'; ul_new; ul_files A/system/etc/a B/files/x B/files/dir/f; mkdir -p "$um/A/system/app" "$um/B/system/app/Own"; ln -s ../../../B/files/dir "$um/A/system/app/Own"; ln -s ../../../files/x "$um/B/system/app/Own/f"
+        ul_load A B; ul_nm module unload "$um/A"; ul_want '/system/app/Own/f B/system/app/Own/f;'
+        ul_end "nm module unload: the file that another module has at a path stays, also where this one links to a folder of that module"
+        # the other one reaches the folder at this path as well, through a link of its own
+        ul_new; ul_files A/system/etc/a B/files/dir/f; mkdir -p "$um/A/system/app" "$um/B/system/app"; ln -s ../../../B/files/dir "$um/A/system/app/Own"; ln -s ../../files/dir "$um/B/system/app/Own"; ul_load A B
+        sed "s|$um/B/system/app/Own/|$um/B/files/dir/|" "$ul/state/rules" > "$ul/rules.new"; mv "$ul/rules.new" "$ul/state/rules"; ul_nm module unload "$um/A"; ul_want '/system/app/Own/f B/files/dir/f;'
+        ul_end "nm module unload: a file that another module reaches through a link of its own stays"
+        # after an update the rule names the old file: the new one in its place counts
+        for how in deleted KernelSU; do
+            at=$how; ul_linked; ul_load A; ul_resolved; ul_load B; mkdir -p "$ul/copy"; cp -R "$um/B" "$ul/copy/B"
+            if [ "$how" = deleted ]; then ul_replaced B; else ul_stashed B 1700000000000000001; fi
+            rm -rf "$um/B"; mv "$ul/copy/B" "$um/B"; ul_nm module unload "$um/A"
+            [ "$how" = deleted ] && ul_want '/system/app/Own/f B/system/app/Own/f (deleted);/system/app/R/h B/system/app/R/h (deleted);8 0 0 0 0 /system/app/R B/system/app/R (deleted);' ||
+                ul_want '/system/app/Own/f trash/B.1700000000000000001/system/app/Own/f;/system/app/R/h trash/B.1700000000000000001/system/app/R/h;8 0 0 0 0 /system/app/R trash/B.1700000000000000001/system/app/R;'
+        done
+        ul_end "nm module unload: the file of an updated module stays where this one links to a folder of it"
+
         # - a replaced folder in another one: the driver refuses to give the inner one back before the outer one (NM_FAKE_NESTED)
         ul_nested() {
             for drv in $ul_drivers; do for order in "" -r; do

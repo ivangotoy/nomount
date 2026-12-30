@@ -852,16 +852,28 @@ static noinline int nm_in_module(char *path, size_t root_len, int dir)
 /* --- module unload: which rules are the module's --- */
 
 /* Has the module in the folder root something at vpath? With linked, only what a link out of that folder leads to:
- * the driver lists it by its real path, so its rule names another module. */
-static noinline int nm_module_has(const char *root, const char *vpath, int linked, int dir)
+ * the driver lists it by its real path, so its rule names another module. With real, the path in this module that a rule
+ * names, only that file; after an update the one in its place now, or anything when there is none. */
+static noinline int nm_module_has(const char *root, const char *vpath, int linked, int dir, const char *real)
 {
-    char path[PATH_MAX];
-    struct stat st;
+    char path[PATH_MAX], *end;
+    struct stat st, file;
+    int follow = real && dir ? 0 : AT_SYMLINK_NOFOLLOW;
+    if (real) real = strchr(real + (strncmp(real, root, strlen(root)) ? sizeof(NM_TRASH_DIR) : strlen(root)), '/');
+    if (real && (nm_path_join(path, sizeof(path), root, real) || fstatat(AT_FDCWD, path, &file, follow))) {
+        end = strrchr(path, ' ');
+        if (!end || strcmp(end, " (deleted)")) real = NULL;
+        else {
+            *end = '\0';
+            if (fstatat(AT_FDCWD, path, &file, follow)) real = NULL;
+        }
+    }
     if (!realpath(root, path)) return 0;
     size_t len = strlen(path);
     for (int i = 0; i < 2; i++)
-        if (!nm_path_join(path + len, sizeof(path) - len, i ? "/system" : "", vpath + 1) && !lstat(path, &st) &&
-            (!linked || !nm_in_module(path, len, dir))) return 1;
+        if (!nm_path_join(path + len, sizeof(path) - len, i ? "/system" : "", vpath + 1) &&
+            !fstatat(AT_FDCWD, path, &st, follow) && (!linked || !nm_in_module(path, len, dir)) &&
+            (!real || (st.st_ino == file.st_ino && st.st_dev == file.st_dev))) return 1;
     return 0;
 }
 
@@ -894,7 +906,7 @@ static noinline int nm_other_links(const char *vpath, int dir)
     DIR *d = opendir(NM_MODULES_DIR);
     while (d && !found && (e = readdir(d)))
         found = e->d_name[0] != '.' && !nm_path_join(path, sizeof(path), NM_MODULES_DIR, e->d_name) &&
-                nm_module_has(path, vpath, 1, dir);
+                nm_module_has(path, vpath, 1, dir, NULL);
     if (d) closedir(d);
     return found;
 }
@@ -933,7 +945,7 @@ static noinline int nm_read_listed(struct nm_walk *ctx, const char *targets)
             r->next = ctx->listed;
             ctx->listed = r;
             r->mine = nm_real_owner(ctx, r->real, dir) > 0 && (!targets || nm_in_targets(r->vpath, targets)) &&
-                      (h->uid || h->uid_end || nm_module_has(ctx->path, r->vpath, 0, 0) ||
+                      (h->uid || h->uid_end || nm_module_has(ctx->path, r->vpath, 0, h->flags & NM_FLAG_OPAQUE, r->real) ||
                        !nm_other_links(r->vpath, h->flags & NM_FLAG_OPAQUE));
         }
         if (p->arg1 == ~0U || !p->data_size) return 0;
@@ -941,8 +953,8 @@ static noinline int nm_read_listed(struct nm_walk *ctx, const char *targets)
     }
 }
 
-/* The walk of an unload stands at a path with a rule for all UIDs: mark it, but not one of another module that has the
- * path itself, or that this module does not reach through a link. Without such a rule: 0. */
+/* The walk of an unload stands at a path with a rule for all UIDs: mark it, but not one of another module that has this
+ * file there itself, or that this module does not reach through a link. Without such a rule: 0. */
 static noinline int nm_mark_listed(struct nm_walk *ctx, unsigned flags)
 {
     const char *vpath = nm_vpath(ctx);
@@ -951,7 +963,8 @@ static noinline int nm_mark_listed(struct nm_walk *ctx, unsigned flags)
     while (r && (r->hdr.uid || r->hdr.uid_end || strcmp(r->vpath, vpath))) r = r->next;
     if (r && !r->mine)
         r->mine = nm_real_owner(ctx, r->real, dir) >= 0 ||
-                  (!nm_module_has(dir, vpath, 0, 0) && !nm_in_module(ctx->path, ctx->root_len, flags != 0));
+                  (!nm_module_has(dir, vpath, 0, r->hdr.flags & NM_FLAG_OPAQUE, r->real) &&
+                   !nm_in_module(ctx->path, ctx->root_len, flags != 0));
     return r != NULL;
 }
 
