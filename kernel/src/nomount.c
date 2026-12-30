@@ -3594,7 +3594,6 @@ static int nm_del_one_rule_locked(const char *path, u16 len, unsigned int uid, u
             if (!err || ((node->flags & NM_NODE_HAS_ANCHOR) && err != -ENOENT && err != -ENOTDIR)) return err;
             /* no stock folder there now, one above covers it: only the children need this one, until that one goes */
             if (old->uid_count && (node->flags & NM_NODE_HAS_ANCHOR)) {
-                if (err != -ENOENT) return err;
                 nm_publish_rules_locked(node, &nm_virtual_parent_rules, old);
                 nm_invalidate_cached_child(node->path, node->path_len);
                 return 0;

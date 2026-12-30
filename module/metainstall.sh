@@ -104,6 +104,11 @@ nm_hot_load() {
 	loaded=0
 	had=$(nm_rules)
 	"$NM_INTERNAL" module load "$MODDIR_INTERNAL" >/dev/null 2>&1 || loaded=1
+	# from here on it is injected, also when the boot had left it out
+	if [ -f "$NMDATA_INTERNAL/.skipped_modules" ]; then
+		skipped=$(grep -vxF -- "$MODID" "$NMDATA_INTERNAL/.skipped_modules")
+		printf '%s\n' "$skipped" > "$NMDATA_INTERNAL/.skipped_modules"
+	fi
 	nm_put_back "$had" || loaded=1
 	return "$loaded"
 }

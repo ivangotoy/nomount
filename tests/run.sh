@@ -1981,6 +1981,10 @@ for c in skip_mount disable remove; do
         hi_nm rule add /system/etc/both.conf "$m/system/etc/both.conf"'; hi_see
     hi_is "hot install: the rule that an earlier module with $c set itself stays" "both=aa added=new dropped=stock other=other same=same" "$hi_seen"
 done
+# shellcheck disable=SC2016
+hi_run HI_BEFORE='printf "aa\nsnd\nsnd2\n" > "$HI/adb/nomount/.skipped_modules"' HI_AFTER='tr "\n" " " < "$HI/adb/nomount/.skipped_modules" > "$HI/list"'
+if [ "$(cat "$HI/list" 2> /dev/null)" = "aa snd2 " ]; then ok "hot install: the module is taken off the list of those that the boot left out"
+else bad "hot install, the list of those that the boot left out: $(cat "$HI/list" 2>&1)"; fi
 # KernelSU makes the flag of a module anew at the boot that installs its update, just before the injection
 for c in disable remove; do
     # shellcheck disable=SC2016

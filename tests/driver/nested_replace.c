@@ -628,3 +628,18 @@ CASE(tmpfs_mounted_below, "a file on a tmpfs below a folder, the folder is repla
     must(rule_del(so));
     expect_str("no rule is left", rules(), "");
 }
+CASE(uid_rule_below_file, "a rule for one uid is deleted while a file is in the place of the folder above, a file lies below it")
+{
+    const char *lib = "/system/app/Foo/lib", *so = "/system/app/Foo/lib/n.so";
+
+    boot();
+    make_file("/system/app/Foo/lib/stock.so", "stock"); make_file("/data/adb/modules/m/n.so", "file of m"); make_file("/data/local/tmp/file", "file of u");
+    must(rule(so, "/data/adb/modules/m/n.so"));
+    must(rule_for(lib, "/data/local/tmp/file", 0, ONLY(10123)));
+    must(rule("/system/app/Foo", "/data/adb/modules/m/n.so"));
+    expect_ok("the rule for the uid is deleted", rule_del_for(lib, ONLY(10123)));
+    must(rule_del("/system/app/Foo"));
+    expect_str("the uid", ls(10123, lib), "n.so stock.so");
+    must(rule_del(so));
+    expect_str("no rule is left", rules(), "");
+}
