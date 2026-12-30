@@ -131,6 +131,45 @@ CASE(others_exchange, "an excluded app exchanges two of its files, one or both w
         expect_str(text("%d: the app", i), text("%s, %s", cat(APP, a), cat(APP, b)), "stock b, stock a");
     }
 }
+/* two folders of the app; the one it starts in has rules too, else the driver is not asked */
+static void two_folders(int kind)
+{
+    box(kind, 0);
+    own(make_dir("/box/two", 0777)); own_file("/box/two/f", "stock 2"); own_file("/box/two/g", "stock g");
+    make_file("/data/mod/new2", "module 2");
+    must(uid_exclude(APP));
+    must(rule(IN "/f", "/data/mod/new"));
+}
+static void others_two_folders(int kind)
+{
+    two_folders(kind);
+    must(rule("/box/two/g", "/data/mod/new2"));
+    must(rule_hide("/box/two/f"));
+    expect_str("rename", renamed(APP, IN "/tmp", "/box/two/g"), "ok");
+    expect_str("another app", cat(OTHER, "/box/two/g"), "module 2");
+    expect_str("the app", cat(APP, "/box/two/g"), "of the app");
+    expect_str("rename onto the hidden name", renamed(APP, IN "/f", "/box/two/f"), "ok");
+    expect_str("another app, the hidden name", cat(OTHER, "/box/two/f"), "ENOENT");
+    expect_str("another app, the name it came from", cat(OTHER, IN "/f"), "module");
+    expect_str("the app, the hidden name", cat(APP, "/box/two/f"), "stock");
+}
+CASE(others_two_folders_ext4, "ext4: an excluded app renames from a folder with rules onto names with a rule in another folder: the others keep the rules of both") { others_two_folders(FS_EXT4); }
+CASE(others_two_folders_fuse, "FUSE: an excluded app renames from a folder with rules onto names with a rule in another folder: the others keep the rules of both") { others_two_folders(FS_FUSE); }
+CASE(others_exchange_two_folders, "an excluded app exchanges two names with a rule in two folders: the others keep the module's file at both")
+{
+    two_folders(FS_EXT4);
+    must(rule("/box/two/f", "/data/mod/new2"));
+    expect_str("exchange", renamed_with(APP, IN "/f", "/box/two/f", RENAME_EXCHANGE), "ok");
+    expect_str("another app", text("%s, %s", cat(OTHER, IN "/f"), cat(OTHER, "/box/two/f")), "module, module 2");
+    expect_str("the app", text("%s, %s", cat(APP, IN "/f"), cat(APP, "/box/two/f")), "stock 2, stock");
+}
+CASE(others_exchange_no_rules, "an excluded app exchanges a name with a rule with a file in a folder without rules: the others keep the module's file")
+{
+    two_folders(FS_EXT4);
+    expect_str("exchange", renamed_with(APP, IN "/f", "/box/from/tmp", RENAME_EXCHANGE), "ok");
+    expect_str("another app", text("%s, %s", cat(OTHER, IN "/f"), cat(OTHER, "/box/from/tmp")), "module, stock");
+    expect_str("the app", text("%s, %s", cat(APP, IN "/f"), cat(APP, "/box/from/tmp")), "of the app, stock");
+}
 CASE(others_folder, "an excluded app renames its folder onto the name of a folder rule: the others keep the module's folder")
 {
     box(FS_EXT4, 0);
@@ -149,6 +188,22 @@ CASE(others_folder, "an excluded app renames its folder onto the name of a folde
         expect_str("the app reads", cat(APP, text("%s/mine", d)), "of the app");
         expect_str("another app, after the app", ls(OTHER, d), "in");
     }
+}
+CASE(others_casefold_folder, "an excluded app renames its case-insensitive folder onto a name with a rule: the folder stays case-insensitive, a deleted file is gone in each spelling")
+{
+    struct task_struct *was;
+    box(FS_F2FS, CASEFOLD);
+    own(make_casefold(IN "/mine"))->mode = S_IFDIR | 0777;
+    own_file(IN "/mine/note", "of the app");
+    must(uid_exclude(APP));
+    must(rule(IN "/d", "/data/mod/dir"));
+    expect_str("rename", renamed(APP, IN "/mine", IN "/d"), "ok");
+    expect_str("the file in two spellings", text("%s, %s", cat(APP, IN "/d/note"), cat(APP, IN "/d/NOTE")), "of the app, of the app");
+    was = as(APP);
+    expect_ok("delete", sys_unlink(IN "/d/note"));
+    current = was;
+    expect_str("deleted, in two spellings", text("%s, %s", cat(APP, IN "/d/note"), cat(APP, IN "/d/NOTE")), "ENOENT, ENOENT");
+    expect_str("another app", ls(OTHER, IN "/d"), "in");
 }
 CASE(others_open_file, "an excluded app has the file open that it renames onto a name with a rule: the others have the module's file, the app goes on writing its own")
 {
@@ -403,6 +458,34 @@ CASE(answer_from_elsewhere, "an excluded app renames a file from a folder withou
     drop_caches();
     expect_str("another app, from the disk again", cat(OTHER, IN "/f"), "module");
 }
+
+/* a rule for some uids lies in a folder that is not on the disk: the driver makes it, and only they see it */
+static void made_for_others(int kind, struct scope s)
+{
+    boot();
+    mount_fs(kind, "/box", 0);
+    make_file("/data/mod/new", "module");
+    for (int i = 0; i < 4; i++) {
+        const char *src = i % 2 ? "file" : "folder", *got[2], *what = text("%s of a %s", how_name[i / 2], src);
+        for (int with = 0; with < 2; with++) {
+            const char *top = text("/box/%s%d", with ? "with" : "without", i), *to = text("%s/made", top), *res;
+            own(make_dir(top, 0777)); own(make_dir(text("%s/folder", top), 0777));
+            own_file(text("%s/file", top), "of the app");
+            if (with) {
+                must(rule_for(text("%s/new", to), "/data/mod/new", 0, s.w));
+                expect_str("the uid of the rule", ls(s.in, to), "new");
+                expect_str("the app before", ls(APP, top), "file folder");
+            }
+            res = renamed_with(APP, text("%s/%s", top, src), to, how[i / 2]);
+            got[with] = text("%s; %s; made is: %s", res, ls(APP, top), look(APP, to));
+            if (with) expect_str(text("%s: the uid of the rule afterwards", what), cat(s.in, text("%s/new", to)), "module");
+        }
+        expect_str(what, got[1], got[0]);
+    }
+}
+CASE(answer_made_folder, "an app renames to the name of a folder that the driver made for another uid and that this one has used: answer and files as without rules") { made_for_others(FS_EXT4, (struct scope){ ONLY(OTHER), OTHER }); }
+CASE(answer_made_folder_fuse, "FUSE: an app renames to the name of a folder that the driver made for another uid and that this one has used: answer and files as without rules") { made_for_others(FS_FUSE, (struct scope){ ONLY(OTHER), OTHER }); }
+CASE(answer_made_folder_range, "an app renames to the name of a folder that the driver made for a range of uids and that one of them has used: answer and files as without rules") { made_for_others(FS_EXT4, (struct scope){ UIDS(OTHER, 10199), OTHER }); }
 
 /* ---- into a folder that a rule put on a writable partition: its inode is the driver's ---- */
 /* /data/app of the app holds the folder "big" of the module, which the app may write */
@@ -697,6 +780,41 @@ CASE(between_folders, "a file goes from a folder with rules to one without and b
         expect_str("its file", text("%s %s", cat(APP, IN "/d/x"), cat(OTHER, IN "/d/x")), "x x");
         expect_str("the folder goes", renamed(uids[i], IN "/d", "/box/from/d"), "ok");
         expect_str("its file", text("%s %s", cat(APP, "/box/from/d/x"), cat(OTHER, "/box/from/d/x")), "x x");
+    }
+}
+CASE(out_to_fuse, "FUSE: a file goes onto a name with a rule and on into a folder without rules: FUSE is asked again there, a file that its server deleted or replaced is not shown any more")
+{
+    for (int replaced = 0; replaced < 2; replaced++) {
+        const char *out = text("/box/from/out%d", replaced), *name = strrchr(out, '/') + 1;
+        struct task_struct *was;
+        struct file *open;
+        struct node *dir;
+        if (!replaced) {
+            box(FS_FUSE, 0);
+            must(uid_exclude(APP));
+            must(rule(IN "/f", "/data/mod/new"));
+        }
+        own_file(text(IN "/save%d", replaced), "of the app");
+        fuse_no_timeout = true; /* the open file keeps the entry in the cache all the same */
+        was = as(APP);
+        open = sys_open(text(IN "/save%d", replaced), O_RDONLY, 0);
+        if (IS_ERR(open)) case_error("open: %s", error_name(PTR_ERR(open)));
+        current = was;
+        expect_str("rename onto the name with the rule", renamed(APP, text(IN "/save%d", replaced), IN "/f"), "ok");
+        expect_str("rename out", renamed(APP, IN "/f", out), "ok");
+        expect_str("the file there", text("%s, %s", cat(APP, out), cat(OTHER, out)), "of the app, of the app");
+        dir = disk_node("/box/from");
+        remove_entry(dir, find_entry(dir, name, strlen(name)));
+        if (replaced) {
+            struct node *n = own(new_node(dir->sb, S_IFREG | 0666));
+            n->data = strdup("next");
+            n->length = n->size = 4;
+            add_entry(dir, name, strlen(name), n);
+        }
+        expect_str("after the server's change", text("%s, %s", cat(APP, out), cat(OTHER, out)), replaced ? "next, next" : "ENOENT, ENOENT");
+        was = as(APP);
+        sys_close(open);
+        current = was;
     }
 }
 CASE(stock_moved_away, "an excluded app renames the stock file behind a rule away: everybody has it at the new name, the others the module's at the old one")

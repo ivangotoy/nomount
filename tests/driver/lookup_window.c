@@ -250,6 +250,29 @@ CASE(same_entry, "the first look and every further one of apps with the rule use
     for (int i = 0; i < 4; i++) sys_close(f[i]);
 }
 
+/* the inode is still in memory when the entry is made a second time: another app has the file open */
+static void open_elsewhere(const char *path, const char *stock)
+{
+    const struct place p = { path, "/data/mod/file", 0, cat, stock, "module" };
+    struct file *open;
+    must(rule(p.path, p.real));
+    must(uid_exclude(EXCLUDED));
+    open = opened_by(OTHER, p.path, O_RDONLY);
+    sees("which takes the entry out of the cache", &p, EXCLUDED, false);
+    in_the_window(&p, EXCLUDED, false);
+    sys_close(open);
+}
+CASE(open_stock_file_seen, "a replaced stock file that another app has open: an excluded app opens it just when its entry is made again") { boot(); files(); open_elsewhere(stock_file.path, stock_file.stock); }
+CASE(open_new_file_seen, "the same with a name that only a module has") { boot(); files(); open_elsewhere(new_file.path, new_file.stock); }
+CASE(open_fuse_file_seen, "the same with a file of a module on FUSE")
+{
+    boot();
+    files();
+    mount_fs(FS_FUSE, "/sdcard", 0);
+    make_file("/sdcard/there", "stock");
+    open_elsewhere("/sdcard/there", "stock");
+}
+
 /* a folder in use has an entry that d_splice_alias() gives back in place of the new one */
 static void entry_comes_back(const char *path, const char *stock)
 {

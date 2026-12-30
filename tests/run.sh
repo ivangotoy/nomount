@@ -598,6 +598,16 @@ for xl in "empty|" "zero bytes|$xl_zero" 'cut off in the first uid|[{"uid":"101'
     at="$at, Safe Mode"; touch "$D/disable"; xl_boot; xl_is ''
 done
 ex_end "service.sh: saved exclusions that are no list: no uid is sent, the isolated switch is, and in Safe Mode nothing$ex_in"
+# at every boot, not only at the first one, and the file stays: the page can still read a list of another shape
+for xl in "empty|" 'the first byte|[' 'cut off in the first uid|[{"uid":"101' 'another shape|[ { "uid": "10123", "label": "Bank", "pkg": "p.bank" } ]'; do
+    xl_list "${xl#*|}"; cp "$D/.exclusion_list.json" "$W/ex.before"
+    for n in 1 2; do
+        at="${xl%%|*}, boot $n"; xl_boot
+        [ -n "$xl_sent" ] || xl_said || ex_bad="$ex_bad [$at: no uid is sent, log '$(cut -c 1-120 "$W/ex.kmsg")']"
+        cmp -s "$D/.exclusion_list.json" "$W/ex.before" || ex_bad="$ex_bad [$at: the file is '$(cut -c 1-80 "$D/.exclusion_list.json" 2>&1)']"
+    done
+done
+ex_end "service.sh: saved exclusions that are no list are an error at the second boot too, and the file stays as it is$ex_in"
 at='[]'; xl_list '[]'; xl_boot; xl_is '' silent
 at='[] and a newline'; xl_list '[]\n'; xl_boot; xl_is '' silent
 at='[] with packages.list'; xl_list '[]'; printf "$ex_pk" > "$W/packages.list"; xl_boot; xl_is '' silent

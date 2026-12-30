@@ -324,6 +324,36 @@ CASE(mount_stays, "a filesystem mounted on a folder that one app may not see sta
     must(rule_del_for("/sys/fs/bpf", ONLY(OTHER)));
     reads("without the rule", OTHER, "/sys/fs/bpf/map", "map");
 }
+CASE(file_mount_stays, "a file mounted on a name that one app may not see stays there for the others when that app asks for it")
+{
+    boot_kernfs();
+    make_file("/data/mod/over", "mounted");
+    EACH_TREE(i) {
+        const char *path = AT(i, "state");
+        must(rule_for(path, NULL, HIDE, ONLY(OTHER)));
+        bind_mount("/data/mod/over", path);
+        for (int n = 0; n < 3; n++) {
+            reads("root", 0, path, "mounted");
+            reads("another app", EXCLUDED, path, "mounted");
+            (void)cat(OTHER, path);
+        }
+    }
+}
+CASE(real_file_here, "a rule leads to a file on sysfs or cgroup: the filesystem keeps its own operations, and a rule with a file of a module on it still answers EOPNOTSUPP")
+{
+    boot_kernfs();
+    EACH_TREE(i) {
+        struct super_block *sb = disk_node(trees[i].top)->sb;
+        const struct super_operations *own = sb->s_op;
+        const char *from = text("/system/etc/real%d", i);
+        must(rule(from, AT(i, "state")));
+        reads("the rule that leads there", OTHER, from, "stock");
+        expect_int("its own operations", sb->s_op == own, 1);
+        must(rule(AT(i, "other"), "/data/mod/new"));
+        reads("a rule on it", OTHER, AT(i, "other"), "EOPNOTSUPP");
+        expect_int("its own operations", sb->s_op == own, 1);
+    }
+}
 CASE(included_again, "an app that is no longer excluded does not see the hidden name once the caches are gone")
 {
     boot_kernfs();
