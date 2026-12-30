@@ -3065,7 +3065,7 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
 {
     struct nm_node *node;
     struct nm_rule_array *old, *array;
-    int pos = 0, new_count;
+    int pos = 0, new_count, err;
     bool stub_virtual = false;
 
     while (len > 1 && path[len - 1] == '/') len--;
@@ -3077,8 +3077,11 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
 
     if (rcu_access_pointer(node->children) && ((old->rules[pos].flags & NM_FLAG_IS_DIR) || !pos || old->uid_count == old->count)) {
         if (old->rules[pos].flags & NM_FLAG_VIRTUAL_DIR) return 0;
-        if (old->count == 1 && (node->flags & NM_NODE_HAS_ANCHOR))
-            return nm_revert_to_anchor_locked(node, old);
+        if (old->count == 1 && (node->flags & NM_NODE_HAS_ANCHOR)) {
+            err = nm_revert_to_anchor_locked(node, old);
+            /* no stock folder there now, the one above is replaced as well: only the children need this one */
+            if (err != -ENOENT && err != -ENOTDIR) return err;
+        }
         if (!old->uid_count) {
             nm_publish_rules_locked(node, &nm_virtual_parent_rules, old);
             return 0;
