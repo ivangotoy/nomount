@@ -47,6 +47,10 @@ done
 if have node; then check "node --check module/webroot/index.js" node --check "$R/module/webroot/index.js"
 else skp "node --check module/webroot/index.js (node missing)"; fi
 if have node; then check "WebUI: shell commands quote or number-check every value, writers, translation keys, start-up locale" node "$R/tests/webui_exec.js" "$R/module/webroot/index.js"
+    # the rows that webui_exec.js prints by name
+    grep '^row-' "$W/out" > "$W/rows"
+    while read -r row text; do if [ "$row" = row-ok ]; then ok "WebUI: $text"; else bad "WebUI: $text"; fi; done < "$W/rows"
+    [ -s "$W/rows" ] || bad "WebUI: webui_exec.js ended before its named rows"
 else skp "WebUI shell command check (node missing)"; fi
 
 # --- build() downloads are pinned and hash-checked
@@ -564,6 +568,60 @@ printf '#!/bin/sh\nexit 1\n' > "$S/mv"; chmod +x "$S/mv"; PACKAGES_LIST="$W/pack
 if [ "$(grep '^uid' "$L")" = "$(printf 'uid del 10234\nuid add 10301')" ] && [ "$(ls -A "$D")" = .exclusion_list.json ] &&
    [ "$(cat "$D/.exclusion_list.json")" = '[{"uid":"10234","label":"Bank","pkg":"p.bank"}]' ]; then ok "service.sh: a new uid is excluded also when it cannot be saved"
 else bad "service.sh with a list that cannot be written"; cat "$W/script.out" "$L"; ls -A "$D"; fi
+
+# what service.sh says of the saved exclusions: a list that a power cut left empty, full of zero bytes or without a whole entry
+# is an error in the kernel log, else nothing is. $X is the module with a file for /dev/kmsg; the kernel refuses a longer write
+# there than 976 bytes (devkmsg_write in 5.10: 1024 less the prefix of 48), then the line is lost
+X="$W/exmod"; cp -R "$M" "$X"
+for f in service common; do sed "s|>>* */dev/kmsg|>> \"$W/ex.kmsg\"|" "$M/$f.sh" > "$X/$f.sh"; done
+xl_boot() { : > "$L"; : > "$W/ex.kmsg"; LC_ALL=C PACKAGES_LIST="$W/packages.list" $ex_sh "$X/service.sh" > "$W/script.out" 2>&1; xl_sent=$(grep '^uid' "$L" | tr '\n' ' '); }
+xl_list() { reset_state; rm -f "$W/packages.list"; printf "$1" > "$D/.exclusion_list.json"; } # the text is a format: \0 is a zero byte
+xl_said() { LC_ALL=C awk '/^<3>nomount: ./ && length($0) < 976 { n = 1 } END { exit !n }' "$W/ex.kmsg"; }
+xl_is() { # what is sent, then "silent" when nothing may be in the log
+    [ "$xl_sent" = "$1" ] && { [ "${2:-}" != silent ] || [ ! -s "$W/ex.kmsg" ]; } || ex_bad="$ex_bad [$at: sent '$(printf %s "$xl_sent" | cut -c 1-80)', log '$(cut -c 1-120 "$W/ex.kmsg")']"
+}
+xl_a='[{"uid":"10123","label":"A ] \320\221","pkg":"p.a"}'; xl_b="$xl_a"',{"uid":"10456","label":"B","pkg":"p.b"}'
+xl_zero=$(printf '%060d' 0 | sed 's/0/\\0/g'); xl_long=$(printf '%05000d' 0)
+for ex_sh in sh "env ASH_STANDALONE=1 busybox ash" mksh; do
+case $ex_sh in *busybox*) xl_t=busybox ex_in=' (BusyBox)' ;; mksh) xl_t=mksh ex_in=' (mksh)' ;; *) xl_t=sh ex_in= ;; esac
+have "$xl_t" || { skp "service.sh: what it says of the saved exclusions in $xl_t ($xl_t missing)"; continue; }
+for xl in "empty|" "zero bytes|$xl_zero" "a page of zero bytes|$xl_zero$xl_zero$xl_zero$xl_zero$xl_zero" 'the first byte|[' 'cut off in the first uid|[{"uid":"101' "other text|$xl_long"; do
+    at=${xl%%|*}
+    for xl_p in '' "$ex_pk"; do
+        xl_list "${xl#*|}"; [ -z "$xl_p" ] || printf "$xl_p" > "$W/packages.list"
+        xl_boot; xl_said || ex_bad="$ex_bad [$at${xl_p:+, packages.list there}: log '$(cut -c 1-120 "$W/ex.kmsg")']"
+    done
+done
+ex_end "service.sh: saved exclusions that are no list are an error in the kernel log$ex_in"
+for xl in "empty|" "zero bytes|$xl_zero" 'cut off in the first uid|[{"uid":"101' "other text|$xl_long"; do
+    at=${xl%%|*}; xl_list "${xl#*|}"; touch "$D/.block_isolated_uids"; xl_boot; xl_is 'uid block_isolated on '
+    at="$at, Safe Mode"; touch "$D/disable"; xl_boot; xl_is ''
+done
+ex_end "service.sh: saved exclusions that are no list: no uid is sent, the isolated switch is, and in Safe Mode nothing$ex_in"
+at='[]'; xl_list '[]'; xl_boot; xl_is '' silent
+at='[] and a newline'; xl_list '[]\n'; xl_boot; xl_is '' silent
+at='[] with packages.list'; xl_list '[]'; printf "$ex_pk" > "$W/packages.list"; xl_boot; xl_is '' silent
+at='no file'; reset_state; xl_boot; xl_is '' silent
+ex_end "service.sh: a list without entries and no list at all are no error$ex_in"
+at='two entries'; xl_list "$xl_b]"; xl_boot; xl_is 'uid add 10123 10456 ' silent
+at='one entry and a newline'; xl_list '[{"uid":"10123"}]\n'; xl_boot; xl_is 'uid add 10123 ' silent
+at='names'; xl_list '[{"uid":"10123","label":"[]","pkg":"p.a"},{"uid":"10456","label":"\\"}]","pkg":"p.b"},{"uid":"10789","label":"[{ \\\\ 銀行 بنك 🏦","pkg":"p.c"}]'
+xl_boot; xl_is 'uid add 10123 10456 10789 ' silent
+at='new uid'; xl_list '[{"uid":"10234","label":"[","pkg":"p.bank"}]'; printf "$ex_pk" > "$W/packages.list"; xl_boot; xl_is 'uid del 10234 uid add 10301 ' silent
+at='400 entries'; reset_state; awk 'BEGIN { for (i = 0; i < 400; i++) printf "%s{\"uid\":\"%d\",\"label\":\"App %d\",\"pkg\":\"p.app%d\"}", (i ? "," : "["), 10100 + i, i, i; printf "]" }' > "$D/.exclusion_list.json"
+xl_boot; xl_is "uid add $(awk 'BEGIN { for (i = 0; i < 400; i++) printf "%d ", 10100 + i }')" silent
+ex_end "service.sh: a whole list is no error, whatever the names in it are$ex_in"
+# a uid that is cut off can be that of another app: it is not sent
+for xl in 'before the quote that ends the first uid|[{"uid":"10123|' 'after it|[{"uid":"10123"|10123 ' "in a name, inside a letter|${xl_a%\\221*}|10123 " "between two entries|$xl_a,|10123 " \
+    "before the quote that ends the second uid|$xl_a,{\"uid\":\"10456|10123 " "after it|$xl_a,{\"uid\":\"10456\"|10123 10456 " "zero bytes from the second uid on|$xl_a,{\"uid\":\"10456$xl_zero|10123 " \
+    "before the last brace|${xl_b%?}|10123 10456 " "before the last bracket|$xl_b|10123 10456 "; do
+    at="cut off ${xl%%|*}"; xl=${xl#*|}; xl_list "${xl%|*}"; xl=${xl##*|}
+    xl_boot; xl_is "${xl:+uid add $xl}"
+done
+at='cut off, new uid'; xl_list '[{"uid":"10234","label":"Bank","pkg":"p.bank"},{"uid":"104'; printf "$ex_pk" > "$W/packages.list"
+xl_boot; xl_is 'uid del 10234 uid add 10301 '; at="$at, next boot"; xl_boot; xl_is 'uid add 10301 '
+ex_end "service.sh: a list whose end is cut off keeps every entry it has$ex_in"
+done
 
 # file locks (nm --try-lock on fd 9): a free lock is taken, a held one is polled until the timeout
 reset_state
@@ -3676,6 +3734,13 @@ grep -i 'unload' "$R/README.md" | grep -qi 'script' &&
     ok "README: nm module unload also removes the rules that a module's scripts added" || bad "README: no line on unload names the rules that a module's scripts added"
 grep -i 'unload' "$R/README.md" | grep -qiE '(an)?other module' &&
     ok "README: the file of another module after an unload" || bad "README: no line on unload says what becomes of the file of another module"
+
+# --- what README.md says on exclusions: a paragraph or list on them, outside the table of the nm commands, names the isolated
+# processes of an app together with the switch for them. Which words it uses is its own matter
+if awk 'BEGIN { RS = "" } { n = split(tolower($0), l, "\n"); t = ""; for (i = 1; i <= n; i++) if (l[i] !~ /^\|/) t = t " " l[i]
+    if (t ~ /exclu|uid filter/ && t ~ /isolated ?process/ && t ~ /block.isolated/) found = 1 } END { exit !found }' "$R/README.md"; then
+    ok "README: an exclusion leaves the isolated processes of the app open while their switch is off"
+else bad "README: what it says on exclusions does not name the switch for the isolated processes of an app"; fi
 
 # --- release cleanup (module-ci.sh release): delete only a release the forge still reports as a draft.
 # The publish PATCH may be applied by the forge while its reply is lost; deleting on "PUBLISHED != 1"

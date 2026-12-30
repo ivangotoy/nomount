@@ -49,6 +49,7 @@
   "blocked_saved": "Enregistré. Échec du blocage à l'exécution.",
   "blocked_already": "Déjà bloqué",
   "blocked": "Bloqué : {{name}}",
+  "isolated_open": "Les processus isolés voient encore les fichiers modifiés : « {{name}} » est désactivé",
   "error_blocking": "Erreur au blocage",
   "error_unblocking": "Erreur au déblocage",
   "error_loading_exclusions": "Erreur au chargement des exclusions",

@@ -48,6 +48,7 @@
   "blocked_saved": "Tersimpan; pemblokiran runtime gagal",
   "blocked_already": "Sudah diblokir",
   "blocked": "Diblokir: {{name}}",
+  "isolated_open": "Proses terisolasi masih melihat file yang diubah: \"{{name}}\" nonaktif",
   "apps_added": "{{count}} aplikasi ditambahkan",
   "error_blocking": "Gagal memblokir",
   "error_unblocking": "Gagal membuka blokir",

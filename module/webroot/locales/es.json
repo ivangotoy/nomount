@@ -48,6 +48,7 @@
   "blocked_saved": "Guardado; fallo en runtime",
   "blocked_already": "Ya bloqueado",
   "blocked": "Bloqueado: {{name}}",
+  "isolated_open": "Los procesos aislados aún ven los archivos modificados: «{{name}}» está desactivado",
   "apps_added": "Apps añadidas: {{count}}",
   "error_blocking": "Error al bloquear",
   "error_unblocking": "Error al desbloquear",

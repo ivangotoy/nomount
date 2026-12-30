@@ -79,7 +79,7 @@ NoMount is distributed as a **Metamodule** for KernelSU (and forks) and APatch (
 
 The NoMount module includes a built-in **WebUI** that allows you to easily control the kernel subsystem without touching the terminal:
 * **Hot Load/Unload:** Enable or disable modules on the fly without rebooting.
-* **App Exclusion (UID Isolation):** Select specific apps (like banking apps or anti-cheats) from a list. The WebUI extracts their UID and isolates them, ensuring they only see the stock, untouched filesystem.
+* **App Exclusion (UID Isolation):** Select specific apps (like banking apps or anti-cheats) from a list. The WebUI extracts their UID and isolates them, ensuring they only see the stock, untouched filesystem. An excluded app can still read the injected files through an isolated process of its own (`android:isolatedProcess`) while the switch **Block Isolated UIDs** (`nm uid block_isolated`) is off; the switch acts on the isolated processes of all apps.
 * **Global Flush:** Instantly clear all redirection rules.
 
 ### Do I need a custom kernel?

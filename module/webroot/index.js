@@ -1177,10 +1177,11 @@ function parseExclusionsJson(text) {
     } catch (e) { return []; }
 }
 
+// on the disk before the rename, as in service.sh: a power cut would leave an empty list
 async function writeExclusionsJson(dataArray) {
     const jsonStr = JSON.stringify(dataArray);
     const b64 = btoa(unescape(encodeURIComponent(jsonStr))); 
-    const cmd = `mkdir -p ${NM_DATA} && echo ${shellQuote(b64)} | base64 -d > ${FILES.exclusions}.tmp && mv -f ${FILES.exclusions}.tmp ${FILES.exclusions} || { rm -f ${FILES.exclusions}.tmp; false; }`;
+    const cmd = `mkdir -p ${NM_DATA} && echo ${shellQuote(b64)} | base64 -d > ${FILES.exclusions}.tmp && sync && mv -f ${FILES.exclusions}.tmp ${FILES.exclusions} || { rm -f ${FILES.exclusions}.tmp; false; }`;
     return await exec(cmd);
 }
 
@@ -1685,6 +1686,8 @@ async function addExclusion(uid, label, pkg) {
         if (!blocked) showToast(translate('blocked_saved'));
         else if (alreadySaved) showToast(translate('blocked_already'));
         else showToast(translate('blocked', { name: label === `UID: ${uidStr}` ? label : `${label} (UID: ${uidStr})` }));
+        // the uid of an isolated process is not that of its app: only the switch covers it
+        if ((await exec(`${NM_BIN} uid block_isolated`)).stdout.trim() === '0') showToast(translate('isolated_open', { name: translate('block_isolated_uids') }));
     } catch { showToast(translate('error_blocking')); }
 
     await loadExclusions();
@@ -2527,6 +2530,7 @@ function initDelegationAndAttach() {
                         return await blockUids([...uidsBash]);
                     });
                     showToast(!blocked ? translate('blocked_saved') : translate('apps_added', { count: appsToSave.size }));
+                    if ((await exec(`${NM_BIN} uid block_isolated`)).stdout.trim() === '0') showToast(translate('isolated_open', { name: translate('block_isolated_uids') }));
                 } catch { showToast(translate('error_blocking') || 'Error'); }
                 await loadExclusions();
             }

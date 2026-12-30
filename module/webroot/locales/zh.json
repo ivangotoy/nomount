@@ -48,6 +48,7 @@
   "blocked_saved": "已保存；运行时排除失败",
   "blocked_already": "已排除",
   "blocked": "已排除: {{name}}",
+  "isolated_open": "隔离进程仍能看到修改后的文件：“{{name}}”已关闭",
   "apps_added": "已添加 {{count}} 个应用",
   "error_blocking": "排除出错",
   "error_unblocking": "解除排除出错",

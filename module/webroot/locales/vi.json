@@ -48,6 +48,7 @@
   "blocked_saved": "Đã lưu; áp dụng runtime thất bại",
   "blocked_already": "Đã chặn",
   "blocked": "Đã chặn: {{name}}",
+  "isolated_open": "Tiến trình biệt lập vẫn thấy các tệp đã sửa đổi: \"{{name}}\" đang tắt",
   "apps_added": "Đã thêm {{count}} ứng dụng",
   "error_blocking": "Lỗi khi chặn",
   "error_unblocking": "Lỗi khi bỏ chặn",

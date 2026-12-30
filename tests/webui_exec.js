@@ -1540,7 +1540,8 @@ esac
 
         // nm: a uid that is there already is refused with EEXIST, one that is not there with ENOENT; nm goes on with the
         // next uid, names the first errno and ends with 1; a uid it cannot parse refuses the whole call before the first.
-        // nm.refuse holds uids the driver has no memory for, nm.dead stands for a driver that was unloaded
+        // nm.refuse holds uids the driver has no memory for, nm.dead stands for a driver that was unloaded; isolated is what the
+        // driver says to block_isolated: 0, 1, refused (it does not know the question: EINVAL) or silent (no text, no error)
         fs.writeFileSync(at('adb/modules/nomount/bin/nm'), `#!/bin/sh
 D=$T/driver; rc=0; err=
 echo "$*" >> "$T/nm.log"
@@ -1564,8 +1565,17 @@ case "$1 $2" in
     done ;;
 "uid list") sep=; echo "["; while read -r x; do printf '%s  %s' "$sep" "$x"; sep=',
 '; done < "$D"; printf '\\n]\\n' ;;
-"uid clear") : > "$D" ;;
-"uid block_isolated") echo 0 ;;
+"uid clear"|"clear all") : > "$D" ;;
+"uid block_isolated")
+    read -r iso < "$T/isolated"
+    case \${3-}:$iso in
+    *:refused) refuse 22 ;;
+    on:*|1:*) echo 1 > "$T/isolated" ;;
+    off:*|0:*) echo 0 > "$T/isolated" ;;
+    :silent) ;;
+    :*) echo "$iso" ;;
+    *) echo "nm: block_isolated takes on/1 or off/0" >&2; exit 1 ;;
+    esac ;;
 "module list") echo '{"mods":[]}' ;;
 "version ") echo test ;;
 esac
@@ -1620,6 +1630,15 @@ done < "$T/packages"
 exit 0
 `, { mode: 0o755 });
         fs.writeFileSync(at('bin/cmd'), '#!/bin/sh\n[ "$1" = package ] && { shift; exec pm "$@"; }\nexit 20\n', { mode: 0o755 });
+
+        // the disk: what a power cut leaves of the exclusions is what the last sync has seen. sync takes no notice of file
+        // names, as in toybox; fsync writes the files it is given. mv notes in "cuts" whether the text that replaces the list
+        // was on the disk by then ("whole") or not ("lost": the list is empty or full of zero bytes after a power cut)
+        const SYNC = '#!/bin/sh\nrm -rf "$T/disk"; cp -R "$T/adb/nomount" "$T/disk"\n';
+        const OTHER = '#!/bin/sh\nPATH=${PATH#*:}; export PATH; src=; dst=\nfor a; do case $a in -*) ;; *) src=$dst; dst=$a ;; esac; done\n';
+        const MV = `${OTHER}case $dst in *exclusion_list.json) if cmp -s "$src" "$T/disk/\${src##*/}"; then echo whole; else echo lost; fi >> "$T/cuts" ;; esac\nexec mv "$@"\n`;
+        const MV_FAILS = `${OTHER}case $dst in *exclusion_list.json) echo "mv: $dst: I/O error" >&2; exit 1 ;; esac\nexec mv "$@"\n`;
+        fs.writeFileSync(at('bin/fsync'), '#!/bin/sh\nmkdir -p "$T/disk"; for f; do case $f in -*) ;; *) cp "$f" "$T/disk/" || exit 1 ;; esac; done\n', { mode: 0o755 });
 
         // --- the page
         const camel = (s) => s.replace(/-(\w)/g, (_, c) => c.toUpperCase());
@@ -1733,15 +1752,19 @@ exit 0
             refuse: (...uids) => fs.writeFileSync(at('nm.refuse'), uids.map((u) => `${u}\n`).join('')),
             dead: () => fs.writeFileSync(at('nm.dead'), ''),
             full: () => fs.writeFileSync(at('bin/base64'), '#!/bin/sh\nprintf half\nexit 1\n', { mode: 0o755 }),
+            tool: (name, text) => fs.writeFileSync(at('bin', name), text, { mode: 0o755 }),
+            isolated: (state) => fs.writeFileSync(at('isolated'), `${state}\n`),
+            // the switch in the driver, and whether the next boot turns it on
+            blocking: () => [readLines('isolated')[0], fs.existsSync(at('adb/nomount/.block_isolated_uids'))],
             driver: () => readLines('driver').sort(),
             text: () => (fs.existsSync(FILE) ? fs.readFileSync(FILE, 'utf8') : null),
             saved: () => JSON.parse(phone.text() ?? '[]'),
             reset({ packages = [], users = [[0, 'Owner'], [10, 'Work']], saved = null, driver = [] } = {}) {
-                for (const f of ['nm.log', 'pm.log', 'nm.dead', 'bin/base64', 'pwned', 'adb/nomount']) fs.rmSync(at(f), { recursive: true, force: true });
+                for (const f of ['nm.log', 'pm.log', 'nm.dead', 'bin/base64', 'bin/mv', 'disk', 'cuts', 'pwned', 'adb/nomount']) fs.rmSync(at(f), { recursive: true, force: true });
                 fs.mkdirSync(at('adb/nomount'));
                 fs.writeFileSync(at('users'), users.map((u) => `${u.join(' ')}\n`).join(''));
                 fs.writeFileSync(at('driver'), driver.map((u) => `${u}\n`).join(''));
-                phone.install(packages); phone.pm('ok'); phone.refuse();
+                phone.install(packages); phone.pm('ok'); phone.refuse(); phone.isolated(0); phone.tool('sync', SYNC);
                 if (saved !== null) fs.writeFileSync(FILE, typeof saved === 'string' ? saved : JSON.stringify(saved));
             },
         };
@@ -1771,7 +1794,7 @@ exit 0
             // commands; after `left` of them the page is closed: nothing runs and nothing answers any more
             const exec = (cmd, _options, key) => {
                 if (page.left-- <= 0) return;
-                const own = look && !look.apps ? /theme|^getprop|overlay/.test(cmd) : /uid|exclusion|\bpm\b|package/.test(cmd) || (look && /theme/.test(cmd));
+                const own = look && !look.apps ? /theme|^getprop|overlay/.test(cmd) : /uid|exclusion|clear all|\bpm\b|package/.test(cmd) || (look && /theme/.test(cmd));
                 let r = own ? null : others.get(cmd);
                 if (!r) r = spawnSync('sh', ['-c', cmd.split('/data/adb').join(at('adb'))], { encoding: 'utf8', cwd: T, env: { ...process.env, T, PATH: `${at('bin')}:${process.env.PATH}` } });
                 if (!own) others.set(cmd, r);
@@ -2297,6 +2320,169 @@ exit 0
                 same(want, p, ['10102'], 'after the second delete');
             });
 
+            // --- rows with a name of their own in the output of tests/run.sh, which reads the lines "row-ok" and "row-bad"
+            {
+                const named = async (name, body) => {
+                    let bad = '';
+                    try { await body((got, want, what) => { if (js(got) !== js(want)) throw new Error(`${what}: ${js(got)}, want ${js(want)}`); }); } catch (e) { bad = e.message; }
+                    console.log(bad ? `row-bad ${name}: ${bad.replace(/\n/g, ' ')}` : `row-ok ${name}`);
+                };
+                const TITLE = en.block_isolated_uids, BANK = en.blocked.replace('{{name}}', 'Bank (UID: 10234)');
+                const visit = async ({ blocking = 0, store = {}, ...more } = {}) => { phone.reset({ packages: now(LIST), ...more }); phone.isolated(blocking); return openPage({ list: LIST, store }); };
+                // what the page says while act runs: its messages and every text that was not there before. The switch itself does not count
+                const texts = (p) => p.$('body').all().filter((n) => n.text && !n.closest('#setting-isolated-card')).map((n) => n.text);
+                const saidBy = async (p, act) => { const before = texts(p); await act(); return p.toasts.concat(texts(p).filter((t) => !before.includes(t))); };
+                const naming = (said, title = TITLE) => said.filter((t) => t.toLowerCase().includes(title.toLowerCase()));
+                const ADD = { 'one app': (p) => p.add('p.bank'), 'several apps': (p) => p.addAll(['p.bank'], ['p.two']) };
+                const DONE = { 'one app': [BANK, ['10234']], 'several apps': [en.apps_added.replace('{{count}}', '2'), ['10222', '10234']] };
+                // the app is excluded, saved and shown, and the page says it as ever
+                const done = (want, p, how, when = '') => {
+                    const [text, uids] = DONE[how];
+                    want([phone.driver(), phone.saved().map((a) => a.uid).sort(), p.cards()], [uids, uids, uids], `driver, file and cards${when}`);
+                    need(p.toasts.some((t) => t.includes(text)), `"${text}" is not among ${js(p.toasts)}${when}`);
+                    need(!says(p, 'error_blocking') && !says(p, 'blocked_saved'), `the page says ${js(p.toasts)}${when}`);
+                };
+
+                // the exclusion list and a power cut
+                await named('a power cut right after the exclusion list was replaced leaves a list, whatever the change was', async () => {
+                    const change = { ...ADD, 'an exclusion deleted': async (p) => { p.del('10101'); await p.idle(); },
+                        'uids cleared': async (p) => { p.press('#btn-clear-uids-only'); await p.idle(); }, 'everything cleared': async (p) => { p.press('#btn-clear-all'); await p.idle(); } };
+                    const lost = [];
+                    for (const [what, act] of Object.entries(change)) {
+                        const p = await visit({ saved: HAD, driver: ['10101', '10102'] }), before = phone.text();
+                        phone.tool('mv', MV);
+                        await act(p);
+                        need(phone.text() !== before && readLines('cuts').length, `${what}: the list was not replaced`);
+                        if (readLines('cuts').includes('lost')) lost.push(what);
+                    }
+                    need(!lost.length, `the new list is not on the disk when it replaces the old one: ${lost.join(', ')}`);
+                });
+                await named('an exclusion list that cannot replace the old one: every change says so and the old list stays', async (want) => {
+                    const change = { ...ADD, 'an exclusion deleted': async (p) => { p.del('10101'); await p.idle(); },
+                        'uids cleared': async (p) => { p.press('#btn-clear-uids-only'); await p.idle(); }, 'everything cleared': async (p) => { p.press('#btn-clear-all'); await p.idle(); } };
+                    for (const [what, act] of Object.entries(change)) {
+                        const p = await visit({ saved: HAD, driver: ['10101', '10102'] });
+                        phone.tool('mv', MV_FAILS); p.toasts.length = 0;
+                        await act(p);
+                        want([phone.saved(), fs.readdirSync(at('adb/nomount'))], [HAD, ['.exclusion_list.json']], `${what}: the list and the files beside it`);
+                        need(['error_blocking', 'error_unblocking', 'save_failed'].some((k) => says(p, k)), `${what}: the page says ${js(p.toasts)}`);
+                        need(!p.toasts.some((t) => [BANK, DONE['several apps'][0], en.clear_uids_done, en.clear_all_done].includes(t)), `${what}: the page says ${js(p.toasts)}`);
+                    }
+                });
+                await named('sync fails or is not there: what the page says fits the list, which is the old or the new one', async (want) => {
+                    for (const code of [1, 127]) for (const [how, act] of Object.entries(ADD)) {
+                        const p = await visit({ saved: HAD, driver: ['10101', '10102'] });
+                        phone.tool('sync', `#!/bin/sh\nexit ${code}\n`);
+                        await act(p);
+                        const all = HAD.map((a) => a.uid).concat(how === 'one app' ? ['10234'] : ['10234', '10222']);
+                        want(phone.saved().map((a) => a.uid), says(p, 'error_blocking') ? ['10101', '10102'] : all, `${how}, sync ends with ${code}, the page says ${js(p.toasts)}: the list`);
+                        want(fs.readdirSync(at('adb/nomount')), ['.exclusion_list.json'], 'files');
+                    }
+                });
+                await named('the last exclusion deleted, uids cleared, everything cleared: the saved list is [], and an app can be added again', async (want) => {
+                    for (const end of [(p) => p.del('10101'), (p) => p.press('#btn-clear-uids-only'), (p) => p.press('#btn-clear-all')]) {
+                        const p = await visit({ saved: HAD.slice(0, 1), driver: ['10101'] });
+                        end(p); await p.idle();
+                        want([phone.text().trim(), phone.driver(), p.cards()], ['[]', [], []], 'file, driver and cards');
+                        await p.add('p.bank');
+                        done(want, p, 'one app');
+                    }
+                });
+                await named('app names with quotes, brackets and other alphabets: saved as they are, also after the next change', async (want) => {
+                    const NAMES = ['a "q" \'s\' [x] {y} \\ `z` $(touch pwned)', '[]', '"},{"uid":"5', 'Größe Банк 銀行 بنك ব্যাংক 🏦', ' %s\t\\n '];
+                    const apps = NAMES.map((n, i) => [0, `p.n${i}`, 10500 + i, n]);
+                    phone.reset({ packages: now(apps) });
+                    const p = await openPage({ list: apps });
+                    await p.add('p.n0');
+                    await p.addAll(...apps.slice(1).map((a) => [a[1]]));
+                    want(phone.saved().map((a) => [a.uid, a.label]), apps.map((a) => [String(a[2]), a[3]]), 'saved');
+                    p.del('10501'); await p.idle();
+                    want(phone.saved().map((a) => a.label), NAMES.filter((_, i) => i !== 1), 'saved after a delete');
+                    want(fs.existsSync(at('pwned')), false, 'command in a name was run');
+                });
+
+                // isolated processes of an excluded app: they are open while the switch is off, and the page says so
+                for (const [how, act] of Object.entries(ADD)) await named(`${how} excluded while "${TITLE}" is off: the page names the switch`, async () => {
+                    const p = await visit(), said = await saidBy(p, () => act(p));
+                    need(naming(said).length, `the page says ${js(p.toasts)}`);
+                });
+                await named(`a uid typed by hand excluded while "${TITLE}" is off: the page names the switch`, async () => {
+                    const p = await visit(), said = await saidBy(p, () => p.manual('10234'));
+                    need(naming(said).length, `the page says ${js(p.toasts)}`);
+                });
+                await named(`"${TITLE}" turned off after the page was opened: the next excluded app brings the message`, async () => {
+                    const p = await visit({ blocking: 1 });
+                    phone.isolated(0);
+                    const said = await saidBy(p, () => p.add('p.bank'));
+                    need(naming(said).length, `the page says ${js(p.toasts)}`);
+                });
+                await named(`the message on "${TITLE}" is in the language of the page and has the name the switch has there`, async () => {
+                    const locales = fs.readdirSync(path.join(webroot, 'locales')).map((f) => f.replace(/\.json$/, '')), rest = {}, bad = [];
+                    for (const l of ['en', ...locales.filter((x) => x !== 'en')]) {
+                        const title = JSON.parse(fs.readFileSync(path.join(webroot, 'locales', `${l}.json`), 'utf8')).block_isolated_uids;
+                        const p = await visit({ store: { nm_locale: l } }), said = naming(await saidBy(p, () => p.add('p.bank')), title);
+                        rest[l] = said.map((t) => t.toLowerCase().split(title.toLowerCase()).join('')).join();
+                        if (!said.length) bad.push(`${l}: no message`); else if (l !== 'en' && rest[l] === rest.en) bad.push(`${l}: in English`);
+                    }
+                    need(!bad.length, bad.join(', '));
+                });
+                for (const [how, act] of Object.entries(ADD)) {
+                    await named(`${how} excluded while "${TITLE}" is off: "${en.blocked.split(':')[0]}" is said as ever and the switch stays off`, async (want) => {
+                        const p = await visit();
+                        await act(p);
+                        done(want, p, how);
+                        want([phone.blocking(), readLines('nm.log').filter((l) => /^uid block_isolated ./.test(l))], [['0', false], []], 'switch, its boot marker and what nm was told');
+                    });
+                    await named(`${how} excluded while "${TITLE}" is on, also when it was turned on after the page was opened: no message on it`, async (want) => {
+                        for (const at0 of [1, 0]) {
+                            const p = await visit({ blocking: at0 });
+                            phone.isolated(1);
+                            want(naming(await saidBy(p, () => act(p))), [], `messages on the switch, ${at0} when the page was opened`);
+                            done(want, p, how);
+                            want(phone.blocking()[0], '1', 'switch');
+                        }
+                    });
+                    await named(`${how} excluded with a driver that gives no answer to block_isolated: excluded, and no message on the switch`, async (want) => {
+                        for (const blocking of ['refused', 'silent']) {
+                            const p = await visit({ blocking });
+                            want(naming(await saidBy(p, () => act(p))), [], `messages on the switch, answer ${blocking}`);
+                            done(want, p, how, `, answer ${blocking}`);
+                        }
+                        const p = await visit();
+                        phone.dead();
+                        want(naming(await saidBy(p, () => act(p))), [], 'messages on the switch, driver gone');
+                        want(says(p, 'blocked_saved'), true, `"saved, not active" among ${js(p.toasts)}`);
+                    });
+                }
+                await named(`the answer on "${TITLE}" comes three seconds late: the app is excluded, and the next one as well`, async (want) => {
+                    phone.reset({ packages: now(LIST) });
+                    const p = await openPage({ list: LIST, look: { apps: true, slow: /block_isolated/ } });
+                    await p.add('p.bank');
+                    done(want, p, 'one app');
+                    await p.picker(); p.tap('p.two'); await p.wait(1000);
+                    p.press('#fab-add-exclusion'); await p.until(() => p.rows().length, 'the list of apps'); p.tap('p.three'); await p.idle();
+                    want([phone.driver(), phone.saved().map((a) => a.uid)], [['10222', '10234', '10333'], ['10234', '10222', '10333']], 'driver and file after three');
+                });
+                await named(`"${TITLE}" turned on in the settings while an app is added: both are done, in every moment`, async (want) => {
+                    for (let moment = 0, over = false; !over; moment++) {
+                        const p = await visit();
+                        await p.picker(); p.toasts.length = 0; p.tap('p.bank');
+                        for (let i = 0; i < moment && !over; i++) over = !await p.step();
+                        p.flip('#setting-isolated', true); await p.idle();
+                        done(want, p, 'one app', `, switched ${moment} steps into the add`);
+                        want([phone.blocking(), p.$('#setting-isolated input').checked], [['1', true], true], `switch, boot marker and what the page shows, ${moment} steps into the add`);
+                    }
+                });
+                await named('an app excluded in Safe Mode: excluded and saved, Safe Mode stays on', async (want) => {
+                    const p = await visit(), flag = at('adb/nomount/disable');
+                    p.flip('#setting-safemode', true); await p.idle();
+                    need(fs.existsSync(flag), 'the switch did not turn Safe Mode on');
+                    await p.add('p.bank');
+                    done(want, p, 'one app');
+                    want([fs.existsSync(flag), phone.blocking()], [true, ['0', false]], 'Safe Mode and the isolated switch');
+                });
+            }
+
             // --- the search field
             const LONG = LIST.concat(Array.from({ length: 450 }, (_, i) => [0, `z.filler${i}`, 12000 + i, `Filler ${i}`]));
             const loading = { 'older manager whose list comes late': { list: LIST, legacy: true, late: true }, 'list of several hundred apps': { list: LONG } };
@@ -2394,7 +2580,8 @@ echo "$c"
 `, { mode: 0o755 });
             const THEME = at('adb/nomount/theme.json'), BLUE = '#ff1e88e5', GREEN = '#ff2e7d32';
             const wallpaper = (colour, sdk = 34) => { fs.writeFileSync(at('wallpaper'), `${colour}\n`); fs.writeFileSync(at('sdk'), `${sdk}\n`); };
-            const fresh = (colour = BLUE) => { phone.reset({ packages: now(LIST) }); wallpaper(colour); };
+            // isolated processes are blocked, so an app that is added brings its own message only
+            const fresh = (colour = BLUE) => { phone.reset({ packages: now(LIST) }); phone.isolated(1); wallpaper(colour); };
             const visit = (look = {}, store = {}) => openPage({ list: LIST, store, look });
             const last = (p) => p.$('html').style['--md-sys-color-primary'], attr = (p, k) => p.$('html').attrs[k];
             const asked = (p) => p.cmds.filter((c) => c.includes('overlay lookup')).length;
