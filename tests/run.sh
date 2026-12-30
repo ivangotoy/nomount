@@ -38,6 +38,7 @@ json.load(open(sys.argv[1], encoding="utf-8"), object_pairs_hook=once)' "$1"
 for f in "$R"/module/webroot/locales/*.json "$R/update.json" "$R/.forgejo/update.json"; do
     if have python3 || have node; then check "json ${f#"$R"/}" json_ok "$f"; else skp "json ${f#"$R"/} (python3/node missing)"; fi
 done
+have python3 || skp "json: a key twice in one file (python3 missing)"
 for f in "$R"/.forgejo/workflows/*.yml "$R"/.github/workflows/*.yml "$R/module.yaml" "$R/crowdin.yml"; do
     if have python3 && python3 -I -c 'import yaml' 2>/dev/null; then
         check "yaml ${f#"$R"/}" python3 -I -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1], encoding="utf-8"))' "$f"

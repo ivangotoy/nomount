@@ -181,7 +181,7 @@ Notes:
 - kernel/: a rule for a name that a tmpfs or ramfs (such as `/dev` or `/mnt`) already has is refused (`EOPNOTSUPP`), since that name exists only in memory and was gone until the reboot. A new name there works.
 - kernel/: folder rules, rules for files below them and rules for single uids can be added and deleted in any order: the files of the other modules stay, and the stock files come back. README.md names what is not covered.
 - kernel/: a rule takes the place of a file that another tool has bind-mounted at that path, whoever made the mount.
-- kernel/: an open file or folder keeps its path in `/proc` when an excluded app uses the same name, when its rule goes, or after a `chmod` or `chown` of the real file; it was shown as `(deleted)`.
+- kernel/: an open file keeps its path in `/proc` when an excluded app uses the same name, when its rule goes, or after a `chmod` or `chown` of the real file; it was shown as `(deleted)`.
 - kernel/: a real file that an editor saved by renaming it and writing a new one is the new one; the rule kept the old copy.
 - kernel/: rules on FUSE hold while a file is open and after a listing, and in a case-insensitive folder for every spelling. `mmap` of a real file on incfs fails with `ENODEV` as README.md says, `O_DIRECT` can be switched on later with `fcntl`, and a listing starts over after `rewinddir` on overlayfs.
 - kernel/: a file made over a hidden name on a writable folder gets no second entry on the disk; new folders have real dates; the file systems are released at a shutdown.

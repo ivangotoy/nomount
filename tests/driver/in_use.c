@@ -73,3 +73,93 @@ CASE(shared_subfolder_no_memory, "a subfolder of a folder rule without memory: E
         expect_str("afterwards", cat(10001, "/system/etc/one/sub/file"), "module");
     }
 }
+
+/* an open subfolder without a rule of its own gets its place back at the next lookup after its name was dropped */
+static struct file *open_folder(const char *path)
+{
+    struct file *f = sys_open(path, O_RDONLY | O_DIRECTORY, 0);
+    if (IS_ERR(f)) case_error("open: %s", error_name(PTR_ERR(f)));
+    expect_str("the open folder", file_path(f), path);
+    return f;
+}
+static struct file *subfolder(void)
+{
+    boot();
+    make_file("/data/mod/dir/sub/deep/file", "module"); make_file("/data/other/dir/file", "other"); make_file("/data/tool/file", "tool");
+    must(rule("/system/etc/one", "/data/mod/dir"));
+    as(10001);
+    return open_folder("/system/etc/one/sub");
+}
+static void subfolder_is_back(struct file *f)
+{
+    expect_str("the file of the module", cat(10001, "/system/etc/one/sub/deep/file"), "module");
+    expect_str("the open folder, afterwards", file_path(f), "/system/etc/one/sub");
+    sys_close(f);
+}
+CASE(subfolder_rule_goes, "an open subfolder of a replaced folder keeps its path when a rule for it comes and goes")
+{
+    struct file *f = subfolder();
+    must(rule("/system/etc/one/sub", "/data/other/dir"));
+    expect_str("the rule", cat(10001, "/system/etc/one/sub/file"), "other");
+    must(rule_del("/system/etc/one/sub"));
+    subfolder_is_back(f);
+}
+CASE(subfolder_hidden, "the same when it is hidden for a while")
+{
+    struct file *f = subfolder();
+    must(rule_hide("/system/etc/one/sub"));
+    expect_str("hidden", cat(10001, "/system/etc/one/sub/deep/file"), "ENOENT");
+    must(rule_del("/system/etc/one/sub"));
+    subfolder_is_back(f);
+}
+CASE(subfolder_turns, "the same when an app with a rule of its own for it and another app take turns, with a folder below open too")
+{
+    struct file *f = subfolder(), *deep = open_folder("/system/etc/one/sub/deep");
+    must(rule_for("/system/etc/one/sub", "/data/other/dir", 0, ONLY(10002)));
+    for (int i = 0; i < 2; i++) {
+        expect_str("the app with the rule", cat(10002, "/system/etc/one/sub/file"), "other");
+        expect_str("the other app", cat(10001, "/system/etc/one/sub/deep/file"), "module");
+    }
+    expect_str("the folder below", file_path(deep), "/system/etc/one/sub/deep");
+    sys_close(deep);
+    subfolder_is_back(f);
+}
+
+/* a mount of another tool below such a subfolder */
+static struct file *mount_below(void)
+{
+    struct file *f = subfolder();
+    struct path tool;
+    must(path_lookup("/data/tool", LOOKUP_FOLLOW, NULL, &tool));
+    attach_mount(tool.mnt->mnt_sb, tool.dentry, "/system/etc/one/sub/deep");
+    path_put(&tool);
+    expect_str("the mount", cat(10001, "/system/etc/one/sub/deep/file"), "tool");
+    return f;
+}
+static void mount_stays(struct file *f)
+{
+    expect_str("the mount, afterwards", cat(10001, "/system/etc/one/sub/deep/file"), "tool");
+    expect_ok("umount", sys_umount("/system/etc/one/sub/deep"));
+    subfolder_is_back(f);
+}
+CASE(subfolder_mount_turns, "a mount below a subfolder of a replaced folder stays when an app with a rule for the subfolder looks")
+{
+    struct file *f = mount_below();
+    must(rule_for("/system/etc/one/sub", "/data/other/dir", 0, ONLY(10002)));
+    expect_str("the app with the rule", cat(10002, "/system/etc/one/sub/file"), "other");
+    mount_stays(f);
+}
+CASE(subfolder_mount_rule_again, "the same when the rule of the replaced folder is deleted and added again")
+{
+    struct file *f = mount_below();
+    must(rule_del("/system/etc/one"));
+    expect_str("without the rule", cat(10001, "/system/etc/one/sub/deep/file"), "ENOENT");
+    must(rule("/system/etc/one", "/data/mod/dir"));
+    mount_stays(f);
+}
+CASE(subfolder_mount_chmod, "the same after a chmod of the real folder of the rule")
+{
+    struct file *f = mount_below();
+    as(0); must(sys_chmod("/data/mod/dir", 0711)); as(10001);
+    mount_stays(f);
+}

@@ -141,6 +141,7 @@ struct nm_inode_info {
     struct path r_path;
     struct inode *r_inode;
     struct nm_node *node;
+    u32 place; /* a subfolder without a rule: path_hash of the folder with the rule above it */
     bool opaque;
     bool backing_child;
     bool direct_ok;
@@ -204,6 +205,7 @@ struct nm_node {
 struct nm_rule_info {
     u16 flags;
     bool backing_child;
+    u32 place;
     struct dentry *dir;
     unsigned long v_ino;
     unsigned long key;

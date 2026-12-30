@@ -595,7 +595,8 @@ static int nm_cached_inode_set(struct inode *inode, void *data) { return 0; }
 static int nm_cached_inode_test(struct inode *inode, void *data)
 {
     struct nm_rule_info *rule = data;
-    return nm_inode_is_virtual(inode) && nm_inode_matches_binding(inode, &rule->r_path, rule->node, rule->flags & NM_FLAG_OPAQUE);
+    struct nm_inode_info *info = nm_inode_is_virtual(inode) ? READ_ONCE(inode->i_private) : NULL;
+    return info && info->place == rule->place && nm_inode_matches_binding(inode, &rule->r_path, rule->node, rule->flags & NM_FLAG_OPAQUE);
 }
 
 /** Path rebinding **/
@@ -636,8 +637,6 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     struct nm_inode_info *info = NULL;
     struct inode *inode;
     struct dentry *res = ERR_PTR(-ENOMEM);
-    /* a folder has one dentry for each inode: two virtual folders with one backing would take the subfolder from each other */
-    bool own_inode = rule_info->backing_child && S_ISDIR(d_inode(rule_info->r_path.dentry)->i_mode);
 
     if (rule_info->flags & NM_FLAG_WHITEOUT) {
         if (!(flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET)) || sb_rdonly(dir->i_sb)) goto negative_dentry;
@@ -658,23 +657,18 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     dput(rule_info->dir);
     rule_info->dir = NULL;
 
-    if (own_inode) inode = new_inode(dir->i_sb);
-    else inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
+    inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
     if (!inode) goto out;
 
-    if (own_inode || nm_inode_is_new(inode)) {
-        if (!(info = kmalloc(sizeof(*info), GFP_KERNEL))) {
-            if (own_inode) iput(inode);
-            else iget_failed(inode);
-            goto out;
-        }
+    if (nm_inode_is_new(inode)) {
+        if (!(info = kmalloc(sizeof(*info), GFP_KERNEL))) { iget_failed(inode); goto out; }
         *info = (struct nm_inode_info){
             .r_path = rule_info->r_path, .node = rule_info->node,
             .opaque = rule_info->flags & NM_FLAG_OPAQUE,
-            .backing_child = rule_info->backing_child,
+            .backing_child = rule_info->backing_child, .place = rule_info->place,
         };
         nm_init_prealloc_inode(inode, info, rule_info->v_ino);
-        if (!own_inode) unlock_new_inode(inode);
+        unlock_new_inode(inode);
     }
     res = d_splice_alias(inode, dentry);
     if (!IS_ERR(res))
@@ -1815,6 +1809,9 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
             .key = (unsigned long)backing,
             .backing_child = true,
         };
+        /* a folder has one dentry for each inode: two virtual folders with one backing would take the subfolder from each other.
+         * The place tells them apart by path, not by inode: the folder above can be made again while the subfolder is in use */
+        if (d_is_dir(backing)) rule_info.place = info->node ? info->node->path_hash : info->place;
         rule_info.r_path.dentry = backing;
         path_get(&rule_info.r_path);
         dput(backing);
