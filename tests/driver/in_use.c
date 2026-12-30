@@ -54,12 +54,12 @@ CASE(mount_first, "a rule on a name with a bind mount of another tool: the mount
     must(rule_del("/system/etc/hosts"));
     expect_str("without the rule", cat(10001, "/system/etc/hosts"), "stock hosts");
 }
-CASE(mount_outlives_rule, "the rule is deleted, or hides the name, while the mount is there: the mount stays")
+CASE(mount_outlives_rule, "the rule is deleted while the mount is there: the mount stays; a rule that hides the name hides it with the mount")
 {
     for (int hide = 0; hide < 2; hide++) {
         if (!hide) { hosts(); bind_mount("/data/tool/hosts", "/system/etc/hosts"); }
         must(hide ? rule_hide("/system/etc/hosts") : rule("/system/etc/hosts", "/data/mod/hosts"));
-        expect_str("with the rule", cat(10001, "/system/etc/hosts"), "tool");
+        expect_str("with the rule", cat(10001, "/system/etc/hosts"), hide ? "ENOENT" : "tool");
         must(rule_del("/system/etc/hosts"));
         expect_str("without it", cat(10001, "/system/etc/hosts"), "tool");
     }
@@ -82,17 +82,29 @@ CASE(mount_on_rule, "a mount on the file of a rule stays: when the rule changes 
     expect_ok("umount", sys_umount("/system/etc/hosts"));
     expect_str("stock", cat(10001, "/system/etc/hosts"), "stock hosts");
 }
-CASE(mount_on_folder, "a replaced folder with a mount of another tool on it: the mount stays and wins")
+CASE(mount_hidden_for_one, "a name with a mount is hidden from one app only: the others keep the mount")
+{
+    hosts();
+    bind_mount("/data/tool/hosts", "/system/etc/hosts");
+    must(rule_for("/system/etc/hosts", NULL, HIDE, ONLY(10123)));
+    for (int i = 0; i < 2; i++) {
+        expect_str("the one", cat(10123, "/system/etc/hosts"), "ENOENT");
+        expect_str("the others", cat(10001, "/system/etc/hosts"), "tool");
+    }
+}
+CASE(folder_mount_hidden, "a folder that is a mount point can be hidden from one app, as before")
 {
     boot();
-    make_file("/system/app/Foo/base.apk", "stock"); make_file("/data/tool/Foo/t.apk", "tool"); make_file("/data/B/b.apk", "B");
-    bind_mount("/data/tool/Foo", "/system/app/Foo");
-    must(rule_replace("/system/app/Foo", "/data/B"));
-    expect_str("with the rule", cat(10001, "/system/app/Foo/t.apk"), "tool");
-    must(rule_del("/system/app/Foo"));
-    expect_str("without it", ls(10001, "/system/app/Foo"), "t.apk");
-    expect_ok("umount", sys_umount("/system/app/Foo"));
-    expect_str("stock", ls(10001, "/system/app/Foo"), "base.apk");
+    mount_fs(FS_EXT4, "/disk", 0); make_file("/disk/a", "disk"); make_file("/data/B/b", "B");
+    must(rule_for("/disk", NULL, HIDE, ONLY(10123)));
+    expect_str("hidden from the one", look(10123, "/disk"), "ENOENT");
+}
+CASE(folder_mount_replaced, "the same for a replaced folder")
+{
+    boot();
+    mount_fs(FS_EXT4, "/disk", 0); make_file("/disk/a", "disk"); make_file("/data/B/b", "B");
+    must(rule_replace("/disk", "/data/B")); must(rule("/disk/b", "/data/B/b"));
+    expect_str("replaced", ls(10001, "/disk"), "b");
 }
 CASE(mount_fuse_listed, "the same on FUSE, where a listing goes over the cached names")
 {

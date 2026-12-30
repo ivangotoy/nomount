@@ -475,6 +475,12 @@ slow_lookup:
     return valid ? 1 : nm_drop_dentry(dentry, flags);
 }
 
+/* a bind mount of another tool on a file: it stays, and wins over a rule for the name */
+static inline bool nm_has_file_mount(struct dentry *dentry)
+{
+    return d_mountpoint(dentry) && d_really_is_positive(dentry) && !S_ISDIR(d_inode(dentry)->i_mode);
+}
+
 static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr *name, struct dentry *dentry, unsigned int flags)
 {
     struct nm_node *parent_node = NULL;
@@ -537,8 +543,8 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         }
     }
     if ((whiteout && !inode) || match_rule) return 1;
-    /* an entry that is not valid takes the mounts on it along */
-    if (unlikely(d_mountpoint(dentry)) && (has_rule || (inode && nm_inode_is_virtual(inode)))) return 1;
+    /* an entry that is not valid takes the mount on it along */
+    if (unlikely(nm_has_file_mount(dentry)) && (has_rule || nm_inode_is_virtual(inode))) return whiteout ? -ENOENT : 1;
     if (inode && nm_inode_is_virtual(inode)) {
         if (!has_rule && bound && bound->backing_child)
             return nm_revalidate_backing_child(parent_inode, inode, name, dentry, bound, flags);
@@ -977,7 +983,7 @@ static void nm_check_listed(struct dentry *dir)
         if ((d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(nm_node_name(child), child->name_len)))) {
             nm_hijack_dentry_ops(d_inode(dir), d, false);
             /* no memory for the table: the next one looks it up */
-            if (unlikely(!nm_is_our_dops(nm_get_nm_iop(smp_load_acquire(&d_inode(dir)->i_op)), READ_ONCE(d->d_op))) && !d_mountpoint(d)) d_drop(d);
+            if (unlikely(!nm_is_our_dops(nm_get_nm_iop(smp_load_acquire(&d_inode(dir)->i_op)), READ_ONCE(d->d_op))) && !nm_has_file_mount(d)) d_drop(d);
             dput(d);
         }
         nm_node_put(child);
@@ -2758,7 +2764,7 @@ static void nm_drop_child_dentry(struct dentry *dir, const char *name, size_t le
     struct dentry *d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(name, len));
     if (!d) return;
     /* what another tool mounted on the name stays; without the mount the revalidation of the driver finds the rule */
-    if (!d_mountpoint(d)) d_drop(d);
+    if (!nm_has_file_mount(d)) d_drop(d);
     else if (nm_get_nm_iop(smp_load_acquire(&d_inode(dir)->i_op))) nm_hijack_dentry_ops(d_inode(dir), d, false);
     dput(d);
 }
