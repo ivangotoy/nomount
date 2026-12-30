@@ -507,3 +507,36 @@ CASE(uid_rule_then_unload, "d is unloaded, the uid rule deleted, then i is unloa
     expect_str("no module: lib", ls(10001, LIB), "arm64 stock.so");
     expect_str("no module: the stock file below", cat(10001, ARM "/deep.so"), "stock deep");
 }
+
+/* a rule for one uid lies between a replaced folder and a rule below it: it can be deleted while the folder is replaced */
+static void uid_rule_covered(bool folder, bool hide)
+{
+    const char *below = "/system/app/Foo/lib/arm64/n.so";
+
+    boot();
+    make_file("/system/app/Foo/lib/stock.so", "stock"); make_file("/system/app/Foo/lib/arm64/deep.so", "deep");
+    make_dir("/data/adb/modules/r/Foo", 0755); make_file("/data/adb/modules/m/n.so", "file of m");
+    make_file("/data/local/tmp/file", "file of u"); make_dir("/data/local/tmp/dir", 0755);
+    must(rule_replace("/system/app/Foo", "/data/adb/modules/r/Foo"));
+    must(rule_hide(below));
+    must(rule_for("/system/app/Foo/lib", folder ? "/data/local/tmp/dir" : "/data/local/tmp/file", folder ? REPLACE : 0, ONLY(10123)));
+    must(rule_del("/system/app/Foo"));
+    must(rule_del(below));
+    must(rule_replace("/system/app/Foo", "/data/adb/modules/r/Foo"));
+    must(hide ? rule_hide(below) : rule(below, "/data/adb/modules/m/n.so"));
+    expect_ok("the rule for the uid is deleted", rule_del_for("/system/app/Foo/lib", ONLY(10123)));
+    if (!hide) {
+        expect_str("the file below, the uid", cat(10123, below), "file of m");
+        expect_str("the file below, another app", cat(10001, below), "file of m");
+    }
+    must(rule_del("/system/app/Foo"));
+    expect_str("the folder is back, the uid", ls(10123, "/system/app/Foo/lib"), "arm64 stock.so");
+    expect_str("the folder is back, another app", ls(10001, "/system/app/Foo/lib"), "arm64 stock.so");
+    must(rule_del(below));
+    expect_str("no rule is left", rules(), "");
+    expect_str("the stock file", cat(10123, "/system/app/Foo/lib/arm64/deep.so"), "deep");
+}
+CASE(uid_rule_covered_file, "a file for one uid is deleted while the folder above is replaced again, a file lies below") { uid_rule_covered(false, false); }
+CASE(uid_rule_covered_hidden, "the same with a hidden name below") { uid_rule_covered(false, true); }
+CASE(uid_rule_covered_dir, "the same with a folder for the uid") { uid_rule_covered(true, false); }
+CASE(uid_rule_covered_dir_hidden, "the same with a folder for the uid and a hidden name below") { uid_rule_covered(true, true); }
