@@ -1218,6 +1218,15 @@ else bad "bootloop_check bootloop lock (rc=$rc)"; cat "$W/script.out"; fi
 reset_state; lock_check; rc=$?
 if [ "$rc" -eq 0 ] && [ -s "$D/.booting" ] && ! grep -q fd9-open "$W/script.out"; then ok "bootloop_check: first call of a boot, lock released"
 else bad "bootloop_check first call lock (rc=$rc)"; cat "$W/script.out"; fi
+# /data so full that the marker stays empty: NoMount runs without the guard (Ivan's decision) and says so in the kernel log
+reset_state; rc=0
+MODDIR=$M sh -c '. "$MODDIR/common.sh"; klogerr() { echo "ERR $*"; }; BOOT_SEMAPHORE=/dev/full; bootloop_check' > "$W/script.out" 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(grep -c '^ERR .*boot loop' "$W/script.out")" -eq 1 ]; then ok "bootloop_check: the marker cannot be written: it goes on and logs that the guard is off"
+else bad "bootloop_check without room for the marker (rc=$rc)"; cat "$W/script.out"; fi
+reset_state; rc=0
+MODDIR=$M sh -c '. "$MODDIR/common.sh"; klogerr() { echo "ERR $*"; }; bootloop_check' > "$W/script.out" 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && ! grep -q '^ERR' "$W/script.out"; then ok "bootloop_check: with the marker written it logs no error"
+else bad "bootloop_check with room logs an error (rc=$rc)"; cat "$W/script.out"; fi
 # the rules dump with no driver answering logs that and sends no rule list; boot-completed.sh still ends 0
 reset_state; echo some-boot > "$D/.booting"; touch "$D/dump_rules"
 NM_STUB_NO_DRIVER=1 run_script boot-completed.sh; rc=$?
@@ -3402,6 +3411,12 @@ if have bash && have python3 && have git && have zip && have unzip; then
             (cd "$_c/seed" && git add -A && git -c user.name=t -c user.email=t@example.invalid commit -qm seed &&
              git push -q "$_c/forge/owner/repo.git" HEAD:refs/heads/main) || { rv_rc=99; return; }
         _base=$(git -C "$_c/seed" rev-parse HEAD)
+        # RV_NEWER: main has a commit after the dispatched one, and LIST_JSON names it as NEWER
+        if [ -n "${RV_NEWER:-}" ]; then
+            (cd "$_c/seed" && git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m newer &&
+             git push -q "$_c/forge/owner/repo.git" HEAD:refs/heads/main) || { rv_rc=99; return; }
+        fi
+        _newer=$(git -C "$_c/seed" rev-parse HEAD)
         [ -n "${RV_SRC:-}" ] && printf '%s\n%s\n' "$RV_SRC" "$RV_SRC" > "$_c/work/.ci-out/src"; echo x > "$_c/work/.ci-out/desc"
         printf 'id=mod\nversion=v1.0 (100-abc-dev)\nversionCode=100\n' > "$_c/zip/module.prop"
         (cd "$_c/zip" && zip -q "$_c/work/.ci-out/module.zip" module.prop)
@@ -3416,7 +3431,7 @@ case "$w $u" in "1 "*"/tags/"*) grep -q '^PATCH ' "$C/calls" || { printf 404; ex
 exec 3>&1; [ -z "$w" ] || trap '[ $? = 0 ] && printf 200 >&3 || printf 000 >&3' EXIT
 [ -z "$o" ] || exec > "$o"
 case "$m $u" in
-    "GET "*"/releases?"*) [ -n "${LIST_FAIL:-}" ] && { echo "forge error" >&2; exit 22; }; printf '%s' "${LIST_JSON:-[]}" ;;
+    "GET "*"/releases?"*) [ -n "${LIST_FAIL:-}" ] && { echo "forge error" >&2; exit 22; }; printf '%s' "${LIST_JSON:-[]}" | sed "s/NEWER/$NEWER/g; s/SAME/$BASE/g" ;;
     "POST "*"/releases/7/assets"*) cp "$att" "$C/asset.zip"; printf '{"id": 9}' ;;
     "POST "*"/releases") printf '{"id": 7}' ;;
     "GET "*"/releases/7/assets/9") printf '{"browser_download_url": "https://forge.invalid/dl/asset.zip"}' ;;
@@ -3438,7 +3453,7 @@ EOF
             chmod +x "$_c/stub/git"
         fi
         _tok=$(printf 'tok-%s-%s' fixture 4711)
-        (cd "$_c/job" && env PATH="$_c/stub:$PATH" C="$_c" BASE="$_base" TMPDIR="$_c" SERVER_URL="file://$_c/forge" REPOSITORY=owner/repo \
+        (cd "$_c/job" && env PATH="$_c/stub:$PATH" C="$_c" BASE="$_base" NEWER="$_newer" TMPDIR="$_c" SERVER_URL="file://$_c/forge" REPOSITORY=owner/repo \
             BASE_SHA="$_base" RELEASE_TOKEN="$_tok" RUN_NUMBER=7 "$@" bash "$R/.forgejo/module-ci.sh" release "$_c/work") > "$_c/out" 2>&1
         rv_rc=$?
         unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
@@ -3485,6 +3500,17 @@ EOF
     rel_vc nolist "" LIST_FAIL=1
     [ "$rv_rc" -ne 0 ] && [ "$rv_published" = 0 ] && [ "$rv_moved" = no ] && ok "module-ci.sh release: unreadable release list -> nothing published" ||
         { bad "release unreadable list (rc=$rv_rc published=$rv_published pushed=$rv_moved)"; tail -n 3 "$RV/nolist/out"; }
+    # an old run that is run again builds its own old commit: with a release of a later one it would offer the older code to
+    # every device as the newest version
+    RV_NEWER=1
+    rel_vc older "" LIST_JSON='[{"id": 4, "draft": true, "target_commitish": "main", "body": ""}, {"id": 3, "draft": false, "tag_name": "v1.0-ci8", "target_commitish": "NEWER", "body": "versionCode 103"}]'
+    [ "$rv_rc" -ne 0 ] && [ "$rv_rc" -ne 99 ] && [ "$rv_published" = 0 ] && [ -z "$rv_shipped" ] && grep -q '^ERROR: .*v1.0-ci8' "$RV/older/out" && ok "module-ci.sh release: a later commit is released already -> nothing published" ||
+        { bad "release of an older commit (rc=$rv_rc published=$rv_published shipped=$rv_shipped)"; tail -n 3 "$RV/older/out"; }
+    # not a release of a later commit: a draft, the same commit once more, a branch name, a commit that is not in this repo
+    rel_vc notolder "" LIST_JSON='[{"id": 6, "draft": true, "tag_name": "a", "target_commitish": "NEWER"}, {"id": 5, "draft": false, "tag_name": "b", "target_commitish": "SAME"}, {"id": 4, "draft": false, "tag_name": "c", "target_commitish": "main"}, {"id": 3, "draft": false, "tag_name": "d", "target_commitish": "1111111111111111111111111111111111111111"}]'
+    RV_NEWER=
+    [ "$rv_rc" -eq 0 ] && [ "$rv_shipped" = 105 ] && ok "module-ci.sh release: main has a later commit that is not released -> published" ||
+        { bad "release before an unreleased commit (rc=$rv_rc shipped=$rv_shipped)"; tail -n 3 "$RV/notolder/out"; }
     # a command that stops the release under set -e (here head, killed as by SIGPIPE) is named in the log with its
     # line and status, after the line that says which run started
     RV_HEAD_FAIL=1; rel_vc errline ""; RV_HEAD_FAIL=
