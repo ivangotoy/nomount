@@ -2414,6 +2414,14 @@ EOF
         [ "$(grep -cxF -e "0 0 0 0 0 /etc/nmrt-hand $RT/hand.d/g" -e '4 0 0 0 0 /etc/nmrt-gone -' -e "8 0 0 0 0 /etc/nmrt-dir $RT/hand.d" "$RT/before")" -eq 3 ] || rt_bad=" [$at: they are not there]"
         rt_install one; rt_sorted "$RT/state" > "$RT/after"; cmp -s "$RT/before" "$RT/after" || rt_bad="$rt_bad [$at: $(rt_short "$(diff "$RT/before" "$RT/after")")]"
         rt_end "hot install of another module while an app has names with a line break: the rules made by hand are as before$rt_in"
+        # a rule made by hand for the folder of the module itself is none of its files
+        for at in 'injected' 'skip_mount'; do
+            rt_new; [ "$at" = injected ] || : > "$RM/one/skip_mount"; [ "$at" = skip_mount ] || rt_load one
+            rt_nm rule add /etc/nmrt-whole "$RM/one"; rt_before; rt_install one
+            rt_sorted "$RT/state" | cmp -s "$RT/before" - || rt_bad="$rt_bad [$at: before $(rt_short "$(cat "$RT/before")") now $(rt_short "$(rt_sorted "$RT/state")")]"
+            grep -qxF "0 0 0 0 0 /etc/nmrt-whole $RM/one" "$RT/before" || rt_bad="$rt_bad [$at: the rule is not there]"
+        done
+        rt_end "hot install: a rule made by hand for the folder of the module itself is as before$rt_in"
         # the module's file is in a folder that the system does not have
         export NM_FAKE_FOLDERS=1
         for at in 'folder stays' 'folder goes'; do
