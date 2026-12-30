@@ -342,30 +342,49 @@ static bool nm_inode_matches_binding(struct inode *inode, const struct path *pat
     return nm_inode_matches_attrs(inode, info->r_inode);
 }
 
+/* the folder of an entry, held, and a copy of its name (the caller frees it), as they belong together: whoever moves the
+ * entry meanwhile frees both */
+static struct dentry *nm_hold_place(struct dentry *dentry, struct qstr *name)
+{
+    u32 room = READ_ONCE(dentry->d_name.len) + 1;
+    struct dentry *parent;
+    char *copy;
+    bool same;
+
+    while ((copy = kmalloc(room, GFP_KERNEL))) {
+        parent = dget_parent(dentry);
+        spin_lock(&dentry->d_lock);
+        *name = dentry->d_name;
+        same = dentry->d_parent == parent && name->len < room;
+        if (same) memcpy(copy, name->name, name->len + 1);
+        spin_unlock(&dentry->d_lock);
+        if (same) {
+            name->name = copy;
+            return parent;
+        }
+        dput(parent);
+        kfree(copy);
+        room = name->len + 1;
+    }
+    return ERR_PTR(-ENOMEM);
+}
+
 /* what has the name now in the folder dir; without dir, the name that the real file dentry has or had in its own folder */
 static struct dentry *nm_lookup_backing(struct dentry *dentry, struct dentry *dir, const char *name, u16 len, umode_t mode)
 {
-    struct dentry *parent = dir ? dget(dir) : NULL, *new;
+    struct qstr own = { .name = NULL };
+    struct dentry *parent = dir ? dget(dir) : nm_hold_place(dentry, &own), *new;
     struct inode *inode;
-    unsigned seq;
 
-    while (!parent) {
-        seq = raw_seqcount_begin(&dentry->d_seq);
-        parent = dget_parent(dentry);
-        name = dentry->d_name.name;
-        len = dentry->d_name.len;
-        if (!read_seqcount_retry(&dentry->d_seq, seq)) break;
-        dput(parent);
-        parent = NULL;
+    if (IS_ERR(parent)) return parent;
+    if (!dir) {
+        name = own.name;
+        len = own.len;
     }
 
-    if (!d_backing_inode(parent)) {
-        dput(parent);
-        return ERR_PTR(-ENOENT);
-    }
-
-    new = nm_lookup_one_len_unlocked(name, parent, len);
+    new = d_backing_inode(parent) ? nm_lookup_one_len_unlocked(name, parent, len) : ERR_PTR(-ENOENT);
     dput(parent);
+    kfree(own.name);
     if (IS_ERR(new)) return new;
 
     inode = d_backing_inode(new);
@@ -1946,7 +1965,18 @@ static int nm_encode_fh(struct inode *inode, __u32 *fh, int *max_len, struct ino
 
 /** Dentry revalidation **/
 static int nm_d_revalidate_wrapper(struct dentry *dentry, unsigned int flags) {
-    return nm_d_revalidate_common(d_inode(READ_ONCE(dentry->d_parent)), &dentry->d_name, dentry, flags);
+    struct dentry *parent;
+    struct qstr name;
+    int ret;
+
+    /* in RCU mode neither is freed before the walk ends */
+    if (flags & LOOKUP_RCU) return nm_d_revalidate_common(d_inode(READ_ONCE(dentry->d_parent)), &dentry->d_name, dentry, flags);
+    parent = nm_hold_place(dentry, &name);
+    if (IS_ERR(parent)) return PTR_ERR(parent);
+    ret = nm_d_revalidate_common(d_inode(parent), &name, dentry, flags);
+    dput(parent);
+    kfree(name.name);
+    return ret;
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
