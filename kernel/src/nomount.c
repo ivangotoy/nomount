@@ -938,7 +938,11 @@ static int nm_hijacked_atomic_open(struct inode *dir, struct dentry *dentry, str
         if (d_in_lookup(dentry) && IS_ERR(res = nm_hijacked_lookup(dir, dentry, 0))) return PTR_ERR(res);
         /* finish_no_open(): the caller opens what was found. Only a name that is free goes on to be made */
         if (ruled || res || d_really_is_positive(dentry) || !(open_flag & O_CREAT)) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+            file->__f_path.dentry = res;
+#else
             file->f_path.dentry = res;
+#endif
             return 0;
         }
     }
