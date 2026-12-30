@@ -180,7 +180,9 @@ CASE(delete_in_lookup, "/proc: a rule is deleted while an excluded uid looks the
     expect_str("the excluded uid", came, "stock");
     expect_str("another uid", cat(2000, "/proc/version"), "stock");
 }
-CASE(sysfs, "sysfs: a rule on a file answers EOPNOTSUPP until an excluded uid has looked at the file, a whiteout hides it")
+/* the third look gave the stock file for as long as the excluded uid's entry was not checked again: the accident that
+ * kernfs_rules.c is about. Its answer is that of the first look */
+CASE(sysfs, "sysfs: a rule on a file answers EOPNOTSUPP, also after an excluded uid has looked at the file, a whiteout hides it")
 {
     boot();
     mount_fs(FS_SYSFS, "/sys", 0);
@@ -190,7 +192,7 @@ CASE(sysfs, "sysfs: a rule on a file answers EOPNOTSUPP until an excluded uid ha
     expect_int("add", rule("/sys/state", "/data/mod/new"), 0);
     expect_str("a process", cat(2000, "/sys/state"), "EOPNOTSUPP");
     expect_str("the excluded uid", cat(10001, "/sys/state"), "stock");
-    expect_str("a process after that", cat(2000, "/sys/state"), "stock");
+    expect_str("a process after that", cat(2000, "/sys/state"), "EOPNOTSUPP");
     expect_int("a whiteout", rule_hide("/sys/state"), 0);
     expect_str("hidden", cat(2000, "/sys/state"), "ENOENT");
     expect_int("delete", rule_del("/sys/state"), 0);

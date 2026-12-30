@@ -292,7 +292,7 @@ static struct dentry *proc_lookup(struct inode *dir, struct dentry *d, unsigned 
     return d_splice_alias(fs_iget(dir->i_sb, e->node), d);
 }
 
-/* kernfs_iop_lookup(), kernfs_dop_revalidate() */
+/* kernfs_iop_lookup(), kernfs_dop_revalidate(); before 5.15 a missing name leaves no entry in the cache */
 static int sysfs_d_revalidate(REVAL_ARG)
 {
     struct entry *e;
@@ -304,6 +304,7 @@ static struct dentry_operations sysfs_dops OPS = { .d_revalidate = sysfs_d_reval
 static struct dentry *sysfs_lookup(struct inode *dir, struct dentry *d, unsigned int flags)
 {
     struct entry *e = find_entry(NODE(dir), d->d_name.name, d->d_name.len);
+    if (!e && dir->i_sb->kind == FS_SYSFS && !FROM(5, 15)) return NULL;
     return d_splice_alias(e ? fs_iget(dir->i_sb, e->node) : NULL, d);
 }
 

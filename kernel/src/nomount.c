@@ -670,9 +670,10 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
         nm_init_prealloc_inode(inode, info, rule_info->v_ino);
         unlock_new_inode(inode);
     }
+    /* from here on others find the entry: it has its check of the uid before */
+    nm_hijack_dentry_ops(dir, dentry, true);
     res = d_splice_alias(inode, dentry);
-    if (!IS_ERR(res))
-        nm_hijack_dentry_ops(dir, res ? res : dentry, true);
+    if (!IS_ERR_OR_NULL(res)) nm_hijack_dentry_ops(dir, res, true);
     if (info) return res;
     goto out;
 
@@ -2277,8 +2278,8 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, const struct path *at)
     ops->orig_fop = fop;
     ops->orig_dops = NULL;
     ops->node = node;
-    /* proc keeps the stock entry an excluded uid looked up: it needs the revalidation, or everybody gets that entry */
-    ops->sb_pseudo = nm_is_pseudo_fs(inode->i_sb) && inode->i_sb->s_magic != PROC_SUPER_MAGIC;
+    /* these keep the stock entry an excluded uid looked up: it needs the revalidation, or everybody gets that entry */
+    ops->sb_pseudo = nm_is_pseudo_fs(inode->i_sb) && !nm_has_own_tree(inode->i_sb);
     if (iop) {
         ops->fake_iop = *iop;
         ops->fake_iop.lookup = nm_hijacked_lookup;
@@ -2310,6 +2311,17 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, const struct path *at)
 
 #define DCACHE_OPS (DCACHE_OP_HASH | DCACHE_OP_COMPARE | DCACHE_OP_DELETE | DCACHE_OP_PRUNE | DCACHE_OP_REAL)
 
+/* a kernfs keeps its own s_op: it is found in the list only */
+static struct nm_sop *nm_sop_of_rcu(struct super_block *sb)
+{
+    struct nm_sop *nm_sop = nm_get_nm_sop(smp_load_acquire(&sb->s_op));
+
+    if (nm_sop) return nm_sop;
+    list_for_each_entry_rcu(nm_sop, &nm_sb_list, list)
+        if (nm_sop->sb == sb) return nm_sop;
+    return NULL;
+}
+
 /* the superblock's copy of @orig with nm_d_revalidate; copies are never freed before the superblock is unhooked,
  * so a dentry renamed out of a hijacked dir keeps a valid d_op, and there is one copy per original table */
 static const struct dentry_operations *nm_sb_fake_dops(struct super_block *sb, const struct dentry_operations *orig)
@@ -2318,7 +2330,7 @@ static const struct dentry_operations *nm_sb_fake_dops(struct super_block *sb, c
     struct nm_sop *nm_sop;
 
     rcu_read_lock();
-    nm_sop = nm_get_nm_sop(smp_load_acquire(&sb->s_op));
+    nm_sop = nm_sop_of_rcu(sb);
     for (f = nm_sop ? smp_load_acquire(&nm_sop->fake_dops_list) : NULL; f; f = f->next)
         if (f->orig == orig) break;
     rcu_read_unlock();
@@ -2331,7 +2343,7 @@ static const struct dentry_operations *nm_sb_fake_dops(struct super_block *sb, c
     if (!orig->d_dname) n->dropped.d_dname = nm_dname;
     n->orig = orig;
     rcu_read_lock();
-    if (!(nm_sop = nm_get_nm_sop(smp_load_acquire(&sb->s_op)))) {
+    if (!(nm_sop = nm_sop_of_rcu(sb))) {
         rcu_read_unlock();
         kfree(n);
         return NULL;

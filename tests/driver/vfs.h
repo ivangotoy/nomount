@@ -947,6 +947,15 @@ static void __d_add(struct dentry *d, struct inode *inode)
 }
 static void d_add(struct dentry *d, struct inode *inode) { security_d_instantiate(d, inode); __d_add(d, inode); }
 
+/* behind __d_add() and __d_move() every other task finds the entry, whatever the lookup that made it still has to do: a flow can
+ * stop there, at the place "<name> is in the cache" */
+static void entry_is_seen(const struct dentry *d)
+{
+    char place[NAME_MAX + 32];
+    snprintf(place, sizeof(place), "%s is in the cache", d->d_name.name);
+    point(place);
+}
+
 static bool lookup_ended(void *p) { return !d_in_lookup((struct dentry *)p); }
 
 /* d_alloc_parallel(): a second lookup of the same name waits for the first */
@@ -1091,9 +1100,11 @@ static struct dentry *d_splice_alias(struct inode *inode, struct dentry *d)
             dput(old_parent);
         }
         iput(inode);
+        if (!IS_ERR(alias)) entry_is_seen(alias);
         return alias;
     }
     __d_add(d, inode);
+    entry_is_seen(d);
     return NULL;
 }
 
