@@ -483,7 +483,11 @@ struct super_block {
 struct vfsmount { struct dentry *mnt_root; struct super_block *mnt_sb; int mnt_flags; };
 struct mount { struct vfsmount mnt; struct mount *mnt_parent; struct dentry *mnt_mountpoint; int mnt_count; struct mount *next; };
 struct file {
+#if FROM(6, 18)
+    union { struct path f_path, __f_path; }; /* f_path is const there: only the real build sees a write to it */
+#else
     struct path f_path;
+#endif
     struct inode *f_inode;
     struct address_space *f_mapping;
     const struct file_operations *f_op;
