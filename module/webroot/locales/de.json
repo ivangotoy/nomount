@@ -48,6 +48,7 @@
   "blocked_saved": "Gespeichert; Laufzeitblock fehlgeschlagen",
   "blocked_already": "Bereits blockiert",
   "blocked": "Blockiert: {{name}}",
+  "isolated_open": "Isolierte Prozesse sehen weiterhin geänderte Dateien: „{{name}}“ ist aus",
   "apps_added": "{{count}} Anwendungen hinzugefügt",
   "error_blocking": "Fehler beim Blockieren",
   "error_unblocking": "Fehler beim Entsperren",

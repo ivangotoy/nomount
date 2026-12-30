@@ -48,6 +48,7 @@
   "blocked_saved": "Kaydedildi; çalışma zamanı engellemesi başarısız oldu",
   "blocked_already": "Zaten engellenmiş",
   "blocked": "Engellendi: {{name}}",
+  "isolated_open": "İzole işlemler değiştirilmiş dosyaları hâlâ görüyor: \"{{name}}\" kapalı",
   "apps_added": "{{count}} uygulama eklendi",
   "error_blocking": "Engelleme hatası",
   "error_unblocking": "Engel kaldırma hatası",

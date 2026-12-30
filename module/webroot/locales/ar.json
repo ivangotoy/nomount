@@ -48,6 +48,7 @@
   "blocked_saved": "تم الحفظ؛ فشل الحظر أثناء التشغيل",
   "blocked_already": "محظور بالفعل",
   "blocked": "تم حظر: {{name}}",
+  "isolated_open": "لا تزال العمليات المعزولة ترى الملفات المعدّلة: «{{name}}» معطّل",
   "apps_added": "عدد التطبيقات المضافة: {{count}}",
   "error_blocking": "خطأ أثناء الحظر",
   "error_unblocking": "خطأ أثناء إلغاء الحظر",

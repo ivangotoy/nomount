@@ -48,6 +48,7 @@
   "blocked_saved": "Zapisano; blokada działającego już programu nie powiodła się",
   "blocked_already": "To UID jest już zablokowane",
   "blocked": "Zablokowano: {{name}}",
+  "isolated_open": "Izolowane procesy nadal widzą zmienione pliki: „{{name}}” jest wyłączone",
   "apps_added": "Dodane aplikacje: {{count}}",
   "error_blocking": "Wystąpił błąd podczas blokowania",
   "error_unblocking": "Wystąpił błąd podczas odblokowywania",

@@ -48,6 +48,7 @@
   "blocked_saved": "Saved; runtime block failed",
   "blocked_already": "Already blocked",
   "blocked": "Blocked: {{name}}",
+  "isolated_open": "Isolated processes still see modified files: \"{{name}}\" is off",
   "apps_added": "{{count}} apps added",
   "error_blocking": "Error blocking",
   "error_unblocking": "Error unblocking",

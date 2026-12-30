@@ -58,6 +58,8 @@ if [ -f "$EXCLUSION_JSON" ]; then
         if ! try "$LOADER" uid add $uids; then
             for uid in $uids; do [ "$uid" = "$uids" ] || "$LOADER" uid add "$uid" >/dev/null 2>&1; done
         fi
+    elif [ "$saved" != "[]" ]; then
+        klogerr "$EXCLUSION_JSON is damaged: no app is excluded"
     fi
 fi
 

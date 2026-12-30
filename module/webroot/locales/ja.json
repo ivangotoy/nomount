@@ -48,6 +48,7 @@
   "blocked_saved": "保存済み；ランタイム ブロックに失敗しました",
   "blocked_already": "すでにブロックされています",
   "blocked": "ブロック済み: {{name}}",
+  "isolated_open": "分離プロセスには変更後のファイルが見えます：「{{name}}」がオフです",
   "apps_added": "{{count}} 個のアプリを追加しました",
   "error_blocking": "ブロック中にエラーが発生しました",
   "error_unblocking": "ブロック解除中にエラーが発生しました",
