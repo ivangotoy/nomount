@@ -37,8 +37,6 @@ CASE(rmmod_hide_only, "the same when the only rule hides a name")
     expect_str("rmmod", error_name(rmmod()), "EAGAIN");
 }
 
-/* the tool mounted its file first, then the rule comes */
-
 /* two folder rules to one real folder: a subfolder without a rule of its own is there twice, each open one keeps its path */
 CASE(shared_subfolder, "two rules to one real folder: an open subfolder of the one keeps its path when the other is used")
 {
