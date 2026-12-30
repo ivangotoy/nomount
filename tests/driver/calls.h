@@ -144,6 +144,7 @@ static const char *open_last(struct nameidata *nd, struct file *f, unsigned int 
     else inode_unlock_shared(dir);
     if (got_write) mnt_drop_write(nd->path.mnt);
     if (IS_ERR(d)) return ERR_CAST(d);
+    if ((f->f_mode & FMODE_OPENED) && FROM(6, 12)) fsnotify_open(f);
     if (f->f_mode & (FMODE_OPENED | FMODE_CREATED)) {
         dput(nd->path.dentry);
         nd->path.dentry = d;
@@ -199,8 +200,7 @@ static int do_open(struct nameidata *nd, struct file *f, unsigned int flags, int
     }
     err = flags & O_PATH ? 0 : may_open(&nd->path, acc, flags);
     if (!err && !(f->f_mode & FMODE_OPENED)) {
-        f->f_path = nd->path;
-        err = do_dentry_open(f, d_backing_inode(nd->path.dentry));
+        err = vfs_open(&nd->path, f);
     }
     if (!err && truncate) err = do_truncate(f->f_path.dentry, 0, ATTR_OPEN, f);
     if (truncate) mnt_drop_write(nd->path.mnt);
@@ -245,7 +245,9 @@ static struct file *sys_open(const char *path, unsigned int flags, umode_t mode)
     if ((flags & (O_DIRECTORY | O_CREAT)) == (O_DIRECTORY | O_CREAT)) return ERR_PTR(-EINVAL);
 #endif
     if (flags & O_PATH) flags &= O_DIRECTORY | O_NOFOLLOW | O_PATH;
-    return DONE_PTR(open_as(path, flags, mode, acc[flags & O_ACCMODE] | (flags & O_TRUNC ? MAY_WRITE : 0)));
+    struct file *f = open_as(path, flags, mode, acc[flags & O_ACCMODE] | (flags & O_TRUNC ? MAY_WRITE : 0));
+    if (!IS_ERR(f) && !FROM(6, 6)) fsnotify_open(f);
+    return DONE_PTR(f);
 }
 static long sys_close(struct file *f) { fput(f); return done(0); }
 /* execve() as far as the file is concerned: do_open_execat() */
@@ -255,6 +257,7 @@ static long sys_exec(const char *path)
     int err;
     if (IS_ERR(f)) return done(PTR_ERR(f));
     err = S_ISREG(file_inode(f)->i_mode) && !(f->f_path.mnt->mnt_flags & MNT_NOEXEC) ? 0 : -EACCES;
+    if (!err && !FROM(6, 6)) fsnotify_open(f);
     fput(f);
     return done(err);
 }
@@ -270,10 +273,13 @@ static long sys_pread(struct file *f, char *buf, size_t size, loff_t *pos)
     ssize_t n;
     if (!(f->f_mode & FMODE_READ)) return -EBADF;
     if (!(f->f_mode & FMODE_CAN_READ)) return -EINVAL;
-    if (f->f_op->read) return done(CALL(f->f_op, read, f, buf, size, pos));
-    n = CALL(f->f_op, read_iter, &iocb, &to);
-    if (iocb.ki_filp != f) fatal("a read comes back with another file");
-    if (n >= 0) *pos = iocb.ki_pos;
+    if (f->f_op->read) n = CALL(f->f_op, read, f, buf, size, pos);
+    else {
+        n = CALL(f->f_op, read_iter, &iocb, &to);
+        if (iocb.ki_filp != f) fatal("a read comes back with another file");
+        if (n >= 0) *pos = iocb.ki_pos;
+    }
+    if (n > 0) fsnotify_access(f);
     return done(n);
 }
 static long sys_read(struct file *f, char *buf, size_t size) { return sys_pread(f, buf, size, &f->f_pos); }
@@ -286,6 +292,7 @@ static long write_at(struct file *f, const char *buf, size_t size, loff_t *pos, 
     if (!(f->f_mode & FMODE_CAN_WRITE)) return -EINVAL;
     file_start_write(f);
     n = CALL(f->f_op, write_iter, &iocb, &from);
+    if (n > 0) fsnotify_modify(f);
     file_end_write(f);
     if (iocb.ki_filp != f) fatal("a write comes back with another file");
     if (n >= 0) *pos = iocb.ki_pos;
@@ -296,8 +303,11 @@ static loff_t sys_lseek(struct file *f, loff_t offset, int whence) { FDGET(f); r
 /* sendfile() and splice() from a file, and splice() to one, through @pipe */
 static long sys_splice_read(struct file *f, struct pipe_inode_info *pipe, size_t size)
 {
+    long n;
     if (!(f->f_mode & FMODE_READ)) return -EBADF;
-    return done(f->f_op->splice_read ? CALL(f->f_op, splice_read, f, &f->f_pos, pipe, size, 0) : -EINVAL);
+    n = f->f_op->splice_read ? CALL(f->f_op, splice_read, f, &f->f_pos, pipe, size, 0) : -EINVAL;
+    if (n > 0) fsnotify_access(f);
+    return done(n);
 }
 static long sys_splice_write(struct file *f, struct pipe_inode_info *pipe, size_t size)
 {
@@ -306,6 +316,7 @@ static long sys_splice_write(struct file *f, struct pipe_inode_info *pipe, size_
     if (!f->f_op->splice_write) return -EINVAL;
     file_start_write(f);
     n = CALL(f->f_op, splice_write, pipe, f, &f->f_pos, size, 0);
+    if (n > 0) fsnotify_modify(f);
     file_end_write(f);
     return done(n);
 }
@@ -355,6 +366,7 @@ static long sys_fallocate(struct file *f, int mode, loff_t offset, loff_t len)
     if (!f->f_op->fallocate) return -EOPNOTSUPP;
     file_start_write(f);
     err = CALL(f->f_op, fallocate, f, mode, offset, len);
+    if (!err) fsnotify_modify(f);
     file_end_write(f);
     return done(err);
 }
@@ -450,6 +462,7 @@ static int iterate_dir(struct file *f, struct dir_context *ctx)
 #endif
         res = CALL(f->f_op, iterate_shared, f, ctx);
         f->f_pos = ctx->pos;
+        fsnotify_access(f);
     }
     if (shared) inode_unlock_shared(inode);
     else inode_unlock(inode);
@@ -577,6 +590,26 @@ static long sys_setxattr(const char *path, const char *name, const void *value, 
     return WITH_PATH(path, LOOKUP_FOLLOW, if (!(err = mnt_want_write(at.mnt))) {
         err = value ? vfs_setxattr(NS at.dentry, name, value, size, 0) : vfs_removexattr(NS at.dentry, name);
         mnt_drop_write(at.mnt); });
+}
+/* inotify_add_watch(): who may read the folder may watch it; the watch holds the inode */
+static struct watch *sys_inotify_watch(const char *path)
+{
+    struct watch *w = calloc(1, sizeof(*w));
+    long err = WITH_PATH(path, LOOKUP_FOLLOW, if (!(err = inode_permission(NS at.dentry->d_inode, MAY_READ))) ihold(w->dir = at.dentry->d_inode));
+    if (err) { free(w); return ERR_PTR(err); }
+    w->log = calloc(1, 1);
+    w->next = all_watches;
+    return all_watches = w;
+}
+static void sys_inotify_unwatch(struct watch *w)
+{
+    struct watch **p = &all_watches;
+    while (*p != w) p = &(*p)->next;
+    *p = w->next;
+    iput(w->dir);
+    free(w->log);
+    free(w);
+    done(0);
 }
 /* name_to_handle_at(): exportfs_encode_fh() (fs/exportfs/expfs.c) */
 static long sys_name_to_handle(const char *path, u32 *fh, int words)
