@@ -219,7 +219,7 @@ static void both(const char *path, const char *content)
 static char *sized(const char *folder, int len, int tail)
 {
     char *s = text("%s", folder);
-    while (len - (int)strlen(s) - 6 > 249) s = text("%s/%0200d", s, 0);
+    while (len - (int)strlen(s) - 6 > 249) s = text("%s/d%0199d", s, 0); /* never the name of a file, which is digits alone */
     if (len - (int)strlen(s) < 6) case_error("no path of %d bytes below %s", len, folder);
     return text("%s/%.*s%05d", s, len - (int)strlen(s) - 6, text("%0250d", 0), tail);
 }

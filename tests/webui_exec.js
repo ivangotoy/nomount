@@ -1564,8 +1564,8 @@ esac
                     (is) => fails(is, { load: true, names: wordy('load', 0), env: ADD }, '', /errno 28\b/));
                 await result('an unload that the driver refuses is an error when the name of a file says nm_unload_status=0',
                     (is) => fails(is, { names: wordy('unload', 0), env: DEL }, '', /errno 5\b/));
-                await result('an app makes the load of a module fail with folders in folders and names nm_load_status=0: an error', async (is) => {
-                    for (const [move, tap, on, want] of [['switched on', 'flip', false, OFF], ['Hot Load', 'hot', true, OUT]]) {
+                await result('an app makes the load of a module leave out folders in folders, with names nm_load_status=0: an error, and the own files are injected', async (is) => {
+                    for (const [move, tap, on, want] of [['switched on', 'flip', false, 'injected | Loaded, 1 files, Hot Unload, off | left out at boot | '], ['Hot Load', 'hot', true, ON]]) {
                         const p = await phone({ names: wordy('load', 0), on }), home = process.cwd(), name = 'd'.repeat(200);
                         try { process.chdir(app); for (let i = 0; i < 24; i++) { fs.mkdirSync(name); process.chdir(name); } } finally { process.chdir(home); }
                         // deeper than a path can be, and nm ends there: what it comes to first is a matter of the filesystem, so try until that is a link
