@@ -472,6 +472,8 @@ CASE(answers_folder, "what both operations answer in a module's folder; no lock 
 CASE(answers_folder_folded, "the same when the module's own folder folds case: ECHILD in RCU mode") { folder_answers(FS_F2FS, FOLDED, "ECHILD valid valid"); }
 CASE(answers_folder_casefold, "the same on f2fs with case folding, in a folder that does not fold: no ECHILD") { folder_answers(FS_F2FS, CASEFOLD, "valid valid valid"); }
 CASE(answers_folder_casefold_ext4, "the same on ext4 with case folding, in a folder that does not fold: no ECHILD") { folder_answers(FS_EXT4, CASEFOLD, "valid valid valid"); }
+CASE(answers_folder_fuse, "the same with the module's files on FUSE") { folder_answers(FS_FUSE, 0, "valid valid valid"); }
+CASE(answers_folder_fuse_asked, "the same on FUSE, whose server is asked each time: ECHILD in RCU mode") { fuse_no_timeout = true; folder_answers(FS_FUSE, 0, "ECHILD valid valid"); }
 static void name_in_capitals(int flags, const char *old)
 {
     module_flags = flags;
@@ -485,8 +487,6 @@ static void name_in_capitals(int flags, const char *old)
 }
 CASE(capitals, "a module's file gets the same name in capitals, its folder does not fold case but the filesystem can: the old name is gone") { name_in_capitals(CASEFOLD, "ENOENT"); }
 CASE(capitals_folded, "the same in a module's folder that folds case: the old name stays") { name_in_capitals(FOLDED, "x"); }
-CASE(answers_folder_fuse, "the same with the module's files on FUSE") { folder_answers(FS_FUSE, 0, "valid valid valid"); }
-CASE(answers_folder_fuse_asked, "the same on FUSE, whose server is asked each time: ECHILD in RCU mode") { fuse_no_timeout = true; folder_answers(FS_FUSE, 0, "ECHILD valid valid"); }
 
 CASE(own_parent, "an entry that is its own parent, the root of a filesystem: valid, with the table of the driver")
 {
