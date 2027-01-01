@@ -4052,6 +4052,326 @@ nm_unload_status=1' ] || ul_wrong="$ul_wrong [$(cat "$W/nm.stderr")]"
         ul_end "nm module unload: no driver and a driver that refuses the delete are errors with their number, the rules can go later"
     else bad "nm.c build for the unload rows"; cat "$W/cc.out"
     fi
+
+    # --- nm: a module that links to a folder outside of it. An app that can write there makes what it wants in it: folders with
+    # links to each other (every level doubles the walk), paths longer than nm can hold, folders it cannot read. The walks of load,
+    # unload and list end in seconds, everything that lies in the module itself is handled, and what a load left out is named on
+    # stderr, with nm_load_status=1. How much of such a folder is injected is left open. An ordinary folder is loaded whole.
+    # Links are followed by the kernel of this host as on a device: at most 40 in one path (fs/namei.c, MAXSYMLINKS), so a path
+    # here has less, and the driver would take every rule. The device has the partitions system and vendor (NM_FAKE_DIRS)
+    fl="$W/foreign"; mkdir -p "$fl/modules" "$fl/app" "$fl/run"; fl=$(cd -P "$fl" && pwd); fm="$fl/modules"
+    # shellcheck disable=SC2086
+    if "$CC" -std=gnu11 -w $init -Dsyscall=nm_test_syscall -Dmain=nm_main "-DNM_MODULES_DIR=\"$fm\"" -Dreaddir=nm_test_readdir \
+            '-Dstat(p,s)=nm_test_stat(p,s)' -c "$R/userspace/src/nm.c" -o "$fl/nm.o" 2>"$W/cc.out" &&
+       "$CC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$fl/nm.o" -o "$fl/nm" 2>>"$W/cc.out"; then
+        fl_to=; have timeout && fl_to="timeout 8"
+        # fl_case <name>: a row with its own folder for what nm says; several rows run at the same time
+        fl_case() { fx="$fl/run/$1"; rm -rf "${fx:?}"; mkdir -p "$fx"; fl_wrong=; at=; fl_keep=2000; fl_by=; }
+        # fl_nm [NM_FAKE_X=<value> ...] <nm arguments>: $fx/log, out, err. A walk without an end does not fill the disk: of the
+        # rules below the linked folder $ft the first $fl_keep lines are kept, of the messages on loops the first 200. $fl_by: another command in its place
+        fl_nm() {
+            { { ( export NM_FAKE_LOG=/proc/self/fd/3 "NM_FAKE_DIRS=/system /vendor"
+                  while case ${1:-} in NM_FAKE_*=*) : ;; *) false ;; esac; do export "$1"; shift; done
+                  # shellcheck disable=SC2086
+                  $fl_to ${fl_by:-"$fl/nm"} "$@" 3>&1 > "$fx/out" 2>&4; echo $? > "$fx/rc" ) |
+                LC_ALL=C awk -v "t= $ft/" -v "p=path=$ft/" -v "max=$fl_keep" '(index($0, t) || index($0, p) == 1) && n++ >= max { next } 1' > "$fx/log"; } 4>&1 |
+                LC_ALL=C awk '/^nm: skipping symlink loop: / && n++ >= 200 { next } 1' > "$fx/err"; }
+            rc=$(cat "$fx/rc")
+        }
+        fl_not() { fl_wrong="$fl_wrong [${at:+$at: }$*]"; }
+        fl_says() { tail -n 3 "$fx/err" | cut -c 1-160 | tr '\n' ' '; }
+        fl_end() { if [ -z "$fl_wrong" ]; then ok "$1"; else bad "$1:$(printf '%s' "$fl_wrong" | cut -c 1-900)"; fi; fl_wrong=; at=; }
+        # fl_mod <name>: a module $m with one of each kind of its own, and the link $ft to the folder $app of an app
+        fl_mod() {
+            m="$fm/$1"; app="$fl/app/$1"; ft=/system/etc/theme; rm -rf "${m:?}" "${app:?}"
+            mkdir -p "$m/system/etc/sub/deep" "$m/system/etc/rm" "$m/system/etc/rep" "$m/vendor/lib" "$app"
+            printf 'name=%s\n' "$1" > "$m/module.prop"; : > "$app/top.conf"; ln -s "$app" "$m$ft"; ln -s a.conf "$m/system/etc/link.conf"
+            for f in system/etc/a.conf system/etc/sub/deep/b.conf system/etc/z.conf system/etc/rm/.remove system/etc/rep/.replace system/etc/rep/r.conf vendor/lib/v.conf; do : > "$m/$f"; done
+        }
+        # fl_plain <name>: a module that has only what follows
+        fl_plain() { fl_mod "$1"; rm -rf "${m:?}/system" "${m:?}/vendor" "${app:?}/top.conf"; mkdir -p "$m/system/etc" "$m/vendor"; fl_keep=1000000; }
+        # fl_small <name>: a module with one file and no link
+        fl_small() { mkdir -p "$fm/$1/vendor/lib"; printf 'name=%s\n' "$1" > "$fm/$1/module.prop"; : > "$fm/$1/vendor/lib/$1.conf"; }
+        # fl_own: the rules of the module $m without those below $ft, "<flags> <path> <real path>"
+        fl_own() {
+            for f in system/etc/a.conf system/etc/link.conf system/etc/rep/r.conf system/etc/sub/deep/b.conf system/etc/z.conf vendor/lib/v.conf; do
+                case /$f in "$ft"/*) ;; *) echo "0 /$f $m/$f" ;; esac; done
+            echo "4 /system/etc/rm -"; echo "8 /system/etc/rep $m/system/etc/rep"
+        }
+        fl_rules() { sed -n -e 's/^rule flags=\([0-9]*\) \(.*\) -> *$/\1 \2 -/p' -e 's/^rule flags=\([0-9]*\) \(.*\) -> \(\/.*\)$/\1 \2 \3/p' "$fx/log"; }
+        # fl_sent <file with rules>: these and nothing else beside the linked folder, each at least once
+        fl_sent() {
+            LC_ALL=C sort -u "$1" > "$fx/want"; fl_rules | LC_ALL=C awk -v "t=$ft/" 'index($2, t) != 1' | LC_ALL=C sort -u > "$fx/got"
+            cmp -s "$fx/want" "$fx/got" || fl_not "$(grep -cxF -f "$fx/want" "$fx/got") of $(grep -c . "$fx/want") rules of the module itself are sent, $(grep -vcxF -f "$fx/want" "$fx/got") others"
+        }
+        # something was left out: it is named, by its path in the module or by its real one. A loop is no such thing
+        fl_named() { grep -v '^nm: skipping symlink loop: ' "$fx/err" | grep -qF -e "$ft" -e "$app" || fl_not "nothing says what was left out: $(fl_says)"; }
+        fl_ended() { [ "$rc" != 124 ] || { fl_not "nm $1 still runs after 8 s"; false; }; }
+        # fl_partly <rules of the module>: how a load ends that left something out
+        fl_partly() {
+            fl_ended "module load" || return 0
+            [ "$rc" = 1 ] && [ "$(tail -n 1 "$fx/err")" = nm_load_status=1 ] || fl_not "rc=$rc $(fl_says)"
+            fl_sent "$1"; fl_named
+        }
+        fl_whole() { [ "$rc" = 0 ] && [ "$(cat "$fx/err")" = nm_load_status=0 ] || fl_not "rc=$rc $(fl_says)"; }
+        # 31 folders, 30 of them with two links to the next one, a file in the last: 2^30 ways lead to it
+        fl_farm() {
+            k=0; while [ "$k" -lt 30 ]; do mkdir "$app/$k"; ln -s "../$((k + 1))" "$app/$k/a"; ln -s "../$((k + 1))" "$app/$k/b"; k=$((k + 1)); done
+            mkdir "$app/30"; : > "$app/30/last.conf"
+        }
+        # 12 folders, each with a link to every other one: no way through them is long
+        fl_net() { for k in a b c d e f g h i j k l; do mkdir "$app/$k"; : > "$app/$k/file"; for f in a b c d e f g h i j k l; do [ "$k" = "$f" ] || ln -s "../$f" "$app/$k/$f"; done; done; }
+        # folders in folders, longer than a path can be, and a file at the end
+        fl_tall() { n=$(printf '%0200d' 0); n="$n/$n/$n/$n/$n/$n/$n/$n/$n"; ( cd -P "$app" && mkdir -p "$n" && cd -P "./$n" && mkdir -p "$n" && cd -P "./$n" && mkdir -p "$n" && : > "$n/last.conf" ) 2> /dev/null || fl_not "the deep folder could not be made"; }
+
+        # - the walks that did not end, all at the same time: a row writes what is wrong into its folder
+        fl_rows=
+        # fl_row <name> <row>: its body is the function fl_do_<name>
+        fl_row() {
+            fl_rows="$fl_rows $1"; mkdir -p "$fl/rows"; echo "$2" > "$fl/rows/$1"
+            ( fl_case "$1"; "fl_do_$1"; printf '%s' "$fl_wrong" > "$fl/rows/$1.wrong" ) &
+        }
+        fl_do_farm() { fl_mod farm; fl_farm; fl_nm module load "$m"; fl_own > "$fx/own"; fl_partly "$fx/own"; }
+        fl_do_older() { # the link late leads to a file that is there once the driver took a request: a later walk finds it
+            fl_mod older; fl_farm; ln -s missing "$app/0/dead"; ln -s "$fx/tgt" "$m/vendor/lib/late.conf"
+            fl_nm NM_FAKE_ONE_PAGE=1 "NM_FAKE_TOUCH=$fx/tgt" module load "$m"; { fl_own; echo "0 /vendor/lib/late.conf $m/vendor/lib/late.conf"; } > "$fx/own"; fl_partly "$fx/own"
+        }
+        fl_do_types() { fl_mod types; fl_farm; fl_nm NM_FAKE_NO_TYPES=1 module load "$m"; fl_own > "$fx/own"; fl_partly "$fx/own"; }
+        fl_do_net() { fl_mod net; fl_net; fl_nm module load "$m"; fl_own > "$fx/own"; fl_partly "$fx/own"; }
+        fl_do_part() { fl_mod part; fl_farm; rm -rf "${m:?}$ft" "${m:?}/vendor"; ft=/vendor; ln -s "$app" "$m/vendor"; fl_nm module load "$m"; fl_own > "$fx/own"; fl_partly "$fx/own"; }
+        fl_do_all() {
+            fl_small all3; echo "0 /vendor/lib/all3.conf $fm/all3/vendor/lib/all3.conf" > "$fx/own"; fl_mod all2; fl_tall; fl_own >> "$fx/own"; fl_mod all1; fl_farm; fl_own >> "$fx/own"
+            fl_nm module load --all --only=all1,all2,all3; fl_ended "module load --all" || return 0
+            [ "$rc" = 1 ] || fl_not "rc=$rc $(fl_says)"; fl_sent "$fx/own"
+            for at in all1 all2; do app="$fl/app/$at"; ft="$fm/$at/system/etc/theme"; fl_named; done
+        }
+        # what the driver lists for an unload or a list: the rules of the module itself and the one of the file beside the farm
+        fl_listed() { { fl_own; echo "0 $ft/top.conf $app/top.conf"; } | sed 's/ / 0 0 0 0 /' > "$fx/rules"; }
+        fl_deleted() {
+            while read -r f f f f f v f; do [ "$v" = "$ft/top.conf" ] || grep -qxF "path=$v" "$fx/log" || fl_not "the rule of $v is not deleted"; done < "$fx/rules"
+            grep -qxF "path=$ft/top.conf" "$fx/log" || { [ "$rc" = 1 ] || fl_not "a rule stays, rc=$rc"; fl_named; }
+        }
+        fl_do_unload() {
+            fl_mod unload; fl_farm; fl_listed; fl_nm "NM_FAKE_RULE_FILE=$fx/rules" NM_FAKE_PAGE=1000 module unload "$m"; fl_ended "module unload" || return 0
+            [ "$rc" -le 1 ] && [ "$(tail -n 1 "$fx/err")" = "nm_unload_status=$rc" ] || fl_not "rc=$rc $(fl_says)"; fl_deleted
+        }
+        fl_do_unall() {
+            fl_small un2; fl_mod un1; fl_farm; fl_listed; echo "0 0 0 0 0 /vendor/lib/un2.conf $fm/un2/vendor/lib/un2.conf" >> "$fx/rules"
+            fl_nm "NM_FAKE_RULE_FILE=$fx/rules" NM_FAKE_PAGE=1000 module unload --all --only=un1,un2; fl_ended "module unload --all" || return 0
+            [ "$rc" -le 1 ] || fl_not "rc=$rc $(fl_says)"; fl_deleted
+        }
+        fl_do_round() { # the driver lists a file by its real path
+            fl_mod round; fl_farm; fl_keep=400000; fl_nm module load "$m"; fl_ended "module load" || return 0
+            fl_rules | LC_ALL=C awk -v "t=$ft/" -v "app=$app" 'index($2, t) == 1 { $3 = app ($2 ~ /last/ ? "/30/last.conf" : "/top.conf") } { print $1, "0 0 0 0", $2, $3 }' | LC_ALL=C sort -u > "$fx/rules"
+            n=$(grep -c . "$fx/rules"); fl_nm "NM_FAKE_RULE_FILE=$fx/rules" NM_FAKE_PAGE=1000000 module unload "$m"; fl_ended "module unload of $n rules" || return 0
+            sed -n 's/^path=//p' "$fx/log" > "$fx/gone"; k=$(LC_ALL=C awk 'NR == FNR { gone[$0]; next } !($6 in gone)' "$fx/gone" "$fx/rules" | grep -c .)
+            [ "$k" -eq 0 ] && [ "$n" -ge 8 ] || fl_not "$k of $n rules are left"
+        }
+        fl_do_list() { # the list walks the modules for a rule whose file lies outside of all of them, here the one of top.conf
+            fl_small list2; fl_mod list1; fl_farm; fl_listed; echo "0 0 0 0 0 /vendor/lib/list2.conf $fm/list2/vendor/lib/list2.conf" >> "$fx/rules"
+            fl_nm "NM_FAKE_RULE_FILE=$fx/rules" NM_FAKE_PAGE=1000 module list --only=list1,list2; fl_ended "module list" || return 0
+            case $(LC_ALL=C sort "$fx/out" | tr '\n' ';') in 'list1: list1, files: '[89]';list2: list2, files: 1;') ;; *) fl_not "rc=$rc $(cat "$fx/out") $(fl_says)" ;; esac
+        }
+        fl_do_boot() { # metamount.sh as it is, with the nm of this section
+            fl_small boot2; fl_mod boot1; fl_farm; mkdir -p "$fx/me/bin" "$fx/mods"; mv "$m" "$fm/boot2" "$fx/mods/"; m="$fx/mods/boot1"; cp "$R"/module/*.sh "$R/module/module.prop" "$fx/me/"
+            sed -i "s|> /dev/kmsg|>> \"$fx/kmsg\"|" "$fx/me/common.sh"; printf '#!/bin/sh\nexec "%s" "$@"\n' "$fl/nm" > "$fx/me/bin/nm"; chmod 755 "$fx/me/bin/nm"
+            export "NOMOUNT_DATA=$fx/data" "NOMOUNT_MODULES_DIR=$fx/mods"; fl_by="sh $fx/me/metamount.sh"; fl_nm
+            fl_ended "module load at boot (metamount.sh)" || return 0
+            { fl_own; echo "0 /vendor/lib/boot2.conf $fx/mods/boot2/vendor/lib/boot2.conf"; } > "$fx/own"; fl_sent "$fx/own"; fl_named
+            [ "$rc" = 1 ] && grep -q 'failed loading module boot1$' "$fx/kmsg" && ! grep -q 'failed loading module boot2' "$fx/kmsg" || fl_not "rc=$rc $(tail -n 3 "$fx/kmsg")"
+        }
+        fl_t="a linked folder with links from folder to folder"
+        if [ -n "$fl_to" ]; then
+            fl_row farm "nm module load: $fl_t: the load ends, the module's own files are injected, what is left out is named, nm_load_status=1"
+            fl_row older "nm module load (older driver): $fl_t and a dead link: the same, and a link of the module that comes to life later is injected"
+            fl_row types "nm module load (filesystem without entry types): $fl_t: the load ends, the module's own files are injected, nm_load_status=1"
+            fl_row net "nm module load: a linked folder with 12 folders that all link to each other: the load ends, the module's own files are injected, nm_load_status=1"
+            fl_row part "nm module load: a partition of the module is the link to such a folder: the load ends, the other partition is injected, nm_load_status=1"
+            fl_row all "nm module load --all: $fl_t, and a too deep one in the next module: all modules are loaded, both are named, exit code 1"
+            fl_row unload "nm module unload: $fl_t: the unload ends, the module's rules are deleted"
+            fl_row unall "nm module unload --all: $fl_t: the run ends, the module behind it is unloaded too"
+            fl_row round "nm module load, then unload: $fl_t: every rule that the load made is deleted, in seconds"
+            fl_row list "nm module list: $fl_t: the list ends and has every module with its files"
+            fl_row boot "metamount.sh + nm: $fl_t: the boot goes on, the modules are injected, the kernel log names the one that is not whole"
+            wait
+            for f in $fl_rows; do fl_wrong="[the row did not end]"; [ -e "$fl/rows/$f.wrong" ] && fl_wrong=$(cat "$fl/rows/$f.wrong"); fl_end "$(cat "$fl/rows/$f")"; done
+        else skp "nm module load, unload and list: $fl_t (timeout missing)"; fi
+        rm -rf "${fm:?}" "$fl/run" "$fl/app"; mkdir "$fm"
+
+        # - what stopped the whole walk: one folder or link of the app that nm cannot follow
+        for how in "" "older driver" "filesystem without entry types"; do
+            case $how in older*) o=NM_FAKE_ONE_PAGE=1 ;; file*) o=NM_FAKE_NO_TYPES=1 ;; *) o= ;; esac
+            fl_case tall; fl_mod tall; fl_tall
+            # shellcheck disable=SC2086
+            fl_nm $o module load "$m"; fl_own > "$fx/own"; fl_partly "$fx/own"
+            fl_end "nm module load${how:+ ($how)}: folders in the linked folder that grow longer than a path can be: the module's own files are injected, the rest is named, nm_load_status=1"
+        done
+        # fl_open: nothing with a rule was left out, so a load that calls itself whole is right, too
+        fl_open() { fl_own > "$fx/own"; if [ "$rc" = 0 ]; then fl_whole; fl_sent "$fx/own"; else fl_partly "$fx/own"; fi; }
+        fl_case many; fl_mod many; n=$(printf '%01500d' 0 | sed 's|0|d/|g'); ( cd -P "$app" && mkdir -p "$n" ) 2> /dev/null || fl_not "the deep folder could not be made"
+        rc=$(ulimit -n 1024; fl_nm module load "$m"; echo "$rc"); fl_open; fl_end "nm module load: more folders in each other than nm can have open: the module's own files are injected"
+        fl_case text; fl_mod text; ln -s "$(printf '%0256d' 0)" "$app/long"; fl_nm module load "$m"; fl_open
+        fl_end "nm module load: a link in the linked folder to a name of 256 bytes: the module's own files are injected"
+        t="nm module load: a folder in the linked folder that nm may not read: the module's own files are injected, it is named, nm_load_status=1"
+        if [ "$(id -u)" != 0 ]; then
+            fl_case shut; fl_mod shut; mkdir "$app/shut"; : > "$app/shut/f"; chmod 0 "$app/shut"; fl_nm module load "$m"; chmod 700 "$app/shut"; fl_own > "$fx/own"; fl_partly "$fx/own"; fl_end "$t"
+        else skp "$t (root reads every folder)"; fi
+        # a link of the module comes to life with the first walk, although that one left something out ($fx/root: NM_FAKE_ROOT)
+        fl_case late; fl_mod late; fl_tall; mkdir "$fx/root"; echo x > "$m/vendor/lib/lib.so.1.2"; ln -s "$fx/root/vendor/lib/lib.so.1.2" "$m/vendor/lib/lib.so.1"; ln -s "$fx/root/vendor/lib/lib.so.1" "$m/vendor/lib/lib.so"
+        fl_nm "NM_FAKE_ROOT=$fx/root" module load "$m"; { fl_own; for f in lib.so lib.so.1 lib.so.1.2; do echo "0 /vendor/lib/$f $m/vendor/lib/$f"; done; } > "$fx/own"; fl_partly "$fx/own"
+        fl_end "nm module load: a chain of links in the module is injected although a linked folder is too deep"
+        fl_case refused; fl_mod refused; fl_tall; fl_nm NM_FAKE_ADD_FAIL=/system/etc/z.conf:22 module load "$m"; fl_own > "$fx/own"; fl_partly "$fx/own"
+        grep -q 'errno 22$' "$fx/err" || fl_not "the refused rule is not reported: $(fl_says)"
+        fl_end "nm module load: a linked folder is too deep and the driver refuses a rule of the module: its errno is on stderr, the other rules are sent"
+
+        # - the limit of a path: nm holds 4095 bytes. fl_long <folder> <length>: a file below that folder with a path so long, $fl_path
+        fl_long() {
+            n=$(($2 - ${#1} - 1)); r=; while [ "$n" -gt 201 ]; do r="$r$(printf '%0150d' 0)/"; n=$((n - 151)); done
+            r="$r$(printf "%0${n}d" 7)"; fl_path="$1/$r"; ( cd -P "$1" && mkdir -p "./${r%/*}" && : > "./$r" ) 2> /dev/null && [ "${#fl_path}" -eq "$2" ] || fl_not "the long path could not be made"
+        }
+        fl_has() { grep -qxF "rule flags=0 ${fl_path#"$m"} -> $fl_path" "$fx/log"; }
+        # fl_bytes <own|linked> <length>: a module with one file of that length in the partition vendor. The files of system fill
+        # the first request, which an nm that does not know its driver yet keeps to one page
+        fl_bytes() {
+            at="$1, $2 bytes"; fl_mod bytes; rm "$m$ft" "$app/top.conf"; ft=/vendor/theme; if [ "$1" = own ]; then mkdir "$m$ft"; else ln -s "$app" "$m$ft"; fi
+            fl_own > "$fx/own"; i=10; while [ "$i" -lt 50 ]; do f=system/etc/$(printf '%0150d' "$i"); : > "$m/$f"; echo "0 /$f $m/$f"; i=$((i + 1)); done >> "$fx/own"
+            fl_long "$m$ft" "$2"
+        }
+        fl_case bytes
+        for f in "own 4094" "own 4095" "linked 4094" "linked 4095"; do
+            # shellcheck disable=SC2086
+            fl_bytes $f; fl_nm module load "$m"; fl_whole; fl_sent "$fx/own"; fl_has || fl_not "the long path is not sent"
+        done
+        fl_end "nm module load: a path of 4094 and of 4095 bytes is injected, in the module and in a linked folder"
+        fl_case bytes; fl_bytes linked 4096; fl_nm module load "$m"; fl_partly "$fx/own"
+        fl_end "nm module load: a path of 4096 bytes in a linked folder is left out and named, the module's files are injected, nm_load_status=1"
+        fl_case bytes; fl_bytes own 4096; fl_nm module load "$m"
+        [ "$rc" = 1 ] && [ "$(tail -n 1 "$fx/err")" = nm_load_status=1 ] && ! fl_has || fl_not "rc=$rc $(fl_says)"
+        fl_end "nm module load: a path of 4096 bytes in the module itself is not sent, nm_load_status=1"
+        # a rule for an older driver is one page at most: path and real path together
+        fl_case bytes; fl_bytes own 3000; fl_nm NM_FAKE_ONE_PAGE=1 module load "$m"; fl_sent "$fx/own"
+        [ "$rc" = 1 ] && [ "$(tail -n 1 "$fx/err")" = nm_load_status=1 ] && ! fl_has || fl_not "rc=$rc $(fl_says)"
+        fl_end "nm module load (older driver): a file of the module whose rule does not fit into a page is not sent, the others are, nm_load_status=1"
+        fl_case bytes; fl_bytes linked 3000; fl_nm NM_FAKE_ONE_PAGE=1 module load "$m"; fl_partly "$fx/own"
+        fl_end "nm module load (older driver): a file of a linked folder whose rule does not fit into a page is left out and named, nm_load_status=1"
+
+        # - what is loaded whole. fl_find: what find sees through the links of the module, in the order of the folders, as rules
+        fl_find() {
+            ( cd "$m" && LC_ALL=C find -L system vendor 2> /dev/null | while read -r v; do
+                case $v in */.replace) continue ;; esac
+                if [ -f "$v" ]; then echo "0 /$v $m/$v"; elif [ -e "$v/.replace" ]; then echo "8 /$v $m/$v"; fi; done )
+        }
+        # fl_equal <file with rules> <walks>: exactly these, so many times
+        fl_equal() {
+            i=0; while [ "$i" -lt "$2" ]; do cat "$1"; i=$((i + 1)); done | LC_ALL=C sort > "$fx/want"; fl_rules | LC_ALL=C sort > "$fx/got"
+            cmp -s "$fx/want" "$fx/got" && [ -s "$1" ] || fl_not "$(grep -c . "$fx/got") rules sent, want $(grep -c . "$fx/want"): $(diff "$fx/want" "$fx/got" | head -n 3 | cut -c 1-200)"
+        }
+        # the requests of an ordinary module, worked out from its rules: nm sends when 64 KiB are queued or the next rule does not
+        # fit. The first request is one page; then nm asks (command 1, which an older driver does not see) for more room. In a
+        # later walk an older driver gets one rule in a request
+        fl_requests() {
+            LC_ALL=C awk -v "one=$1" -v "walks=$2" '
+                function send() { if (size) print "cmd=2 uid=0 arg1=0 size=" size; if (size && !asked++ && !one) { print "cmd=1 uid=0 arg1=0 size=0"; room = 1048576 - 4096 }; size = 0 }
+                { path[++n] = $2; len[n] = 24 + length($2) + length($3) }
+                END { room = 4068; while (pass++ < walks) { for (i = 1; i <= n; i++) { if (size >= 65536 || size + len[i] > room) send(); print "path=" path[i]; size += len[i]; if (one && pass > 1) send() } send() } }' "$3"
+        }
+        for how in "" "older driver"; do
+            o='' one=''; [ -n "$how" ] && o=NM_FAKE_ONE_PAGE=1 one=1; fl_case order
+            for walks in 1 2; do
+                at="walks: $walks"; fl_plain order; mkdir -p "$m/system/etc/fonts.d/x" "$m/system/app/A" "$m/vendor/lib" "$app/sub"; : > "$m/system/app/A/.replace"; : > "$m/system/app/A/base.apk"; : > "$app/sub/s.conf"; : > "$app/f.conf"
+                i=100; while [ "$i" -lt 500 ]; do : > "$m/system/etc/fonts.d/x/$(printf '%040d' "$i")"; : > "$m/vendor/lib/$(printf '%050d' "$i")"; i=$((i + 1)); done
+                ln -s "$app" "$m$ft"; ln -s theme/f.conf "$m/system/etc/f.conf"; ln -s fonts.d/x "$m/system/etc/fonts"; [ "$walks" = 1 ] || ln -s missing "$m/vendor/dead"
+                fl_find > "$fx/rules"
+                # shellcheck disable=SC2086
+                fl_nm $o module load "$m"; fl_whole; fl_requests "$one" "$walks" "$fx/rules" | grep '^path=' > "$fx/want"; grep '^path=' "$fx/log" > "$fx/got"
+                cmp -s "$fx/want" "$fx/got" || fl_not "another order: $(diff "$fx/want" "$fx/got" | head -n 3 | cut -c 1-200)"
+                fl_requests "$one" "$walks" "$fx/rules" | grep '^cmd=' > "$fx/want"; grep '^cmd=' "$fx/log" > "$fx/got"
+                cmp -s "$fx/want" "$fx/got" && [ "$(grep -c . "$fx/got")" -ge 4 ] || fl_not "other requests: $(diff "$fx/want" "$fx/got" | head -n 4 | tr '\n' ' ')"
+            done
+            fl_end "nm module load${how:+ ($how)}: an ordinary module with links is sent in the order of its folders, in the same requests as ever"
+        done
+        # thousands of files and folders without a link among them
+        fl_case large; fl_plain large; mkdir "$app/large"; i=0; while [ "$i" -lt 1500 ]; do echo "d$i/sub"; i=$((i + 1)); done > "$fx/names"
+        ( cd "$app/large" && xargs mkdir -p < "$fx/names" && sed 's|^\(d[0-9]*\)/sub$|\1/f \1/sub/g \1/sub/h|' "$fx/names" | xargs touch ); ln -s "$app/large" "$m$ft"; : > "$m/vendor/own"; fl_find > "$fx/rules"
+        fl_nm module load "$m"; fl_whole; fl_equal "$fx/rules" 1; [ "$(grep -c . "$fx/rules")" -eq 4501 ] || fl_not "find sees $(grep -c . "$fx/rules")"
+        at="in 64 MB"; rc=$(ulimit -v 65536; fl_nm module load "$m"; echo "$rc"); fl_whole; fl_equal "$fx/rules" 1
+        fl_end "nm module load: a linked folder with 3000 folders and 4500 files is injected whole, each once, in little memory"
+        # the driver lists the files of that folder by their real path
+        sed "s| $m$ft/| $app/large/|; s/ / 0 0 0 0 /" "$fx/rules" > "$fx/listed"; fl_nm "NM_FAKE_RULE_FILE=$fx/listed" NM_FAKE_PAGE=100000 module list --only=large
+        [ "$rc" = 0 ] && [ "$(cat "$fx/out")" = 'large: large, files: 4501' ] || fl_not "rc=$rc $(cat "$fx/out") $(fl_says)"; fl_end "nm module list: counts all files of a large linked folder"
+        fl_nm "NM_FAKE_RULE_FILE=$fx/listed" NM_FAKE_PAGE=100000 module unload "$m"; sed -n 's/^path=//p' "$fx/log" | LC_ALL=C sort > "$fx/got"; cut -d' ' -f2 "$fx/rules" | LC_ALL=C sort | cmp -s - "$fx/got" || fl_not "$(grep -c . "$fx/got") deleted"
+        [ "$rc" = 0 ] && [ "$(cat "$fx/err")" = nm_unload_status=0 ] || fl_not "rc=$rc $(fl_says)"; fl_end "nm module unload: all rules of a large linked folder are deleted, each once"
+        ln -s missing "$m/vendor/dead"; ln -s "$app/large" "$m/vendor/two"; fl_find > "$fx/rules"
+        for how in "" "older driver"; do
+            o=; [ -n "$how" ] && o=NM_FAKE_ONE_PAGE=1
+            # shellcheck disable=SC2086
+            fl_nm $o module load "$m"; fl_whole; fl_equal "$fx/rules" 2
+            fl_end "nm module load${how:+ ($how)}: a large folder that two links lead to is injected at both places, also in a second walk"
+        done
+        rm "$m/vendor/dead" "$m/vendor/two"; cp -R "$m" "$fm/large2"; fl_find > "$fx/rules"; sed "s| $m/| $fm/large2/|" "$fx/rules" > "$fx/rules2"; cat "$fx/rules" >> "$fx/rules2"
+        fl_nm module load --all --only=large,large2; fl_equal "$fx/rules2" 1; [ "$rc" = 0 ] && [ ! -s "$fx/err" ] || fl_not "rc=$rc $(fl_says)"
+        fl_end "nm module load --all: two modules that link to the same large folder are both injected whole"; rm -rf "$fm/large" "$fm/large2" "${app:?}"
+
+        # links to folders that are no farm: two to one folder, a version link in the linked folder, folders of the module with links to
+        # each other. A loop in the linked folder is named and no error
+        fl_case links; fl_plain links; mkdir -p "$app/font-2.1/ttf" "$app/hide" "$app/rep"; : > "$app/font-2.1/ttf/a.ttf"; : > "$app/font-2.1/b.ttf"; ln -s font-2.1 "$app/font"; : > "$app/rep/.replace"; : > "$app/rep/r"
+        ln -s "$app" "$m$ft"; ln -s "$app" "$m/vendor/theme"; ln -s "$app/font" "$m/vendor/font"
+        k=0; mkdir "$m/system/w5"; : > "$m/system/w5/f"; while [ "$k" -lt 5 ]; do mkdir "$m/system/w$k"; : > "$m/system/w$k/f"; ln -s "../w$((k + 1))" "$m/system/w$k/a"; ln -s "../w$((k + 1))" "$m/system/w$k/b"; k=$((k + 1)); done
+        fl_find > "$fx/rules"; : > "$app/hide/.remove"; : > "$app/hide/under"; printf '4 %s/hide -\n' "$ft" /vendor/theme >> "$fx/rules"
+        fl_nm module load "$m"; fl_whole; fl_equal "$fx/rules" 1
+        at=loops; ln -s . "$app/font-2.1/up"; ln -s self "$app/self"; fl_nm module load "$m"; fl_equal "$fx/rules" 1
+        for f in "$ft/self" "$ft/font/up" "$ft/font-2.1/up" /vendor/theme/self /vendor/theme/font/up /vendor/theme/font-2.1/up /vendor/font/up; do echo "nm: skipping symlink loop: $m$f"; done | { cat; echo nm_load_status=0; } | LC_ALL=C sort > "$fx/want"
+        [ "$rc" = 0 ] && LC_ALL=C sort "$fx/err" | cmp -s - "$fx/want" || fl_not "rc=$rc $(fl_says)"
+        fl_end "nm module load: ordinary links in and to a linked folder and between folders of the module are all followed, a loop is named and no error"
+        fl_case deep; fl_plain deep; n=$(printf '%0300d' 0 | sed 's|0|d/|g'); ( cd "$m/system/etc" && mkdir -p "$n" && : > "${n}own" ); n=$(printf '%040d' 0 | sed 's|0|folder/|g'); ( cd "$app" && mkdir -p "$n" && : > "${n}linked" ); ln -s "$app" "$m$ft"
+        fl_find > "$fx/rules"; [ "$(grep -c . "$fx/rules")" -eq 2 ] || fl_not "find sees $(grep -c . "$fx/rules")"; rc=$(ulimit -n 1024; fl_nm module load "$m"; echo "$rc"); fl_whole; fl_equal "$fx/rules" 1
+        fl_end "nm module load: a file 300 folders deep in the module and one 40 folders deep in a linked folder are injected"
+        # a name has 255 bytes at most: a link to one of 255 bytes that is not there is a dead link, one to 256 bytes is an error
+        fl_case names; fl_plain names; ln -s "$app" "$m$ft"; n=$(printf '%0254d' 0)
+        if ( : > "$m/system/etc/${n}1" && : > "$app/${n}2" ) 2> /dev/null; then
+            : > "$m/vendor/$n"; : > "$app/$n"; fl_find > "$fx/rules"; ln -s "${n}9" "$m/vendor/dead"; ln -s "${n}9" "$app/dead"; fl_nm module load "$m"; fl_whole; fl_equal "$fx/rules" 2
+            at="256 in the module"; ln -s "${n}99" "$m/vendor/over"; fl_nm module load "$m"; [ "$rc" = 1 ] && [ "$(tail -n 1 "$fx/err")" = nm_load_status=1 ] && ! grep -q '^path=.*/over$' "$fx/log" || fl_not "rc=$rc $(fl_says)"
+            fl_end "nm module load: names of 254 and 255 bytes are injected, a link of the module to a name of 256 bytes fails the load"
+        else skp "nm module load: names of 254 and 255 bytes (the filesystem does not take them)"; fi
+        # a farm that the command does not walk changes nothing
+        fl_case beside; fl_mod beside; fl_farm; rm "$m$ft"; ft=/vendor/theme; ln -s "$app" "$m$ft"; fl_own | grep ' /system/' > "$fx/own"
+        for a in load unload; do fl_nm module "$a" "$m" --targets=system; [ "$rc" = 0 ] && [ "$(cat "$fx/err")" = "nm_${a}_status=0" ] || fl_not "$a --targets=system: rc=$rc $(fl_says)"; [ "$a" = unload ] || fl_sent "$fx/own"; done
+        fl_small next; for at in disable remove skip_mount --only; do
+            n=beside,next; if [ "$at" = --only ]; then n=next; else : > "$m/$at"; fi
+            fl_nm module load --all "--only=$n"; [ "$rc" = 0 ] && [ ! -s "$fx/err" ] && [ "$(grep '^path=' "$fx/log")" = path=/vendor/lib/next.conf ] || fl_not "rc=$rc $(fl_says)"; rm -f "$m/$at"
+        done
+        fl_end "nm module load and unload: a linked folder that --targets, --only, skip_mount, disable or remove leave out is not walked"
+        # a folder of the app goes between the reading of the linked folder and its opening
+        fl_case going; fl_mod going; mkdir -p "$app/leaving/in" "$app/stay"; : > "$app/leaving/in/f"; : > "$app/stay/f"; { fl_own; for f in stay/f top.conf; do echo "0 $ft/$f $m$ft/$f"; done; } > "$fx/rules"
+        # shellcheck disable=SC2086
+        ( export "NM_FAKE_LOG=$fx/log" "NM_FAKE_DIRS=/system /vendor" "NM_FAKE_VANISH=$app/leaving"; exec $to "$fl/nm" module load "$m" ) 2> "$fx/err"; rc=$?
+        fl_whole; fl_equal "$fx/rules" 1; [ -e "$fx/log.gone" ] && [ ! -e "$app/leaving" ] || fl_not "nothing went"
+        fl_end "nm module load: a folder that goes from the linked folder during the walk is no error, the rest is injected"
+
+        # - a driver that keeps its rules (NM_FAKE_STATE) and lists them by their real path (NM_FAKE_DPATH)
+        fl_kept() { fl_nm "NM_FAKE_STATE=$fx/state" NM_FAKE_DPATH=1 NM_FAKE_PAGE=1000 "$@"; }
+        fl_paths() { cut -d' ' -f6 "$fx/state/rules" | LC_ALL=C sort | tr '\n' ' '; }
+        # the files behind the link in vendor lie outside of the module: only the walk leads the unload to their rules
+        fl_case later; fl_mod later; mkdir "$fx/state" "$fl/app/second"; : > "$fx/state/rules"; : > "$fl/app/second/s"; ln -s "$fl/app/second" "$m/vendor/second"
+        fl_kept module load "$m"; fl_whole; [ "$(grep -c . "$fx/state/rules")" -eq 10 ] || fl_not "$(grep -c . "$fx/state/rules") rules loaded"; fl_tall; fl_kept module unload "$m"
+        [ -z "$(fl_paths | tr ' ' '\n' | grep -v "^$ft/")" ] || fl_not "rules are left: $(fl_paths)"; [ "$rc" -le 1 ] && grep -qx "nm_unload_status=$rc" "$fx/err" || fl_not "rc=$rc $(fl_says)"
+        fl_end "nm module unload: a linked folder became too deep after the load: all other rules of the module go, also those of another link"
+        fl_case again; fl_mod again; mkdir "$fx/state"; : > "$fx/state/rules"; fl_tall; fl_kept module load "$m"; n=$(fl_paths | tr ' ' '\n' | grep -c -v -e "^$ft/" -e '^$'); [ "$n" -eq 8 ] || fl_not "$n of 8 rules of the module are loaded"
+        fl_kept module unload "$m"; [ ! -s "$fx/state/rules" ] || fl_not "rules are left: $(fl_paths)"; fl_end "nm module load, then unload: a linked folder that is too deep: the module's rules are there, and then none is left"
+        # the app takes the folder away again: the next load is whole, with the rules still there and after a reboot
+        fl_case clean; fl_mod clean; { fl_own; echo "0 $ft/top.conf $m$ft/top.conf"; } > "$fx/own"; mkdir "$fx/state"; : > "$fx/state/rules"; n=$(cut -d' ' -f2 "$fx/own" | LC_ALL=C sort | tr '\n' ' ')
+        for at in "rules there" "after a reboot"; do
+            k=$n; fl_tall; n=$k; fl_kept module load "$m"; rm -rf "${app:?}"; mkdir "$app"; : > "$app/top.conf"; [ "$at" = "rules there" ] || : > "$fx/state/rules"
+            fl_kept module load "$m"; fl_whole; fl_equal "$fx/own" 1; [ "$(fl_paths)" = "$n" ] || fl_not "rules: $(fl_paths)"
+        done
+        fl_end "nm module load: once the too deep folder is gone, the next load is whole, nm_load_status=0"
+        fl_case shown; fl_small shown2; fl_mod shown1; fl_listed; echo "0 0 0 0 0 /vendor/lib/shown2.conf $fm/shown2/vendor/lib/shown2.conf" >> "$fx/rules"
+        fl_shown() { fl_nm "NM_FAKE_RULE_FILE=$fx/rules" NM_FAKE_PAGE=1000 module list --only=shown1,shown2; [ "$(LC_ALL=C sort "$fx/out" | tr '\n' ';')" = 'shown1: shown1, files: 9;shown2: shown2, files: 1;' ] || fl_not "rc=$rc $(cat "$fx/out") $(fl_says)"; }
+        fl_shown; fl_end "nm module list: counts the file of a linked folder and all of the module"
+        fl_tall; fl_shown; fl_end "nm module list: a linked folder of one module that is too deep costs no module of the list and no file"
+        rm -rf "${fl:?}"
+    else bad "nm.c build for the rows on linked folders"; cat "$W/cc.out"
+    fi
 else
     if [ -n "$CC" ]; then bad "nm.c fake-driver build"; cat "$W/cc.out"; else skp "nm CLI fake-driver tests (no C compiler)"; fi
 fi
