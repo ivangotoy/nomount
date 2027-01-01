@@ -1145,7 +1145,10 @@ static int nm_hijacked_unlink(struct inode *dir, struct dentry *dentry)
     dir_node = rcu_dereference_protected(nm_iop->node, lockdep_is_held(&nm_mutex));
     node = nm_find_child(dir_node, dentry->d_name.name, dentry->d_name.len);
     if (!node && dir_node && IS_CASEFOLDED(dir)) node = nm_find_child_folded(dir_node, dentry->d_parent, dentry->d_name.name, dentry->d_name.len);
-    if (unlikely(!node || !(rule = nm_select_rule(node, fsuid)) || (!rule->target_uid && !rule->uid_end))) {
+    if (unlikely(!node || !(rule = nm_select_rule(node, fsuid)) || (!rule->target_uid && !rule->uid_end) ||
+                 /* FUSE lets its server judge who may delete: an app cannot remove a rule that other uids have too */
+                 (fsuid && dir->i_sb->s_magic == 0x65735546 /* FUSE */ &&
+                  rule->uid_end - rule->target_uid > (rule->deny_start ? rule->deny_end - rule->deny_start + 1 : 0)))) {
         mutex_unlock(&nm_mutex);
         goto do_real_unlink;
     }
