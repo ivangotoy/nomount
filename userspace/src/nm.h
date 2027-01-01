@@ -169,6 +169,7 @@ struct nm_catalog {
 /* a rule in the driver's list, read for an unload */
 struct nm_listed {
     struct nm_listed *next;
+    struct nm_listed *same;      /* the next one with this hash */
     struct nm_rule_hdr hdr;
     int mine;                    /* goes with the module that is unloaded */
     char *real;
@@ -179,6 +180,7 @@ struct nm_walk {
     struct nm_payload *payload;
     struct nm_catalog *catalog;
     struct nm_listed *listed;
+    struct nm_listed *by_hash[1024];
     int module_index;
     size_t root_len;
     int has_injectable;
@@ -190,6 +192,7 @@ struct nm_walk {
     int error;
     int left;                    /* the first error of what was left out */
     size_t behind;               /* bytes of the paths in folders that a link outside of the module led to */
+    int said, loops;             /* messages on what was left out in folders outside of the module, and on loops there */
     const char *targets;
     char path[PATH_MAX];
 };
@@ -643,11 +646,24 @@ static noinline void nm_warn_loop(const char *path) {
     write_strn(STDERR_FILENO, "\n", 1);
 }
 
+/* An app can make as many entries as it likes in a folder that a module links to: so many messages of a kind for a module */
+#define NM_SAID_MAX 20
+
+static int nm_may_say(int *said, int outside)
+{
+    if (!outside) return 1;
+    if (*said > NM_SAID_MAX) return 0;
+    if (++*said <= NM_SAID_MAX) return 1;
+    print_err_literal("nm: more of this kind behind links out of the module, not named\n");
+    return 0;
+}
+
 static int nm_flush_rules(struct nm_payload *p) {
+    static int refused;
     if (!p->data_size) return 0;
     size_t total = sizeof(*p) + (p->data_size > sizeof(p->buffer) ? p->data_size : 0);
     int error = nm_send_payload(p, total);
-    if (error == -EXDEV && p->cmd == NM_CMD_ADD_RULE)
+    if (error == -EXDEV && p->cmd == NM_CMD_ADD_RULE && refused++ < NM_SAID_MAX)
         print_err_literal("nm: a rule was refused: its backing is on the same filesystem as its target"
                           " (EXDEV); the rest of the batch was still processed\n");
     p->arg1 = p->data_size = 0;
@@ -722,14 +738,21 @@ static noinline int nm_collect_mapping(struct nm_walk *ctx, unsigned flags, int 
 
 static int nm_mark_listed(struct nm_walk *ctx, unsigned flags);
 
-/* named, and the walk goes on without it */
-static void nm_leave_out(struct nm_walk *ctx, int error)
+/* named, and the walk goes on without it. outside: it lies in a folder outside of the module */
+static void nm_leave_out(struct nm_walk *ctx, int error, int outside)
 {
-    nm_error(ctx->path, error);
+    if (nm_may_say(&ctx->said, outside)) nm_error(ctx->path, error);
     if (!ctx->left) ctx->left = error;
 }
 
-static void nm_emit(struct nm_walk *ctx, unsigned flags) {
+static noinline unsigned long long nm_hash(const char *s)
+{
+    unsigned long long hash = 14695981039346656037ULL;
+    for (; *s; s++) hash = (hash ^ (unsigned char)*s) * 1099511628211ULL;
+    return hash;
+}
+
+static void nm_emit(struct nm_walk *ctx, unsigned flags, int outside) {
     static const struct nm_args global_rule;
     int rc;
     if (ctx->listed && nm_mark_listed(ctx, flags)) return;
@@ -738,14 +761,12 @@ static void nm_emit(struct nm_walk *ctx, unsigned flags) {
         rc = nm_collect_mapping(ctx, flags, -1, NULL);
     } else {
         const char *real = ctx->payload->cmd == NM_CMD_ADD_RULE && !(flags & NM_FLAG_WHITEOUT) ? ctx->path : NULL;
-        unsigned long long hash = 14695981039346656037ULL;
-        for (const char *s = nm_vpath(ctx); *s; s++) hash = (hash ^ (unsigned char)*s) * 1099511628211ULL;
-        ctx->set += hash;
+        ctx->set += nm_hash(nm_vpath(ctx));
         ctx->sent++;
         rc = nm_queue_rule(ctx->payload, &global_rule, flags, NULL, nm_vpath(ctx), real);
         if (!rc && ctx->per_rule) rc = nm_flush_rules(ctx->payload);
     }
-    if (rc == -E2BIG) nm_leave_out(ctx, rc);
+    if (rc == -E2BIG) nm_leave_out(ctx, rc, outside);
     else if (rc && (!ctx->error || (ctx->error == -EEXIST && rc != -EEXIST))) ctx->error = rc;
 }
 
@@ -870,16 +891,28 @@ static noinline int nm_in_module(char *path, size_t root_len, int dir)
     return in;
 }
 
-/* does the link at the path of the walk lead out of the module? One that cannot be followed is judged by its text. */
+/* does the link at the path of the walk lead out of the module? One that cannot be followed is followed as far as it can be. */
 static noinline int nm_leads_out(const struct nm_walk *ctx)
 {
-    char real[PATH_MAX];
-    if (!realpath(ctx->path, real)) {
-        ssize_t n = readlink(ctx->path, real, sizeof(real) - 1);
-        if (n <= 0 || real[0] != '/') return 0;
-        real[n] = '\0';
+    char path[PATH_MAX], real[PATH_MAX], text[PATH_MAX];
+    memcpy(path, ctx->path, strlen(ctx->path) + 1);
+    for (int links = 0; links <= 40; links++) {
+        char *cut = NULL;
+        while (!realpath(*path ? path : "/", real)) {
+            if (!(cut = strrchr(path, '/'))) return 0;
+            *cut = '\0';
+        }
+        if (!nm_path_prefix(real, strlen(real), ctx->path, ctx->root_len)) return 1;
+        if (!cut) return 0;
+        /* path now ends with the part that cannot be followed from real on */
+        *cut = '/';
+        ssize_t n = readlink(path, text, sizeof(text) - 1);
+        if (n <= 0) return 0;
+        text[n] = '\0';
+        if (*text == '/') memcpy(path, text, n + 1);
+        else if (nm_path_join(path, sizeof(path), real, text)) return 0;
     }
-    return !nm_path_prefix(real, strlen(real), ctx->path, ctx->root_len);
+    return 0;
 }
 
 /* --- module unload: which rules are the module's --- */
@@ -977,6 +1010,9 @@ static noinline int nm_read_listed(struct nm_walk *ctx, const char *targets)
             r->vpath[vlen] = r->real[rlen] = '\0';
             r->next = ctx->listed;
             ctx->listed = r;
+            struct nm_listed **same = &ctx->by_hash[nm_hash(r->vpath) % 1024];
+            r->same = *same;
+            *same = r;
             r->mine = nm_real_owner(ctx, r->real, dir) > 0 && (!targets || nm_in_targets(r->vpath, targets)) &&
                       (h->uid || h->uid_end || nm_module_has(ctx->path, r->vpath, 0, h->flags & NM_FLAG_OPAQUE, r->real) ||
                        !nm_other_links(r->vpath, h->flags & NM_FLAG_OPAQUE));
@@ -991,9 +1027,9 @@ static noinline int nm_read_listed(struct nm_walk *ctx, const char *targets)
 static noinline int nm_mark_listed(struct nm_walk *ctx, unsigned flags)
 {
     const char *vpath = nm_vpath(ctx);
-    struct nm_listed *r = ctx->listed;
+    struct nm_listed *r = ctx->by_hash[nm_hash(vpath) % 1024];
     char dir[PATH_MAX];
-    while (r && (r->hdr.uid || r->hdr.uid_end || strcmp(r->vpath, vpath))) r = r->next;
+    while (r && (r->hdr.uid || r->hdr.uid_end || strcmp(r->vpath, vpath))) r = r->same;
     if (r && !r->mine)
         r->mine = nm_real_owner(ctx, r->real, dir) >= 0 ||
                   (!nm_module_has(dir, vpath, 0, r->hdr.flags & NM_FLAG_OPAQUE, r->real) &&
@@ -1087,6 +1123,77 @@ static int nm_dir_flags(int fd, int has_remove, int has_replace, int has_content
     return has_content ? NM_FLAG_OPAQUE : NM_FLAG_WHITEOUT;
 }
 
+/* a folder on the way to a rule that the walk of an unload did not come to */
+struct nm_folder {
+    struct nm_ancestor at;
+    struct nm_folder *same;      /* the next one with this hash */
+    int there;                   /* 0: it is gone, no folder or a loop */
+    char name[];
+};
+
+static int nm_is_loop(const struct nm_ancestor *a, const struct stat *st)
+{
+    while (a && (a->dev != st->st_dev || a->ino != st->st_ino)) a = a->parent;
+    return a != NULL;
+}
+
+/* would the walk come to the folder that the path of ctx lies in? Each one is looked at once. */
+static noinline int nm_comes_to(struct nm_walk *ctx, struct nm_folder **seen, const struct nm_ancestor **up)
+{
+    char *name = ctx->path + ctx->root_len + 1, *end;
+    for (*up = NULL; (end = strchr(name, '/')); name = end + 1) {
+        *end = '\0';
+        struct nm_folder **same = &seen[(nm_hash(name) + (unsigned long)*up / 16) % 1024], *f = *same;
+        while (f && (f->at.parent != *up || strcmp(f->name, name))) f = f->same;
+        if (!f) {
+            struct stat st = { 0 };
+            if (!(f = malloc(sizeof(*f) + strlen(name) + 1))) {
+                if (!ctx->error) ctx->error = -ENOMEM;
+                return 0;
+            }
+            f->there = !fstatat(AT_FDCWD, ctx->path, &st, 0) && S_ISDIR(st.st_mode) && !nm_is_loop(*up, &st);
+            f->at = (struct nm_ancestor){ .parent = *up, .dev = st.st_dev, .ino = st.st_ino };
+            memcpy(f->name, name, strlen(name) + 1);
+            f->same = *same;
+            *same = f;
+        }
+        if (!f->there) return 0;
+        *up = &f->at;
+        *end = '/';
+    }
+    return 1;
+}
+
+/* The walk of an unload did not go everywhere: look at the path of each rule that is left in the list, as the walk would have
+ * done there. This takes no longer than the list is, whatever else lies in the folders. */
+static noinline void nm_mark_rest(struct nm_walk *ctx, const char *targets)
+{
+    struct nm_folder *seen[1024] = { 0 }, *f;
+    const struct nm_ancestor *up;
+    struct stat st;
+    for (struct nm_listed *r = ctx->listed; r; r = r->next)
+        for (int i = 0; i < 2 && !r->mine && !r->hdr.uid && !r->hdr.uid_end; i++) {
+            int fd, flags = 0;
+            if (nm_path_join(ctx->path + ctx->root_len, sizeof(ctx->path) - ctx->root_len, i ? "/system" : "", r->vpath + 1) ||
+                strcmp(nm_vpath(ctx), r->vpath) || !nm_in_targets(ctx->path + ctx->root_len, targets) ||
+                !nm_comes_to(ctx, seen, &up) || fstatat(AT_FDCWD, ctx->path, &st, 0)) continue;
+            if (S_ISDIR(st.st_mode)) {
+                if (nm_is_loop(up, &st) || (fd = open(ctx->path, O_RDONLY | O_DIRECTORY)) < 0) continue;
+                flags = nm_dir_flags(fd, nm_marker(fd, ".remove") > 0, nm_marker(fd, ".replace") > 0, 1, 0);
+                close(fd);
+                if (flags <= 0) continue;
+            } else if (S_ISCHR(st.st_mode)) flags = st.st_rdev ? 0 : NM_FLAG_WHITEOUT;
+            else if (!S_ISREG(st.st_mode)) continue;
+            nm_mark_listed(ctx, flags);
+        }
+    ctx->path[ctx->root_len] = '\0';
+    for (int i = 0; i < 1024; i++)
+        while ((f = seen[i])) {
+            seen[i] = f->same;
+            free(f);
+        }
+}
+
 /* An app can write in a folder that a module links to, and links from folder to folder there lead to the same one in 2^n
  * ways: once the paths behind such links have this many bytes, no more of these links is followed. */
 #define NM_BEHIND_MAX (1024 * 1024)
@@ -1117,8 +1224,8 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
     }
     if (type != DT_DIR) {
         if (!strcmp(name, ".replace") || !strcmp(name, ".remove")) return 0;
-        if (type == DT_CHR) nm_emit(ctx, NM_FLAG_WHITEOUT);
-        else if (type == DT_REG && !ctx->catalog) nm_emit(ctx, 0);
+        if (type == DT_CHR) nm_emit(ctx, NM_FLAG_WHITEOUT, outside);
+        else if (type == DT_REG && !ctx->catalog) nm_emit(ctx, 0, outside);
         return 0;
     }
     if (outside == 2 && ctx->behind > NM_BEHIND_MAX) return -E2BIG;
@@ -1126,8 +1233,7 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
     if (!d) return -errno;
     if (fstat(dirfd(d), &st)) { rc = -errno; goto done; }
     struct nm_ancestor here = { parent, st.st_dev, st.st_ino, outside };
-    for (const struct nm_ancestor *a = parent; a; a = a->parent)
-        if (a->dev == here.dev && a->ino == here.ino) { rc = -ELOOP; goto done; }
+    if (nm_is_loop(parent, &st)) { rc = -ELOOP; goto done; }
     unsigned cmd = ctx->payload ? ctx->payload->cmd : NM_CMD_UNSPEC;
     int has_remove = 0, has_replace = 0;
     if ((rc = nm_scan_dir(d, &scan, &has_remove, &has_replace))) goto done;
@@ -1135,7 +1241,7 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
     if (outside == 2) ctx->behind += scan.count * (len - ctx->root_len) + scan.used;
     int flags = nm_dir_flags(dirfd(d), has_remove, has_replace, scan.count > 0, cmd != NM_CMD_DEL_RULE);
     if (flags < 0) { rc = flags; goto done; }
-    if (flags) nm_emit(ctx, flags);
+    if (flags) nm_emit(ctx, flags, outside);
     if (flags == NM_FLAG_WHITEOUT && cmd != NM_CMD_DEL_RULE) goto done;
     const char *entry = scan.names;
     for (unsigned int i = 0; i < scan.count; i++, entry += strlen(entry) + 1) {
@@ -1143,13 +1249,13 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
         rc = nm_append_name(ctx->path + len, sizeof(ctx->path) - len, entry);
         if (!rc) rc = nm_walk_module(ctx, dirfd(d), entry, scan.types[i], &here);
         if (rc == -ELOOP) {
-            nm_warn_loop(ctx->path);
+            if (nm_may_say(&ctx->loops, outside)) nm_warn_loop(ctx->path);
             rc = 0;
         }
         /* It vanished after its folder was read. */
         if (rc == -ENOENT) rc = 0;
         if (rc && (outside || nm_leads_out(ctx))) {
-            nm_leave_out(ctx, rc);
+            nm_leave_out(ctx, rc, outside);
             rc = 0;
         }
         ctx->path[len] = '\0';
@@ -1175,7 +1281,7 @@ static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
         if (rc) return rc;
         rc = found < 0 ? found : nm_walk_module(ctx, AT_FDCWD, ctx->path, DT_UNKNOWN, NULL);
         if (rc && rc != -ENOENT && nm_leads_out(ctx)) {
-            nm_leave_out(ctx, rc);
+            nm_leave_out(ctx, rc, 0);
             rc = 0;
         }
         ctx->path[ctx->root_len] = '\0';
@@ -1248,6 +1354,7 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             } else {
                 /* what is listed goes also when the walk ended with an error */
                 if (!ctx.error) ctx.error = rc;
+                if (rc || ctx.left) nm_mark_rest(&ctx, targets ? targets : NM_DEFAULT_TARGETS);
                 nm_queue_listed(&ctx);
             }
             flush = nm_flush_rules(payload);
@@ -1274,7 +1381,8 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             set = ctx.set;
         }
     } else if (!rc) rc = -ENOTDIR;
-    if (!rc) rc = ctx.left;
+    /* an unload has looked for the rules of what it left out: none is left */
+    if (!rc && is_load) rc = ctx.left;
 out:
     while (ctx.listed) {
         struct nm_listed *next = ctx.listed->next;

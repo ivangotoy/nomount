@@ -1583,6 +1583,20 @@ esac
                         spawnSync('rm', ['-rf', app]);
                     }
                 });
+                // folders with more links to each other than nm follows, made after the load: the unload leaves them out and every rule goes
+                await result('an app makes the unload of a module leave out links between folders: no error when every rule is gone, and the module is off; the error of nm when one is left', async (is) => {
+                    for (const [move, tap, want, env] of [['switched off', 'flip', `${OFF}no error`], ['Hot Unload', 'hot', `${OUT}no error`], ['switched off, refused', 'flip', `${ON}error`, DEL]]) {
+                        const p = await phone({ loaded: true, env }), name = 'n'.repeat(196);
+                        fs.mkdirSync(`${app}/big`);
+                        for (let i = 1000; i < 1150; i++) put(`${app}/big/${name}${i}`);
+                        for (let i = 10; i < 70; i++) fs.symlinkSync('big', `${app}/l${i}`);
+                        const r = spawnSync(real, ['module', 'load', `${mods}/alpha`], { encoding: 'utf8', env: { ...process.env, NM_FAKE_STATE: undefined } });
+                        if (!/errno 7\n/.test(r.stderr)) throw new Error(`nm said: ${r.stderr}`);
+                        await p[tap]('alpha');
+                        is(move, after(p), want);
+                        if (env) is(`${move}: the message`, p.toasts.length === 1 && /errno 5\b/.test(p.toasts[0]) ? 'said' : JSON.stringify(p.toasts), 'said');
+                    }
+                });
                 // nm is killed once it has written its messages, before its own line: what the real one says without that line. Its work is not done
                 const KILLED = `#!/bin/sh\ncase "$1 $2" in\n"module load"|"module unload")\n    rm -rf '${kept}.lost'; cp -R '${kept}' '${kept}.lost'\n    NM_FAKE_STATE='${kept}.lost' '${real}' "$@" 2> '${root}/said'\n    sed '$d' '${root}/said' >&2; kill -9 $$ ;;\nesac\nexec '${real}' "$@"\n`;
                 await result('an nm that is killed before its own line is an error when the name of a file says that it worked', async (is) => {
