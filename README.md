@@ -156,7 +156,7 @@ An isolated app can still watch a stock folder with inotify, so opening, reading
 ### Module Commands
 | Command | Description |
 | --- | --- |
-| `nm module load <mod_path> [--targets="system vendor ..."]` | Inject every partition of a module (default: all known partitions). Prints `nm_load_status=0` or `nm_load_status=1` on stderr. |
+| `nm module load <mod_path> [--targets="system vendor ..."]` | Inject every partition of a module (default: all known partitions). A link to a folder outside of the module is followed; what cannot be followed there is left out and named on stderr, the rest is injected, and the status is 1. Links between folders out there are followed until the paths behind them have 1 MiB together (some ten thousand files). Prints `nm_load_status=0` or `nm_load_status=1` on stderr. |
 | `nm module load --all [--only=<a,b,...>] [--targets="..."]` | Load every module in `/data/adb/modules`, in name order. NoMount itself and modules with a `disable`, `remove` or `skip_mount` file are skipped; `--only` keeps the named modules. |
 | `nm module unload <mod_path> [--targets="..."]` | Remove all rules belonging to a module, also those that its own scripts added for its files (they are back when the script runs again, at the latest after a reboot). The file of another module that this one had replaced comes back when that module is loaded again. Prints `nm_unload_status=0` or `nm_unload_status=1` on stderr. |
 | `nm module unload --all [--only=<a,b,...>] [--targets="..."]` | Unload the same set of modules that `--all` loads. |
@@ -198,9 +198,10 @@ Lines on stderr that scripts can match:
 | --- | --- |
 | `nm: no NoMount driver answered: errno <n>` | No driver took the request: the driver is not loaded, or `nm` does not run as root (`errno 19`). Printed once per run, for a one-page and a multipage request alike; the check whether the driver takes multipage requests prints nothing. |
 | `nm: the driver refused the request: errno <n>` | The driver answered with an error. For `nm rule add` and `nm rule del` it can follow a more exact line, like the EXDEV one below. |
-| `nm_load_status=<0\|1>`, `nm_unload_status=<0\|1>` | Result of `nm module load` / `nm module unload` for one module path. `nm_load_status=1` (exit code 1) also when the driver refused a rule of a later walk of a module with a dangling symlink, with an older one-page driver as with the current one. |
+| `nm_load_status=<0\|1>`, `nm_unload_status=<0\|1>` | Result of `nm module load` / `nm module unload` for one module path. `nm_load_status=1` (exit code 1) also when the driver refused a rule of a later walk of a module with a dangling symlink, with an older one-page driver as with the current one, and when something was left out (`nm: <path>: errno <n>`). |
 | `nm: a rule was refused: its backing is on the same filesystem as its target (EXDEV); the rest of the batch was still processed` | A rule's real path is on the filesystem it would be injected into. |
 | `nm: module load: duplicate entry exists, continuing` | `nm module load` found rules that already exist (a module loaded twice); it exits 0 unless the driver refused another rule of the module. An older one-page driver answers each request of the first walk with its first failed rule only, so a rule it refuses after a duplicate in the same request is not reported there. |
+| `nm: <path>: errno <n>` | The module walk left out this file or folder behind a link that leads out of the module, or what lies in this folder, and went on: e.g. a path of more than 4095 bytes (`errno 36`), or links from folder to folder that give too many paths (`errno 7`, also for any file whose rule does not fit into one request). `nm module load` and `unload` end with status 1, `nm module list` does not. `nm module load --all` and `unload --all` also name a module that failed this way. |
 | `nm: skipping symlink loop: <path>` | The module walk left out a symlink that points back into its own path. |
 | `nm: invalid path: <path>` | A path could not be resolved (` (name too long)` is added for an overlong name). |
 

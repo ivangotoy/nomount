@@ -188,6 +188,8 @@ struct nm_walk {
     unsigned long long set;      /* sum over the hashes of the sent paths: the same rules give the same sum */
     int per_rule;
     int error;
+    int left;                    /* the first error of what was left out */
+    size_t behind;               /* bytes of the paths in folders that a link outside of the module led to */
     const char *targets;
     char path[PATH_MAX];
 };
@@ -289,6 +291,7 @@ struct nm_ancestor {
     const struct nm_ancestor *parent;
     dev_t dev;
     ino_t ino;
+    int outside;                 /* 1: a link of the module led here, out of it; 2: so did a link out there */
 };
 
 /* --- UTILS --- */
@@ -620,7 +623,7 @@ static inline int nm_append_name(char *dst, size_t dst_size, const char *name) {
     return 0;
 }
 
-static int nm_error(const char *what, int error) {
+static noinline int nm_error(const char *what, int error) {
     char buffer[PATH_MAX];
     struct nm_output out = { buffer, 0, STDERR_FILENO };
     list_print_literal(&out, "nm: ");
@@ -707,15 +710,23 @@ static int nm_queue_rule(struct nm_payload *p, const struct nm_args *args, unsig
     }
 }
 
-static noinline int nm_collect_mapping(struct nm_walk *ctx, unsigned flags) {
+/* name: the link in the folder parent; from there, since realpath() looks up every part of a long path by itself */
+static noinline int nm_collect_mapping(struct nm_walk *ctx, unsigned flags, int parent, const char *name) {
     char target[PATH_MAX];
     target[0] = '\0';
-    if (!(flags & NM_FLAG_WHITEOUT) && !realpath(ctx->path, target)) return -errno;
+    if (!(flags & NM_FLAG_WHITEOUT) && ((*name != '/' && fchdir(parent)) || !realpath(name, target))) return -errno;
     return nm_catalog_add_mapping(ctx->catalog, ctx->module_index, nm_vpath(ctx), target,
                                    (flags & NM_FLAG_VIRTUAL_DIR) ? 1 : 0);
 }
 
 static int nm_mark_listed(struct nm_walk *ctx, unsigned flags);
+
+/* named, and the walk goes on without it */
+static void nm_leave_out(struct nm_walk *ctx, int error)
+{
+    nm_error(ctx->path, error);
+    if (!ctx->left) ctx->left = error;
+}
 
 static void nm_emit(struct nm_walk *ctx, unsigned flags) {
     static const struct nm_args global_rule;
@@ -723,7 +734,7 @@ static void nm_emit(struct nm_walk *ctx, unsigned flags) {
     if (ctx->listed && nm_mark_listed(ctx, flags)) return;
     if (ctx->catalog) {
         if (!(flags & NM_FLAG_WHITEOUT)) return;
-        rc = nm_collect_mapping(ctx, flags);
+        rc = nm_collect_mapping(ctx, flags, -1, NULL);
     } else {
         const char *real = ctx->payload->cmd == NM_CMD_ADD_RULE && !(flags & NM_FLAG_WHITEOUT) ? ctx->path : NULL;
         unsigned long long hash = 14695981039346656037ULL;
@@ -733,7 +744,8 @@ static void nm_emit(struct nm_walk *ctx, unsigned flags) {
         rc = nm_queue_rule(ctx->payload, &global_rule, flags, NULL, nm_vpath(ctx), real);
         if (!rc && ctx->per_rule) rc = nm_flush_rules(ctx->payload);
     }
-    if (rc && (!ctx->error || (ctx->error == -EEXIST && rc != -EEXIST))) ctx->error = rc;
+    if (rc == -E2BIG) nm_leave_out(ctx, rc);
+    else if (rc && (!ctx->error || (ctx->error == -EEXIST && rc != -EEXIST))) ctx->error = rc;
 }
 
 static DIR *nm_open_dir(int parent, const char *name) {
@@ -855,6 +867,18 @@ static noinline int nm_in_module(char *path, size_t root_len, int dir)
     int in = realpath(path, real) && nm_path_prefix(real, strlen(real), path, root_len);
     *name = '/';
     return in;
+}
+
+/* does the link at the path of the walk lead out of the module? One that cannot be followed is judged by its text. */
+static noinline int nm_leads_out(const struct nm_walk *ctx)
+{
+    char real[PATH_MAX];
+    if (!realpath(ctx->path, real)) {
+        ssize_t n = readlink(ctx->path, real, sizeof(real) - 1);
+        if (n <= 0 || real[0] != '/') return 0;
+        real[n] = '\0';
+    }
+    return !nm_path_prefix(real, strlen(real), ctx->path, ctx->root_len);
 }
 
 /* --- module unload: which rules are the module's --- */
@@ -1062,11 +1086,15 @@ static int nm_dir_flags(int fd, int has_remove, int has_replace, int has_content
     return has_content ? NM_FLAG_OPAQUE : NM_FLAG_WHITEOUT;
 }
 
+/* An app can write in a folder that a module links to, and links from folder to folder there lead to the same one in 2^n
+ * ways: once the paths behind such links have this many bytes, no more of these links is followed. */
+#define NM_BEHIND_MAX (1024 * 1024)
+
 static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
                            unsigned char type, const struct nm_ancestor *parent) {
     struct nm_scan scan = { 0 };
     struct stat st;
-    int rc = 0;
+    int rc = 0, outside = parent ? parent->outside : 0;
     if (type == DT_UNKNOWN) {
         if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW)) return -errno;
         type = st.st_mode >> 12;
@@ -1076,14 +1104,15 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
             if (errno != ENOENT && errno != ENOTDIR) return -errno;
             /* The target may be a rule still queued in this batch. */
             ctx->retry = 1;
-            ctx->dead += nm_in_module(ctx->path, ctx->root_len, 0);
+            ctx->dead += !outside;
             return 0;
         }
         type = st.st_mode >> 12;
         /* Only a 0/0 device is a whiteout: a link to another one (/dev/null) is sent as the link, like one to a file. */
         if (type == DT_CHR && st.st_rdev) type = DT_REG;
         if (type == DT_DIR && nm_skip_partition_symlink(ctx)) return 0;
-        if (ctx->catalog && (rc = nm_collect_mapping(ctx, type == DT_DIR ? NM_FLAG_VIRTUAL_DIR : 0))) return rc;
+        if (type == DT_DIR) outside = outside ? 2 : nm_leads_out(ctx);
+        if (ctx->catalog && (rc = nm_collect_mapping(ctx, type == DT_DIR ? NM_FLAG_VIRTUAL_DIR : 0, parent_fd, name))) return rc;
     }
     if (type != DT_DIR) {
         if (!strcmp(name, ".replace") || !strcmp(name, ".remove")) return 0;
@@ -1091,32 +1120,37 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
         else if (type == DT_REG && !ctx->catalog) nm_emit(ctx, 0);
         return 0;
     }
+    if (outside == 2 && ctx->behind > NM_BEHIND_MAX) return -E2BIG;
     DIR *d = nm_open_dir(parent_fd, name);
     if (!d) return -errno;
     if (fstat(dirfd(d), &st)) { rc = -errno; goto done; }
-    struct nm_ancestor here = { parent, st.st_dev, st.st_ino };
+    struct nm_ancestor here = { parent, st.st_dev, st.st_ino, outside };
     for (const struct nm_ancestor *a = parent; a; a = a->parent)
         if (a->dev == here.dev && a->ino == here.ino) { rc = -ELOOP; goto done; }
     unsigned cmd = ctx->payload ? ctx->payload->cmd : NM_CMD_UNSPEC;
     int has_remove = 0, has_replace = 0;
     if ((rc = nm_scan_dir(d, &scan, &has_remove, &has_replace))) goto done;
+    size_t len = strlen(ctx->path);
+    if (outside == 2) ctx->behind += scan.count * (len - ctx->root_len) + scan.used;
     int flags = nm_dir_flags(dirfd(d), has_remove, has_replace, scan.count > 0, cmd != NM_CMD_DEL_RULE);
     if (flags < 0) { rc = flags; goto done; }
     if (flags) nm_emit(ctx, flags);
     if (flags == NM_FLAG_WHITEOUT && cmd != NM_CMD_DEL_RULE) goto done;
-    size_t len = strlen(ctx->path);
     const char *entry = scan.names;
     for (unsigned int i = 0; i < scan.count; i++, entry += strlen(entry) + 1) {
         if (scan.types[i] == DT_REG && ctx->catalog) continue;
         rc = nm_append_name(ctx->path + len, sizeof(ctx->path) - len, entry);
-        if (rc) break;
-        rc = nm_walk_module(ctx, dirfd(d), entry, scan.types[i], &here);
+        if (!rc) rc = nm_walk_module(ctx, dirfd(d), entry, scan.types[i], &here);
         if (rc == -ELOOP) {
             nm_warn_loop(ctx->path);
             rc = 0;
         }
         /* It vanished after its folder was read. */
         if (rc == -ENOENT) rc = 0;
+        if (rc && (outside || nm_leads_out(ctx))) {
+            nm_leave_out(ctx, rc);
+            rc = 0;
+        }
         ctx->path[len] = '\0';
         if (rc) break;
     }
@@ -1132,13 +1166,17 @@ static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
     int rc;
     ctx->targets = targets;
     while ((rc = nm_next_partition(&targets, part)) > 0) {
-        if ((rc = nm_check_partition(ctx->path, part)) < 0) return rc;
-        if (!rc) continue;
-        ctx->has_injectable = 1;
-        if (!ctx->payload && !ctx->catalog) continue;
+        int found = nm_check_partition(ctx->path, part);
+        if (!found) continue;
+        if (found > 0) ctx->has_injectable = 1;
+        if (found > 0 && !ctx->payload && !ctx->catalog) continue;
         rc = nm_path_join(ctx->path + ctx->root_len, sizeof(ctx->path) - ctx->root_len, "", part);
         if (rc) return rc;
-        rc = nm_walk_module(ctx, AT_FDCWD, ctx->path, DT_UNKNOWN, NULL);
+        rc = found < 0 ? found : nm_walk_module(ctx, AT_FDCWD, ctx->path, DT_UNKNOWN, NULL);
+        if (rc && rc != -ENOENT && nm_leads_out(ctx)) {
+            nm_leave_out(ctx, rc);
+            rc = 0;
+        }
         ctx->path[ctx->root_len] = '\0';
         if (rc && rc != -ENOENT) return rc;
     }
@@ -1197,7 +1235,8 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             payload->arg1 = payload->data_size = 0;
             ctx.retry = ctx.dead = ctx.sent = 0;
             ctx.set = 0;
-            ctx.error = 0;
+            ctx.error = ctx.left = 0;
+            ctx.behind = 0;
             /* An older (one-page) driver answers a request with the status of its first failed rule. On a later
              * pass the first rules are the ones already added (-EEXIST): one rule per request keeps a refused rule
              * from hiding behind them. */
@@ -1234,6 +1273,7 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             set = ctx.set;
         }
     } else if (!rc) rc = -ENOTDIR;
+    if (!rc) rc = ctx.left;
 out:
     while (ctx.listed) {
         struct nm_listed *next = ctx.listed->next;
