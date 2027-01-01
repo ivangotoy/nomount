@@ -1279,8 +1279,8 @@ static int nm_open(struct inode *inode, struct file *file)
     struct file *real_file;
 
     if (unlikely(!info)) return -ENODEV;
-    /* an excluded app can watch the stock folder: a name that is not there for it gives no events. Every kernel looks at this
-     * after the open; the backing open below can wait, and the rule can go meanwhile */
+    /* an excluded app can watch the stock folder: a name that is not there for it gives no events. The kernel looks at this
+     * after the open (before 5.7 not for the event of the open itself); the backing open below can wait, and the rule can go meanwhile */
     if (info->node && (READ_ONCE(info->node->flags) & NM_NODE_STOCK_ABSENT)) {
 #ifdef FMODE_FSNOTIFY_MASK
         file->f_mode &= ~FMODE_FSNOTIFY_MASK; /* from 6.14 on a field of two bits */

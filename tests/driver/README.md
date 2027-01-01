@@ -29,7 +29,7 @@ CASE(file_rule, "file rule: the text of the module's file is read")
 - `request_begin(NM_CMD_...)`, `put_rule()`, `put_del()`, `request_put()`, `request_send()`: several rules in one request
 - `rules()`: the driver's list as text; `clear_rules()`, `clear_all()`, `uid_exclude(uid)`, `uid_include(uid)`, `exclude_isolated(on)`, `command(cmd, uid, arg)`
 - `load()`, `unload()` (`-EAGAIN` while in use); `stays_loaded = true` for a case that must end without the unload
-- `cat(uid, path)`, `look(uid, path)` ("file", "folder", "link to x", "ENOENT"), `ls(uid, path)`, `ls_with(uid, path, buffer size, 32-bit)` (both sort the names; `sys_getdents` has the order), `file_path(file)`
+- `cat(uid, path)`, `look(uid, path)` ("file", "folder", "device", "link to x", "ENOENT"), `ls(uid, path)`, `ls_with(uid, path, buffer size, 32-bit)` (both sort the names; `sys_getdents` has the order), `file_path(file)`
 - `as(uid)`, `as_process(uid, nr)`, `as_init()`: the task that makes the next calls (the old one comes back); `current->compat`: a 32-bit program
 - `sys_open sys_close sys_read sys_pread sys_write sys_lseek sys_getdents sys_mmap read_mapping sys_mprotect_write sys_munmap sys_ioctl sys_fsync sys_setfl sys_fallocate sys_ftruncate sys_splice_read sys_splice_write sys_copy_file_range sys_fstat`: with an open file
 - `sys_stat sys_lstat sys_statfs sys_access sys_exec sys_readlink sys_chdir sys_chmod sys_chown sys_utimes sys_truncate sys_getxattr sys_listxattr sys_setxattr sys_name_to_handle sys_mkdir sys_mkfifo sys_symlink sys_link sys_unlink sys_rmdir sys_rename sys_rename2 sys_sync`: with a path; a negative error comes back

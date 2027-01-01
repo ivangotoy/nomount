@@ -194,7 +194,7 @@ Notes:
 - webui/: loading a module by hand respects Safe Mode and `skip_mount`, and its card shows what is loaded after an error; the app picker excludes the uid an app has now; theme and language stay as chosen.
 - kernel/: an excluded app no longer gets an injected file when it looks the name up in the same moment as another app, and `rename()` no longer answers it that a path has a rule.
 - kernel/ (behaviour change): an opened injected file or folder whose name has no stock entry sends no inotify event to any app; an excluded app that watched the stock folder learned the name from it. README.md names what is not covered.
-- kernel/: on a writable mount, a file renamed onto a name with a rule no longer takes the place of the injected one for the other apps, and nothing can be renamed to a new name in an injected folder (`EPERM`).
+- kernel/: on a writable mount, a file renamed onto a name with a rule no longer takes the place of the injected one for the other apps (README.md names the one case that is left), and nothing can be renamed to a new name in an injected folder (`EPERM`).
 - kernel/: a hidden name on sysfs or a cgroup file system stays hidden after an excluded app looked at it.
 - kernel/: on a read-only overlayfs an excluded app that asks for an injected or hidden name gets `ENOENT` every time; the second time it got `ECHILD`.
 - module/, webui/: the exclusion list is on the disk before it takes the place of the old one, and a damaged list is named in the kernel log at boot. After an exclusion was added the WebUI says so when `Block Isolated UIDs` is off: isolated processes of the app then still see modified files.
@@ -210,5 +210,5 @@ Notes:
 - webui/: French and Ukrainian.
 
 ### Fork fixes after v2.4.1-1335
-- kernel/: from upstream after v2.4.1: a file or subfolder in a module's folder on ext4 or f2fs with the case folding feature (as on `/data` of many devices) is checked without a lookup in the module's folder, so the kernel's fast path walk no longer stops there. A folder that folds case itself is looked up as before. The rest of that upstream change belongs to the lookup of ACLs, which this fork does not take.
+- kernel/: from upstream after v2.4.1: a file or subfolder that only a folder rule (`nm rule add <folder> <real folder>`) shows is checked without a lookup in the real folder when that is on ext4 or f2fs with the case folding feature (as on `/data` of many devices), so the kernel's fast path walk no longer stops there. `nm module load` makes no such rules. A folder that folds case itself is looked up as before. The rest of that upstream change belongs to the lookup of ACLs, which this fork does not take.
 - CI: the release job ends the processes that the build left running; its `kill` was refused and the error hidden. A `kill` that fails stops the release now.

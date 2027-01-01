@@ -1157,7 +1157,7 @@ static void nm_kmsg(const char *prio, const char *msg, const char *arg)
     list_print_literal(&out, "nomount: ");
     list_print_str(&out, msg);
     if (arg) list_print_str(&out, arg);
-    /* the kernel makes one record of each write and refuses a longer one (976 bytes before 6.6, then 1024) */
+    /* the kernel makes one record of each write and refuses a longer one (976 bytes before 6.3, then 1024) */
     if (out.used > 975) out.used = 975;
     list_print_literal(&out, "\n");
     list_flush(&out);

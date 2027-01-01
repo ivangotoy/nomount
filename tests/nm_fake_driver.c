@@ -19,6 +19,7 @@
  *     "<flags> <uid> <uid_end> <deny_start> <deny_end> <vpath> <rpath>" (rpath - for none)
  *   NM_FAKE_PAGE=<n>: entries per list page (default 2), fewer when the request has no room for them
  *   NM_FAKE_NO_END=1: a driver up to version 21: the rule list has no end mark, an empty page follows its last rule
+ *   NM_FAKE_VERSION=<text>: the version it answers (default 23)
  *   NM_FAKE_ABSENT=1: no driver: every request fails with ENODEV and no status
  *   NM_FAKE_GONE_AFTER=<n>: the driver goes away after n requests, as NM_FAKE_ABSENT
  *   NM_FAKE_ADD_FAIL=<vpath>:<n>, NM_FAKE_DEL_FAIL=<vpath>:<n>: an add, a del answers -n for that one rule
