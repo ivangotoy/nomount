@@ -49,7 +49,7 @@ else skp "node --check module/webroot/index.js (node missing)"; fi
 if have node; then check "WebUI: shell commands quote or number-check every value, writers, translation keys, start-up locale" node "$R/tests/webui_exec.js" "$R/module/webroot/index.js"
     # the rows that webui_exec.js prints by name
     grep '^row-' "$W/out" > "$W/rows"
-    while read -r row text; do if [ "$row" = row-ok ]; then ok "WebUI: $text"; else bad "WebUI: $text"; fi; done < "$W/rows"
+    while read -r row text; do case $row in row-ok) ok "WebUI: $text" ;; row-skip) skp "WebUI: $text" ;; *) bad "WebUI: $text" ;; esac; done < "$W/rows"
     [ -s "$W/rows" ] || bad "WebUI: webui_exec.js ended before its named rows"
 else skp "WebUI shell command check (node missing)"; fi
 
@@ -1406,6 +1406,177 @@ reset_state; echo some-boot > "$D/.booting"; touch "$D/dump_rules"
 NM_STUB_NO_DRIVER=1 run_script boot-completed.sh; rc=$?
 if [ "$rc" -eq 0 ] && [ ! -e "$D/.booting" ] && ! grep -q '^rule' "$L" && grep -q '^log .*rules dump aborted' "$L"; then ok "boot-completed.sh: rules dump without a driver is skipped"
 else bad "boot-completed.sh dump without driver (rc=$rc)"; cat "$W/script.out" "$L"; fi
+
+# --- an install that loads the driver (customize.sh) and the saved exclusions. A boot in Safe Mode, or one on which the driver did
+# not load, leaves no driver, so service.sh has nobody to give them to; the zip installed again loads one and ends Safe Mode, and a
+# module can be loaded from then on without a reboot. $LI/adb stands for /data/adb, with the installed module in modules/nomount and
+# the files of the zip in modules_update/nomount; the real scripts, sourced as the installer does it, the real nm and the fake driver,
+# which answers from the moment on in which ksud or lkmloader has loaded it, and is empty then.
+SCC=$(command -v cc || command -v gcc || command -v clang || true)
+LI="$W/li"; LA="$LI/adb"; LM="$LA/modules"; LN="$LA/modules_update/nomount"; LD="$LA/nomount"; mkdir -p "$LI/bin" "$LI/scripts"
+if [ -n "$SCC" ] && [ -d /etc ] && "$SCC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main "-DNM_MODULES_DIR=\"$LM\"" -DNM_DEFAULT_TARGETS='"etc"' -c "$R/userspace/src/nm.c" -o "$LI/nm.o" 2> "$LI/cc.out" &&
+   "$SCC" -std=gnu11 -w "$R/tests/nm_fake_driver.c" "$LI/nm.o" -o "$LI/nm-real" 2>> "$LI/cc.out"; then
+    lto=; have timeout && lto="timeout 30"
+    # what the driver has: "<uids> / <isolated switch>"
+    li_nm() { NM_FAKE_STATE="$LI/state" "$LI/nm-real" "$@"; }
+    li_has() { echo "$(li_nm uid list | tr -dc '0-9,' | tr ',' '\n' | sort -n | tr '\n' ' ')/ $(li_nm uid block_isolated)"; }
+    # nm: LI_REFUSE is a word of the command lines that fail, LI_SILENT=1 a new nm that the driver does not understand, LI_STOP the
+    # number of the call at which the phone goes off. full: was Safe Mode on when the driver had all of $LI/want for the first time?
+    cat > "$LI/nm-wrap" <<'EOF2'
+#!/bin/sh
+LI=@LI@; PATH=@PATH@
+echo "$*" >> "$LI/calls"
+[ "$(grep -c '' "$LI/calls")" != "${LI_STOP:-0}" ] || { kill -9 "$(cat "$LI/pid")"; exit 1; }
+[ -e "$LI/loaded" ] || export NM_FAKE_ABSENT=1
+[ -z "${LI_SILENT:-}" ] || ! grep -q '^# of the zip$' "$0" || export NM_FAKE_ABSENT=1
+case " $* " in *" ${LI_REFUSE:-none} "*) echo 'nm: the driver refused the request: errno 12' >&2; exit 1 ;; esac
+export NM_FAKE_STATE="$LI/state"
+"$LI/nm-real" "$@"; rc=$?
+if [ "$1" = uid ] && [ $# -gt 2 ] && [ ! -e "$LI/full" ]; then
+    has="$("$LI/nm-real" uid list 2> /dev/null | tr -dc '0-9,' | tr ',' '\n' | sort -n | tr '\n' ' ')/ $("$LI/nm-real" uid block_isolated 2> /dev/null)"
+    [ "$has" != "$(cat "$LI/want")" ] || { [ -e "$LI/adb/nomount/disable" ] && echo on || echo off; } > "$LI/full"
+fi
+exit "$rc"
+EOF2
+    # ksud insmod <ko> and lkmloader <ko>: a driver whose path has LI_KO in it loads, unless one runs
+    cat > "$LI/loader" <<'EOF2'
+#!/bin/sh
+LI=@LI@; PATH=@PATH@
+case ${0##*/}:$1 in
+    ksud:-h) echo '  insmod  Load a kernel module'; exit 0 ;;
+    ksud:insmod) ko=$2 ;;
+    ksud:*) exit 1 ;;
+    *) ko=$1 ;;
+esac
+case $ko in *"${LI_KO:-none}"*) ;; *) echo 'insmod: Invalid module format'; exit 1 ;; esac
+[ ! -e "$LI/loaded" ] || { echo 'insmod: File exists'; exit 1; }
+rm -f "$LI/state"/*; echo 'nomount 65536 0 - Live 0x0' > "$LI/proc"; : > "$LI/loaded"
+EOF2
+    for f in nm-wrap loader; do sed -e "s|@LI@|$LI|" -e "s|@PATH@|${PATH#"$S:"}|" "$LI/$f" > "$LI/$f.new"; mv "$LI/$f.new" "$LI/$f"; chmod +x "$LI/$f"; done
+    printf '#!/bin/sh\n[ "$1" = -r ] && echo 6.6.50-android15-8-g0000000\n' > "$LI/bin/uname"; printf '#!/bin/sh\nexit 0\n' > "$LI/bin/sync"; chmod +x "$LI/bin/uname" "$LI/bin/sync"
+    cp "$R/module/module.prop" "$LI/scripts/"
+    for f in "$R"/module/*.sh; do
+        sed -e "s|/data/adb|$LA|g" -e "s|/data/system/|$LI/system/|g" -e "s|/proc/modules|$LI/proc|g" -e "s|>>* */dev/kmsg|>> $LI/kmsg|g" -e 's|/system/bin/toybox|false|g' "$f" > "$LI/scripts/${f##*/}"
+    done
+    # a phone with the module installed, no driver, the module fonts, and the zip's files in place. In the standalone mode of BusyBox
+    # uname is the one of this PC, so the zip has a driver for its kernel too
+    li_new() {
+        rm -rf "${LI:?}/adb" "${LI:?}/state" "${LI:?}/system"; rm -f "$LI/loaded" "$LI/full"
+        mkdir -p "$LM/fonts/etc" "$LD" "$LI/state" "$LI/system" "$LA/modules_update"
+        for f in calls proc kmsg out; do : > "$LI/$f"; done
+        echo id=fonts > "$LM/fonts/module.prop"; echo x > "$LM/fonts/etc/nm-font"
+        cp -R "$LI/scripts" "$LM/nomount"; mkdir "$LM/nomount/bin" "$LM/nomount/lkm"; cp "$LI/nm-wrap" "$LM/nomount/bin/nm"; cp "$LI/loader" "$LM/nomount/lkm/lkmloader"; echo OLD > "$LM/nomount/lkm/nomount.ko"
+        cp -R "$LI/scripts" "$LN"; mkdir "$LN/bin" "$LN/lkm"; { cat "$LI/nm-wrap"; echo '# of the zip'; } > "$LN/bin/nm-arm64"; chmod +x "$LN/bin/nm-arm64"; cp "$LI/loader" "$LN/bin/lkmloader-arm64"
+        for f in "nomount-android15-6.6" "nomount-$(uname -r | cut -d. -f1,2)"; do echo NEW > "$LN/lkm/$f.ko"; done
+        printf '%s' "$li_apps" > "$LD/.exclusion_list.json"; : > "$LD/.block_isolated_uids"; cp "$LI/loader" "$LI/bin/ksud"
+        unset LI_KO LI_REFUSE LI_SILENT LI_STOP
+    }
+    li_env() { (unset NOMOUNT_DATA NOMOUNT_MODULES_DIR NOMOUNT_PROC_MODULES NOMOUNT_OLD_MODPATH NOMOUNT_ROOT_BIN_DIR PACKAGES_LIST KSU APATCH; export PATH="$LI/bin:$PATH"; "$@"); }
+    li_boot() { for f in post-fs-data metamount service boot-completed; do li_env $lto sh "$LM/nomount/$f.sh"; done >> "$LI/out" 2>&1; }
+    # li_install [VAR=value]: the installer goes on behind customize.sh, which it has read with "." ($want: what the driver is to have)
+    li_install() {
+        : > "$LI/calls"; echo "$want" > "$LI/want"
+        # shellcheck disable=SC2086
+        li_env env "${1:-KSU=true}" MODPATH="$LN" ARCH=arm64 BOOTMODE=true $lto $li_sh -c 'ui_print() { echo "$*"; }; set_perm() { chmod "$4" "$1"; }; abort() { echo "ABORT: $*"; exit 1; }
+            echo $$ > "$2"; . "$1"; echo "the installer goes on"' sh "$LN/customize.sh" "$LI/pid" >> "$LI/out" 2>&1
+    }
+    li_say() { li_bad="$li_bad [$at: $*]"; }
+    li_want() { got=$(li_has); [ "$got" = "$want" ] || li_say "the driver has '$got', wanted '$want'"; }
+    # li_done <driver file for the next boot> [manager]: what every install leaves that is not refused
+    li_done() {
+        grep -qxF -- '- Installation complete.' "$LI/out" && grep -qx 'the installer goes on' "$LI/out" && ! grep -q '^ABORT' "$LI/out" || li_say "the install does not end as ever: $(tail -n 3 "$LI/out" | tr '\n' ' ')"
+        [ ! -e "$LD/disable" ] && [ ! -e "$LD/.booting" ] || li_say "Safe Mode or the boot mark is left: $(ls -A "$LD" | tr '\n' ' ')"
+        [ "$(readlink "$LA/${2:-ksu}/bin/nm" 2> /dev/null)" = "$LM/nomount/bin/nm" ] && [ -x "$LN/bin/nm" ] || li_say "nm is not linked"
+        [ "$(cat "$LN/lkm/nomount.ko" 2> /dev/null)" = "$1" ] || li_say "the driver file for the next boot is '$(cat "$LN/lkm/nomount.ko" 2>&1)', wanted '$1'"
+    }
+    li_before() { [ "$(cat "$LI/full" 2> /dev/null)" = on ] || li_say "the driver did not have all of it when Safe Mode ended"; }
+    # the Load button of the page after the install, with the nm of the installed module
+    li_button() { li_env "$LM/nomount/bin/nm" module load "$LM/fonts" > /dev/null 2>&1; grep -q nm-font "$LI/state/rules" || li_say "the module is not loaded"; li_want; }
+    li_list() { printf "$1" > "$LD/.exclusion_list.json"; } # the text is a format, as in xl_list
+    li_end() { if [ -z "$li_bad" ]; then ok "$1$li_in"; else bad "$1$li_in:$(printf %s "$li_bad" | cut -c 1-1800)"; fi; li_bad=; }
+    li_bad=''; li_bank='{"uid":"10123","label":"Bank ] B","pkg":"p.bank"}'; li_apps="[$li_bank]"
+    li_zip=modules_update/nomount/lkm/nomount- li_old=modules_update/nomount/lkm/nomount.ko li_moved='p.bank 10301 0 /data/user/0/p.bank default 3003 0 1 1 @null'
+    for li_sh in sh "env ASH_STANDALONE=1 busybox ash" mksh; do
+        case $li_sh in *busybox*) li_t=busybox li_in=' (BusyBox)' ;; mksh) li_t=mksh li_in=' (mksh)' ;; *) li_t=sh li_in= ;; esac
+        have "$li_t" || { skp "an install that loads the driver, in $li_t ($li_t missing)"; continue; }
+
+        # - a boot in Safe Mode, then the install
+        li_safe() { at=$1; li_new; : > "$LD/disable"; }
+        li_safe 'an app and the isolated apps'; li_boot; [ ! -e "$LI/loaded" ] && [ -e "$LD/disable" ] || li_say "no boot in Safe Mode"
+        export LI_KO=$li_zip; want='10123 / 1'; li_install; li_done NEW; li_want; li_before; li_button
+        li_safe 'an app alone'; rm "$LD/.block_isolated_uids"; li_boot; export LI_KO=$li_zip; want='10123 / 0'; li_install; li_done NEW; li_want; li_before; li_button
+        li_safe 'the isolated apps alone'; rm "$LD/.exclusion_list.json"; li_boot; export LI_KO=$li_zip; want='/ 1'; li_install; li_done NEW; li_want; li_before; li_button
+        li_safe 'apps of two users'; li_list "[$li_bank,{\"uid\":\"1010456\",\"label\":\"B\",\"pkg\":\"p.b\"}]"; li_boot
+        export LI_KO=$li_zip; want='10123 1010456 / 1'; li_install; li_done NEW; li_want; li_before; li_button
+        li_safe 'APatch, loaded by lkmloader'; rm "$LI/bin/ksud"; li_boot; export LI_KO=$li_zip; want='10123 / 1'; li_install APATCH=true; li_done NEW ap; li_want; li_before; li_button
+        li_end "install after a boot in Safe Mode: the driver that it loads has the saved exclusions and the isolated switch before Safe Mode ends"
+
+        # - a boot on which the driver did not load
+        at='no driver at boot'; li_new; li_boot; [ ! -e "$LI/loaded" ] && [ ! -e "$LD/disable" ] && grep -q 'LKM load failed' "$LI/kmsg" || li_say "no boot without a driver"
+        export LI_KO=$li_zip; want='10123 / 1'; li_install; li_done NEW; li_want; li_button
+        li_end "install after a boot without a driver: the one that it loads has the saved exclusions and the isolated switch"
+
+        # - the saved list as service.sh takes it at boot
+        li_safe 'the app was installed again'; echo "$li_moved" > "$LI/system/packages.list"; li_boot; export LI_KO=$li_zip; want='10301 / 1'; li_install; li_done NEW; li_want
+        li_end "install that loads the driver: an excluded app that was installed again is excluded under the uid it has now"
+        li_safe 'an entry that is no uid'; li_list "[$li_bank,{\"uid\":\"4294967296\"},{\"uid\":\"10456\"}]"; li_boot; export LI_KO=$li_zip; want='10123 10456 / 1'; li_install; li_done NEW; li_want
+        li_safe 'a list that is cut off'; li_list "[$li_bank,{\"uid\":\"104"; li_boot; export LI_KO=$li_zip; want='10123 / 1'; li_install; li_done NEW; li_want
+        li_safe 'an empty list file, the isolated apps'; li_list ''; li_boot; export LI_KO=$li_zip; want='/ 1'; li_install; li_done NEW; li_want
+        li_end "install that loads the driver: what is right in a damaged list, and the isolated switch beside it, reach the driver"
+
+        # - the driver of the zip does not load, the one of the installed module does: this install has loaded it too
+        li_safe 'the driver of the installed module'; li_boot; export LI_KO=$li_old; want='10123 / 1'; li_install; li_done OLD; li_want; li_before
+        li_end "install that loads the driver of the installed module again: it has the saved exclusions and the isolated switch before Safe Mode ends"
+
+        # - what stays as it is. A driver that runs keeps what it has, here another app than the saved one
+        want='10999 / 0'
+        li_runs() { at=$1; li_new; : > "$LI/loaded"; li_nm uid add 10999; : > "$LD/disable"; echo other-boot > "$LD/.booting"; }
+        li_lkm() { li_runs "$1"; echo 'nomount 65536 0 - Live 0x0' > "$LI/proc"; }
+        li_lkm 'the new one is staged'; export LI_KO=$li_zip; li_install; li_done NEW; li_want; grep -q 'Update staged' "$LI/out" || li_say "not staged"
+        li_lkm 'the new one is refused'; li_install; li_done OLD; li_want
+        li_lkm 'none in the zip'; rm -f "$LN"/lkm/nomount-*.ko; li_install; li_done OLD; li_want
+        li_runs 'built in'; li_install; [ ! -e "$LN/lkm" ] && grep -q 'built into the kernel' "$LI/out" || li_say "not taken for built in"; mkdir -p "$LN/lkm"; echo none > "$LN/lkm/nomount.ko"; li_done none; li_want
+        li_lkm 'only the old nm talks to it'; export LI_SILENT=1; li_install; li_done OLD; li_want; ! grep -q '^# of the zip$' "$LN/bin/nm" && [ -x "$LN/bin/nmlock" ] || li_say "the old nm is not back"
+        li_lkm 'too old, the new one is staged'; export LI_KO=$li_zip NM_FAKE_VERSION=21; li_install; unset NM_FAKE_VERSION; li_done NEW; li_want; grep -q 'this module requires v22' "$LI/out" || li_say "no warning"
+        li_end "install while a driver runs, loaded or built in: it ends as ever and the driver keeps what it has"
+
+        li_safe 'no driver loads'; li_boot; cp "$LD/.exclusion_list.json" "$LI/list"; want='/ 0'; li_install
+        grep -qxF 'ABORT: ! Kernel module not detected' "$LI/out" && ! grep -q 'the installer goes on' "$LI/out" || li_say "no refusal"
+        [ -e "$LD/disable" ] && [ -e "$LD/.block_isolated_uids" ] && cmp -s "$LD/.exclusion_list.json" "$LI/list" || li_say "the files have changed: $(ls -A "$LD" | tr '\n' ' ')"
+        li_end "install without a driver that loads: refused, Safe Mode and the saved exclusions stay"
+
+        at='first install'; li_new; rm -rf "${LI:?}/adb/nomount" "${LI:?}/adb/modules/nomount"; export LI_KO=$li_zip; li_install; li_done NEW; li_want; [ -z "$(ls -A "$LD")" ] || li_say "new files: $(ls -A "$LD" | tr '\n' ' ')"
+        for l in '[]' '[]\n'; do
+            li_safe "list $l"; rm "$LD/.block_isolated_uids"; li_list "$l"; export LI_KO=$li_zip; li_install; li_done NEW; li_want; [ "$(ls -A "$LD")" = .exclusion_list.json ] || li_say "other files: $(ls -A "$LD" | tr '\n' ' ')"
+        done
+        li_end "first install, or one with nothing excluded: the driver is loaded, excludes nobody and no file is made"
+        for l in '' '\0\0\0\0' '[{"uid":"101' 'nothing'; do
+            li_safe "list '$l'"; rm "$LD/.block_isolated_uids"; li_list "$l"; cp "$LD/.exclusion_list.json" "$LI/list"; export LI_KO=$li_zip; li_install; li_done NEW; li_want
+            cmp -s "$LD/.exclusion_list.json" "$LI/list" || li_say "the list has changed"
+        done
+        li_end "install that loads the driver with a damaged list: it ends as ever and the list stays as it is"
+
+        # - what goes wrong with the exclusions does not end the install
+        want='10123 / 1'
+        for l in uid 10123 block_isolated; do li_safe "the driver refuses $l"; export LI_KO=$li_zip LI_REFUSE=$l; li_install; li_done NEW; done
+        li_safe 'no service.sh in the zip'; rm "$LN/service.sh"; export LI_KO=$li_zip; li_install; li_done NEW
+        li_safe 'a list that is a folder'; rm "$LD/.exclusion_list.json"; mkdir "$LD/.exclusion_list.json"; export LI_KO=$li_zip; li_install; li_done NEW
+        li_safe 'a list of apps that cannot be read'; mkdir "$LI/system/packages.list"; export LI_KO=$li_zip; li_install; li_done NEW
+        li_safe 'the old driver is back, only the old nm talks to it'; export LI_KO=$li_old LI_SILENT=1; li_install; li_done OLD; [ -x "$LN/bin/nmlock" ] || li_say "no bin/nmlock"
+        li_end "install that loads the driver: an exclusion or a switch that cannot be given to it does not end the install"
+
+        # - the phone goes off at one of the calls of nm: the next boot gives the driver all of it, whatever the install had done
+        want='10301 / 1'; n=1; while [ "$n" -le 8 ]; do
+            li_safe "off at call $n of nm"; echo "$li_moved" > "$LI/system/packages.list"; export LI_KO=$li_zip LI_STOP=$n; li_install 2> /dev/null
+            [ "$n" -gt 1 ] || ! grep -q 'the installer goes on' "$LI/out" || li_say "nothing was cut off"
+            unset LI_STOP; rm -f "$LD/disable" "$LI/state"/*; : > "$LI/loaded"; li_boot; li_want; n=$((n + 1))
+        done
+        li_end "install that loads the driver is cut off: the saved exclusions are whole, the next boot gives them to the driver"
+    done
+    unset li_sh LI_KO LI_REFUSE LI_SILENT LI_STOP
+else
+    if [ -n "$SCC" ] && [ -d /etc ]; then bad "nm.c with the fake driver of the install does not build"; cat "$LI/cc.out"; else skp "an install that loads the driver (no C compiler or no /etc)"; fi
+fi
 
 # --- the bootloop guard over several boots: what a panic or a power cut leaves on the disk, and a full disk. $G/ram is
 # /data/adb as the scripts see it, $G/disk what a crash leaves of it: only a sync brings one to the other (f2fs and ext4 do
@@ -4395,6 +4566,19 @@ if [ -n "$CC" ] && CC=$CC sh "$R/tests/driver/cc.sh" "$R/tests/driver_model.c" "
     check "driver stat: the immutable attribute on erofs only" "$W/driver-model" immutable
 elif [ -n "$CC" ]; then bad "driver model build"; cat "$W/cc.out"
 else skp "driver model (no C compiler)"; fi
+
+# --- the lists of the real nm from the real driver (tests/nm_lists.c, in the model of tests/driver): what the first rule of the
+# driver's list does to nm rule list, nm module list and nm module unload
+NL="$W/nm-lists"; mkdir -p "$NL"; NL=$(cd "$NL" && pwd -P); nlto=; have timeout && nlto="timeout 60"
+if [ -z "$CC" ] || [ ! -d /etc ] || [ ! -d /usr ]; then skp "nm and the real driver (no C compiler, /etc or /usr)"
+elif "$CC" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main "-DNM_MODULES_DIR=\"$NL/phone/modules\"" -DNM_DEFAULT_TARGETS='"usr etc"' -c "$R/userspace/src/nm.c" -o "$NL/nm.o" > "$W/cc.out" 2>&1 &&
+    CC=$CC sh "$R/tests/driver/cc.sh" "$R/tests/nm_lists.c" "$NL/program" "$NL/nm.o" >> "$W/cc.out" 2>&1 && "$NL/program" > "$NL/cases" && [ -s "$NL/cases" ]; then
+    while read -r c text; do
+        rm -rf "${NL:?}/phone"; mkdir "$NL/phone"
+        # shellcheck disable=SC2086
+        check "nm and the real driver: $text" env NM_TOP="$NL/phone" $nlto "$NL/program" "$c" < /dev/null
+    done < "$NL/cases"
+else bad "nm and the real driver: build"; sed 's/^/     /' "$W/cc.out"; fi
 
 # --- the whole driver in a model of the kernel's file system layer (tests/driver/README.md): each tests/driver/*.c is a
 # program that prints its cases (<name> <text>) and runs the one it is given; a new file needs no change here

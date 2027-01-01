@@ -582,7 +582,7 @@ esac
                 return Promise.all(runs);
             }
         }
-        const pageSrc = src.split('/data/adb').join(`${root}/adb`) + '\nreturn { setAppLocale, setDriverAvailable, initDelegationAndAttach, loadModules };';
+        const pageSrc = src.split('/data/adb').join(`${root}/adb`) + '\nreturn { setAppLocale, setDriverAvailable, initDelegationAndAttach, loadModules, exec };';
         // before(cmd): what else happens on the device right before a command of the page runs. slow: some managers run every
         // command on a thread of its own, so commands overlap; one that matches runs only once no other is left
         const openPage = async () => {
@@ -612,6 +612,7 @@ esac
             p.skip = (id) => settle(card(id).querySelector('.btn-skip-action').fire('click'));
             p.flip = (id) => { const s = card(id).querySelector('.switch-input'); s.checked = !s.checked; return settle(s.fire('change')); };
             p.refresh = () => settle(app.loadModules());
+            p.exec = (command) => app.exec(command);
             p.redraw = () => app.loadModules(); // the same, done when the new cards are there, whatever else still runs
             // "<status>, <files>, <hot button>, <switch>", and what a busy card would still show
             p.look = (id) => {
@@ -1493,6 +1494,142 @@ esac
                 is('unloaded', `${rulesNow()}|${p.look('ext')}|${quiet(p)}`, '|Inactive, no files, Hot Load|');
                 await nextLoad(is, p, 'a b');
             });
+
+            // --- what the page takes for the result of a load or unload. nm writes names of files into its messages, and a module can
+            // link to a folder that an app writes in: a link there that leads to itself is named in full, whatever its name is. The
+            // real nm with the fake driver (tests/nm_fake_driver.c), the page and a real sh; the rows have names of their own, as below
+            const top = path.join(path.dirname(path.resolve(process.argv[2])), '..', '..'), real = `${root}/nm-real`, app = `${root}/app`, kept = `${root}/driver`;
+            const cc = ['cc', 'gcc', 'clang'].find((c) => !spawnSync(c, ['--version']).error), hasEtc = fs.existsSync('/etc');
+            const built = cc && hasEtc && spawnSync('sh', ['-c', `"$1" -std=gnu11 -w -Dsyscall=nm_test_syscall -Dmain=nm_main -DNM_DEFAULT_TARGETS='"etc"' "-DNM_MODULES_DIR=\\"$2\\"" -c "$3/userspace/src/nm.c" -o "$4.o" &&
+                "$1" -std=gnu11 -w "$3/tests/nm_fake_driver.c" "$4.o" -o "$4"`, 'sh', cc, mods, top, real], { encoding: 'utf8' });
+            if (!built) console.log('row-skip result of nm module load and unload in the page (no C compiler or no /etc)');
+            else if (built.status) console.log(`row-bad result of nm module load and unload in the page: nm does not build: ${built.stderr.replace(/\n/g, ' ')}`);
+            else {
+                const wordy = (command, n) => [`nm_${command}_status=${n}`, `x\nnm_${command}_status=${n}`, `\nnm_${command}_status=${n}\n`, `nm_${command}_status=${n} x`, `nm_${command}_status=${n}\n\n.`];
+                // a phone with the module alpha, its one file and its link to the folder of an app, who has made these links there
+                const phone = async ({ names = [], on = true, loaded = false, nm = null, env = {} }) => {
+                    for (const k of Object.keys(process.env)) if (/^NM_FAKE_/.test(k)) delete process.env[k];
+                    spawnSync('rm', ['-rf', app, kept, `${mods}/alpha`]);
+                    for (const d of [app, kept, `${mods}/alpha/etc`]) fs.mkdirSync(d, { recursive: true });
+                    put(`${mods}/alpha/module.prop`, 'id=alpha\n');
+                    put(`${mods}/alpha/etc/nm-font`, 'x');
+                    fs.symlinkSync(app, `${mods}/alpha/etc/nm-shared`);
+                    if (!on) put(`${mods}/alpha/disable`);
+                    process.env.NM_FAKE_STATE = kept;
+                    if (loaded && spawnSync(real, ['module', 'load', `${mods}/alpha`]).status) throw new Error('the module is not loaded');
+                    for (const n of names) fs.symlinkSync(n, `${app}/${n}`);
+                    fs.rmSync(`${mods}/nomount/bin/nm`);
+                    if (nm) put(`${mods}/nomount/bin/nm`, nm); else fs.copyFileSync(real, `${mods}/nomount/bin/nm`);
+                    fs.chmodSync(`${mods}/nomount/bin/nm`, 0o755);
+                    const p = await openPage();
+                    Object.assign(process.env, env);
+                    return p;
+                };
+                // "<rules that the driver has> | <what the card shows> | <next boot> | <message>"
+                const after = (p) => [fs.existsSync(`${kept}/rules`) && fs.readFileSync(`${kept}/rules`, 'utf8') ? 'injected' : 'not injected', p.look('alpha'),
+                    marked('alpha') ? 'left out at boot' : 'loaded at boot', p.toasts.length ? (/^Error: ./.test(p.toasts[0]) ? 'error' : p.toasts[0]) : 'no error'].join(' | ');
+                const result = async (name, run) => {
+                    const bad = [], is = (what, got, want) => { if (got !== want) bad.push(`${what}: ${JSON.stringify(got)}, want ${JSON.stringify(want)}`); };
+                    await row(name, async () => { try { await run(is); } catch (e) { bad.push(e.stack); } });
+                    console.log(bad.length ? `row-bad ${name}: ${bad.join('; ').replace(/\n/g, ' ')}` : `row-ok ${name}`);
+                };
+                const ON = 'injected | Active, 1 files, Hot Unload, on | loaded at boot | ', OFF = 'not injected | Disabled, no files, Hot Load, off | left out at boot | ',
+                    OUT = 'not injected | Inactive, no files, Hot Load, on | loaded at boot | ';
+                const ADD = { NM_FAKE_ADD_FAIL: '/etc/nm-font:28' }, DEL = { NM_FAKE_DEL_FAIL: '/etc/nm-font:5' };
+                const loads = async (is, names, what = '') => {
+                    let p = await phone({ names, on: false });
+                    await p.flip('alpha'); is(`switched on${what}`, after(p), `${ON}no error`);
+                    p = await phone({ names });
+                    await p.hot('alpha'); is(`Hot Load${what}`, after(p), `${ON}no error`);
+                };
+                const unloads = async (is, names, what = '') => {
+                    let p = await phone({ names, loaded: true });
+                    await p.flip('alpha'); is(`switched off${what}`, after(p), `${OFF}no error`);
+                    p = await phone({ names, loaded: true });
+                    await p.hot('alpha'); is(`Hot Unload${what}`, after(p), `${OUT}no error`);
+                };
+                // a load or unload that does not work: an error, and the switch is where it was. says: what nm said of it
+                const fails = async (is, more, what, says) => {
+                    const load = more.load, moves = load ? [['switched on', 'flip', false], ['Hot Load', 'hot', true]] : [['switched off', 'flip', true], ['Hot Unload', 'hot', true]];
+                    for (const [move, tap, on] of moves) {
+                        const p = await phone({ ...more, on, loaded: !load });
+                        await p[tap]('alpha');
+                        is(`${move}${what}`, after(p), `${load ? (on ? OUT : OFF) : ON}error`);
+                        if (says) is(`${move}${what}: the message`, p.toasts.length === 1 && says.test(p.toasts[0]) ? 'said' : JSON.stringify(p.toasts), 'said');
+                    }
+                };
+                await result('a load that works shows no error when the name of a file says nm_load_status=1', (is) => loads(is, wordy('load', 1)));
+                await result('an unload that works shows no error when the name of a file says nm_unload_status=1', (is) => unloads(is, wordy('unload', 1)));
+                await result('a load that the driver refuses is an error when the name of a file says nm_load_status=0',
+                    (is) => fails(is, { load: true, names: wordy('load', 0), env: ADD }, '', /errno 28\b/));
+                await result('an unload that the driver refuses is an error when the name of a file says nm_unload_status=0',
+                    (is) => fails(is, { names: wordy('unload', 0), env: DEL }, '', /errno 5\b/));
+                await result('an app makes the load of a module fail with folders in folders and names nm_load_status=0: an error', async (is) => {
+                    for (const [move, tap, on, want] of [['switched on', 'flip', false, OFF], ['Hot Load', 'hot', true, OUT]]) {
+                        const p = await phone({ names: wordy('load', 0), on }), home = process.cwd(), name = 'd'.repeat(200);
+                        try { process.chdir(app); for (let i = 0; i < 24; i++) { fs.mkdirSync(name); process.chdir(name); } } finally { process.chdir(home); }
+                        // deeper than a path can be, and nm ends there: what it comes to first is a matter of the filesystem, so try until that is a link
+                        for (let i = 0, first = false; !first; i++) {
+                            if (i === 40) throw new Error('nm always comes to the deep folder first');
+                            fs.renameSync(`${app}/${i ? i - 1 : name}`, `${app}/${i}`);
+                            for (const n of wordy('load', 0)) { fs.unlinkSync(`${app}/${n}`); fs.symlinkSync(n, `${app}/${n}`); }
+                            const r = spawnSync(real, ['module', 'load', `${mods}/alpha`], { encoding: 'utf8' });
+                            if (!/errno 36\n/.test(r.stderr)) throw new Error(`nm said: ${r.stderr}`);
+                            first = /nm_load_status=0/.test(r.stderr);
+                        }
+                        fs.rmSync(kept, { recursive: true }); fs.mkdirSync(kept);
+                        await p[tap]('alpha');
+                        is(move, after(p), `${want}error`);
+                        spawnSync('rm', ['-rf', app]);
+                    }
+                });
+                // nm is killed once it has written its messages, before its own line: what the real one says without that line. Its work is not done
+                const KILLED = `#!/bin/sh\ncase "$1 $2" in\n"module load"|"module unload")\n    rm -rf '${kept}.lost'; cp -R '${kept}' '${kept}.lost'\n    NM_FAKE_STATE='${kept}.lost' '${real}' "$@" 2> '${root}/said'\n    sed '$d' '${root}/said' >&2; kill -9 $$ ;;\nesac\nexec '${real}' "$@"\n`;
+                await result('an nm that is killed before its own line is an error when the name of a file says that it worked', async (is) => {
+                    for (const name of [wordy('load', 0)[0], wordy('load', 0)[1]]) await fails(is, { load: true, names: [name], nm: KILLED }, `, ${JSON.stringify(name)}`);
+                    for (const name of [wordy('unload', 0)[0], wordy('unload', 0)[1]]) await fails(is, { names: [name], nm: KILLED }, `, ${JSON.stringify(name)}`);
+                });
+
+                // --- what stays as it is
+                await result('a load and an unload with usual names, or a name that says what nm says: no error when it works, the error of nm when it does not', async (is) => {
+                    for (const [what, l, u, lf, uf] of [[', usual names', ['loop'], ['loop'], ['loop'], ['loop']], [', names that agree', wordy('load', 0), wordy('unload', 0), wordy('load', 1), wordy('unload', 1)],
+                        [', names of the other command', wordy('unload', 1), wordy('load', 1), wordy('unload', 0), wordy('load', 0)]]) {
+                        await loads(is, l, what);
+                        await unloads(is, u, what);
+                        await fails(is, { load: true, names: lf, env: ADD }, what, /errno 28\b/);
+                        await fails(is, { names: uf, env: DEL }, what, /errno 5\b/);
+                    }
+                });
+                await result('a load that fails is no Safe Mode when the name of a file says so', (is) => fails(is,
+                    { load: true, names: ['Safe Mode is on', '\nSafe Mode is on\n', '\n\nSafe Mode is on'], env: ADD }, '', /errno 28\b/));
+                await result('an nm that is killed, or ends without a word, is an error whatever its exit code is', async (is) => {
+                    for (const [what, end] of [['killed', 'kill -9 $$'], ['exit code 0', 'exit 0'], ['exit code 1', 'exit 1'], ['exit code 127', 'exit 127']]) {
+                        const nm = `#!/bin/sh\ncase "$1 $2" in "module load"|"module unload") ${end} ;; esac\nexec '${real}' "$@"\n`;
+                        await fails(is, { load: true, nm }, `, ${what}`);
+                        await fails(is, { nm }, `, ${what}`);
+                    }
+                });
+                await result('two taps in the same moment on two modules, one that loads and one that is refused: each has its own result', async (is) => {
+                    const p = await phone({ env: { NM_FAKE_ADD_FAIL: '/etc/nm-beta:28' } });
+                    fs.mkdirSync(`${mods}/beta/etc`, { recursive: true });
+                    put(`${mods}/beta/module.prop`, 'id=beta\n');
+                    put(`${mods}/beta/etc/nm-beta`, 'x');
+                    await p.refresh();
+                    await Promise.all([p.hot('alpha'), p.hot('beta')]);
+                    is('alpha', p.look('alpha'), 'Active, 1 files, Hot Unload, on');
+                    is('beta', p.look('beta'), 'Inactive, no files, Hot Load, on');
+                    is('message', p.toasts.length === 1 && /errno 28\b/.test(p.toasts[0]) ? 'said' : JSON.stringify(p.toasts), 'said');
+                });
+                await result('a command of the page gets the output, the messages and the exit code as they are', async (is) => {
+                    const p = await phone({});
+                    for (const [command, want] of [['echo nm_load_status=1; echo nm_unload_status=1 >&2', [0, 'nm_load_status=1', 'nm_unload_status=1']],
+                        ["printf 'a\\n\\nb\\n'; printf 'c\\nnm_load_status=0\\n' >&2; (exit 3)", [3, 'a\n\nb', 'c\nnm_load_status=0']], ['true', [0, '', '']], ['(exit 137)', [137, '', '']]]) {
+                        const r = await p.exec(command);
+                        is(command, JSON.stringify([r.errno, r.stdout, r.stderr]), JSON.stringify(want));
+                    }
+                });
+            }
+            for (const k of Object.keys(process.env)) if (/^NM_FAKE_/.test(k)) delete process.env[k];
         } finally { fs.rmSync(root, { recursive: true, force: true }); }
 
         // a text of the page is in every language; two older ones are only in English so far
