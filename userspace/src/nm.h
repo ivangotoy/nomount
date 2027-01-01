@@ -1381,7 +1381,7 @@ static int nm_load_one_module(struct nm_payload *payload, const char *mod_path, 
             set = ctx.set;
         }
     } else if (!rc) rc = -ENOTDIR;
-    /* an unload has looked for the rules of what it left out: none is left */
+    /* an unload has looked for the rules of what it left out, and an app must not decide its status */
     if (!rc && is_load) rc = ctx.left;
 out:
     while (ctx.listed) {

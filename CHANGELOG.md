@@ -211,4 +211,10 @@ Notes:
 
 ### Fork fixes after v2.4.1-1335
 - kernel/: from upstream after v2.4.1: a file or subfolder that only a folder rule (`nm rule add <folder> <real folder>`) shows is checked without a lookup in the real folder when that is on ext4 or f2fs with the case folding feature (as on `/data` of many devices), so the kernel's fast path walk no longer stops there. `nm module load` makes no such rules. A folder that folds case itself is looked up as before. The rest of that upstream change belongs to the lookup of ACLs, which this fork does not take.
+- nm: a folder outside of a module that the module links to, and that an app can write (shared storage, its own data), can no longer keep `nm module load` running without an end, at boot too, or stop it before the module's own files are injected. What cannot be followed there is left out and named, and the load ends with status 1.
+- nm: an unload takes every rule of the module, also for files that its walk leaves out but the module still reaches, and its status no longer depends on what lies in such a folder; before, an app could make the WebUI turn a module back on that you had switched off.
+- nm: `nm rule list`, `nm module list` and `nm module unload` no longer fail for every module (`errno 36`) when the first rule of the driver has very long paths.
+- webui/: the result of a load or unload is the last line and the exit code of `nm`. Before, a file named `nm_load_status=0` in a linked folder could make a failed load look good.
+- module/: a driver that the installer loads, after a boot in Safe Mode or one on which no driver loaded, gets the saved exclusions and the "Block Isolated UIDs" switch at once. Before, a module loaded from the WebUI without a reboot was seen by the excluded apps.
+- kernel/: on shared storage (FUSE) an app can no longer remove a rule that other apps have too by deleting the file; root still can, and so can the app of a rule for one UID.
 - CI: the release job ends the processes that the build left running; its `kill` was refused and the error hidden. A `kill` that fails stops the release now.
