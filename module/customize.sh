@@ -343,6 +343,8 @@ fi
 
 NOMOUNT_DATA="${NOMOUNT_DATA:-/data/adb/nomount}"
 mkdir -p "$NOMOUNT_DATA"
+# service.sh had no driver at boot: this one gets the saved exclusions before Safe Mode ends
+[ "$LOADED_FRESH" = false ] || sh "$MODPATH/service.sh"
 rm -f "$NOMOUNT_DATA/.booting" "$NOMOUNT_DATA/disable"
 
 # the staged driver is unproven: keep the running one where boot can load it if the new one fails

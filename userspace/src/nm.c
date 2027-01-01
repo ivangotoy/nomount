@@ -219,7 +219,7 @@ int main(int argc, char **argv) {
 
             payload->cmd = is_uids ? NM_CMD_GET_UIDS : NM_CMD_GET_LIST;
             payload->arg1 = 0;
-            size_t list_size = sizeof(*payload);
+            size_t list_size = nm_next_list_size(payload, sizeof(*payload));
             do {
                 exit_code = (nm_send_payload(payload, list_size) < 0);
                 if (exit_code || payload->data_size == 0) break;

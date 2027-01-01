@@ -9,7 +9,8 @@ DISABLE_FLAG="$NOMOUNT_DATA/disable"
 PACKAGES_LIST="${PACKAGES_LIST:-/data/system/packages.list}"
 
 [ -x "$LOADER" ] || exit 0
-# in Safe Mode only for a driver that is there all the same (built in): a module can be injected once it is off, without a reboot
+# in Safe Mode only for a driver that is there all the same (built in, or just loaded by customize.sh): a module can be
+# injected once it is off, without a reboot
 [ ! -f "$DISABLE_FLAG" ] || "$LOADER" version >/dev/null 2>&1 || exit 0
 
 # $1, the saved list, with the uid Android has for each package now: an app that is installed again gets another one.

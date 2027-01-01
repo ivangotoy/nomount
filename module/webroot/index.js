@@ -1133,20 +1133,21 @@ async function loadExternalModule(modId) {
     if (error) throw error;
 }
 
+// nm writes names of files into its messages, and an app can choose them: only its last line and its exit code are the result
 async function loadModule(modId) {
     const modPath = `${MOD_DIR}/${modId}`;
-    const { stderr } = await exec(`if [ -f ${FILES.disable} ]; then echo 'Safe Mode is on' >&2; false; else ${NM_BIN} module load ${shellQuote(modPath)}; fi`);
-    const m = (stderr || '').match(/nm_load_status=(\d+)/);
+    const { errno, stderr } = await exec(`if [ -f ${FILES.disable} ]; then echo 'Safe Mode is on' >&2; false; else ${NM_BIN} module load ${shellQuote(modPath)}; fi`);
+    const m = (stderr || '').match(/(?:^|\n)nm_load_status=(\d+)\s*$/);
     if (!m) throw new Error(stderr || 'load did not report status');
-    if (parseInt(m[1], 10) !== 0) throw new Error(stderr || `load failed (status ${m[1]})`);
+    if (errno || parseInt(m[1], 10) !== 0) throw new Error(stderr || `load failed (status ${m[1]})`);
 }
 
 async function unloadModule(modId) {
     const modPath = `${MOD_DIR}/${modId}`;
-    const { stderr } = await exec(`${NM_BIN} module unload ${shellQuote(modPath)}`);
-    const m = (stderr || '').match(/nm_unload_status=(\d+)/);
+    const { errno, stderr } = await exec(`${NM_BIN} module unload ${shellQuote(modPath)}`);
+    const m = (stderr || '').match(/(?:^|\n)nm_unload_status=(\d+)\s*$/);
     if (!m) throw new Error('unload did not report status');
-    if (parseInt(m[1], 10) !== 0) throw new Error(stderr || `unload failed (status ${m[1]})`);
+    if (errno || parseInt(m[1], 10) !== 0) throw new Error(stderr || `unload failed (status ${m[1]})`);
 }
 
 // Apps & Exclusions

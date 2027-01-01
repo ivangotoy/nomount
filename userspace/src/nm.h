@@ -569,6 +569,7 @@ static int nm_enable_multipage(struct nm_payload *payload) {
     return workspace->multipage == NM_MULTIPAGE_SUPPORTED;
 }
 
+/* also for the first request of a list: a rule with long paths does not fit into one page */
 static size_t nm_next_list_size(struct nm_payload *payload, size_t size) {
     if (size >= NM_MAX_PAYLOAD || !nm_enable_multipage(payload)) return size;
     size = size < NM_LIST_START ? NM_LIST_START : size * 2;
@@ -955,7 +956,7 @@ static noinline int nm_in_targets(const char *vpath, const char *targets)
 static noinline int nm_read_listed(struct nm_walk *ctx, const char *targets)
 {
     struct nm_payload *p = ctx->payload;
-    size_t size = sizeof(*p);
+    size_t size = nm_next_list_size(p, sizeof(*p));
     char dir[PATH_MAX];
     p->cmd = NM_CMD_GET_LIST;
     p->arg1 = 0;
@@ -1390,7 +1391,7 @@ static int cmd_module_list(struct nm_workspace *ws, struct nm_args *args) {
 
     ws->payload.cmd = NM_CMD_GET_LIST;
     ws->payload.arg1 = 0;
-    size_t list_size = sizeof(ws->payload);
+    size_t list_size = nm_next_list_size(&ws->payload, sizeof(ws->payload));
     int rc = nm_send_payload(&ws->payload, list_size);
     while (!rc) {
         errno = 0;
