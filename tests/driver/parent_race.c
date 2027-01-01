@@ -268,11 +268,13 @@ static const struct race moved_valid = { file_in_folder, file_moves_in_cache, sa
  * subfolder, so its old folder and the memory of its old name go ---- */
 #define FOLDER "/system/etc/folder"
 static const char *sub = "sub";
+enum { FOLDED = CASEFOLD | 4 }; /* module_flags: the filesystem can fold case, and the module's folder does it */
 static int module_kind = FS_F2FS, module_flags;
 static void in_subfolder(void)
 {
     boot();
-    mount_fs(module_kind, "/mod", module_flags);
+    mount_fs(module_kind, "/mod", module_flags & CASEFOLD);
+    if (module_flags == FOLDED) make_casefold("/mod/dir");
     make_file(text("/mod/dir/%s/one", sub), "1");
     must(rule(FOLDER, "/mod/dir"));
     held = opened(APP, text(FOLDER "/%s", sub), O_RDONLY | O_DIRECTORY);
@@ -320,7 +322,7 @@ static void server_is_asked(enum call call)
 static void name_is_looked_up(enum call call)
 {
     struct flow *f;
-    module_flags = CASEFOLD;
+    module_flags = FOLDED;
     in_subfolder();
     f = start_until("lookup_one_len", APP, do_call, &call);
     folder_made_again();
@@ -333,11 +335,13 @@ CASE(folder_goes, "an app opens its file through /proc/self/fd while the file mo
 CASE(folder_unused, "an app opens its file through /proc/self/fd while the file moves away and the unused entry of its old folder leaves the memory") { at_every_step(only_moved, WEAK); }
 CASE(subfolder_moves, "a program opens the folder it stands in while a module's folder above is made again") { made_again_on(FS_F2FS, 0, WEAK); }
 CASE(subfolder_moves_casefold, "a program opens the folder it stands in while a module's folder above is made again, its files on a filesystem with case folding") { made_again_on(FS_F2FS, CASEFOLD, WEAK); }
+CASE(subfolder_moves_folded, "a program opens the folder it stands in while a module's folder above is made again, the module's own folder folds case") { made_again_on(FS_F2FS, FOLDED, WEAK); }
 CASE(name_goes, "a program opens the folder it stands in: the memory of its name goes while the name is looked up in the module's folder") { name_is_looked_up(WEAK); }
 CASE(overlay_folder_goes, "overlayfs asks for the entry of a layer, d_revalidate, while the file moves away and its old folder is removed") { at_every_step(moved_away, REF); }
 CASE(overlay_folder_unused, "overlayfs asks for the entry of a layer while the file moves away and the unused entry of its old folder leaves the memory") { at_every_step(only_moved, REF); }
 CASE(overlay_subfolder_moves, "overlayfs asks for the subfolder of a module's folder that is made again") { made_again_on(FS_F2FS, 0, REF); }
 CASE(overlay_subfolder_moves_casefold, "overlayfs asks for the subfolder of a module's folder that is made again, its files on a filesystem with case folding") { made_again_on(FS_F2FS, CASEFOLD, REF); }
+CASE(overlay_subfolder_moves_folded, "overlayfs asks for the subfolder of a module's folder that is made again, the module's own folder folds case") { made_again_on(FS_F2FS, FOLDED, REF); }
 CASE(overlay_name_goes, "overlayfs asks for a subfolder: the memory of its name goes while the name is looked up in the module's folder") { name_is_looked_up(REF); }
 CASE(other_length, "the file gets a longer or a shorter name during the call and its old folder is removed")
 {
@@ -379,6 +383,7 @@ CASE(rcu_subfolder_moves, "a path walk in RCU mode asks for the subfolder of a m
 {
     made_again_on(FS_F2FS, 0, RCU);
     made_again_on(FS_F2FS, CASEFOLD, RCU);
+    made_again_on(FS_F2FS, FOLDED, RCU);
 }
 CASE(all_in_memory, "the file moves, or changes places with another one, during the call and nothing is freed: the program gets its file")
 {
@@ -464,7 +469,22 @@ static void folder_answers(int kind, int flags, const char *good)
     sys_close(held);
 }
 CASE(answers_folder, "what both operations answer in a module's folder; no lock and no reference in RCU mode") { folder_answers(FS_F2FS, 0, "valid valid valid"); }
-CASE(answers_folder_casefold, "the same with the module's files on a filesystem with case folding: ECHILD in RCU mode") { folder_answers(FS_F2FS, CASEFOLD, "ECHILD valid valid"); }
+CASE(answers_folder_folded, "the same when the module's own folder folds case: ECHILD in RCU mode") { folder_answers(FS_F2FS, FOLDED, "ECHILD valid valid"); }
+CASE(answers_folder_casefold, "the same on f2fs with case folding, in a folder that does not fold: no ECHILD") { folder_answers(FS_F2FS, CASEFOLD, "valid valid valid"); }
+CASE(answers_folder_casefold_ext4, "the same on ext4 with case folding, in a folder that does not fold: no ECHILD") { folder_answers(FS_EXT4, CASEFOLD, "valid valid valid"); }
+static void name_in_capitals(int flags, const char *old)
+{
+    module_flags = flags;
+    in_subfolder();
+    make_file("/mod/dir/x", "x");
+    expect_str("before", cat(OTHER, FOLDER "/x"), "x");
+    must(sys_rename("/mod/dir/x", "/mod/dir/X"));
+    expect_str("the old name", cat(OTHER, FOLDER "/x"), old);
+    expect_str("the new name", cat(OTHER, FOLDER "/X"), "x");
+    sys_close(held);
+}
+CASE(capitals, "a module's file gets the same name in capitals, its folder does not fold case but the filesystem can: the old name is gone") { name_in_capitals(CASEFOLD, "ENOENT"); }
+CASE(capitals_folded, "the same in a module's folder that folds case: the old name stays") { name_in_capitals(FOLDED, "x"); }
 CASE(answers_folder_fuse, "the same with the module's files on FUSE") { folder_answers(FS_FUSE, 0, "valid valid valid"); }
 CASE(answers_folder_fuse_asked, "the same on FUSE, whose server is asked each time: ECHILD in RCU mode") { fuse_no_timeout = true; folder_answers(FS_FUSE, 0, "ECHILD valid valid"); }
 
@@ -513,7 +533,7 @@ CASE(rule_goes, "the rule of a folder is deleted while a program stands in its s
 CASE(name_lengths, "a subfolder with a name of 1 to 255 bytes, also around the length up to which an entry keeps the name in itself")
 {
     static const int lengths[] = { 1, 31, 32, 33, 39, 40, 41, 254, 255 };
-    module_flags = CASEFOLD;
+    module_flags = FOLDED;
     for (int i = 0; i < (int)ARRAY_SIZE(lengths); i++) {
         char *name = calloc(1, 256);
         memset(name, 'n', lengths[i]);
@@ -531,7 +551,7 @@ CASE(name_lengths, "a subfolder with a name of 1 to 255 bytes, also around the l
 }
 CASE(no_memory, "no memory during the call: the program gets its folder or ENOMEM, and its folder the next time")
 {
-    module_flags = CASEFOLD;
+    module_flags = FOLDED;
     in_subfolder();
     for (int n = 1; n < 6; n++) {
         const char *came;

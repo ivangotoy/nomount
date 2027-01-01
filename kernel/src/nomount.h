@@ -629,6 +629,14 @@ static bool nm_is_direct_fs_supported(struct super_block *sb)
         || m == RAMFS_MAGIC;
 }
 
+/* the folder tells upper and lower case apart. Where the filesystem can fold case (the feature of ext4 and f2fs), the entries of
+ * all its folders have d_hash and d_compare, also those of a folder that does not fold */
+static inline bool nm_backing_exact_names(struct inode *dir)
+{
+    unsigned long m = dir->i_sb->s_magic;
+    return (m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC) && !IS_CASEFOLDED(dir);
+}
+
 static bool nm_can_read_direct(struct file *file, struct nm_inode_info *info, struct inode *r_inode)
 {
     if (!info->direct_ok || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))

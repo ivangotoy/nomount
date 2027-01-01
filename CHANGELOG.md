@@ -208,3 +208,7 @@ Notes:
 - kernel/: not taken from upstream after v2.4.0: its lookup of the real file's ACLs, since it needs `get_acl`, which the symbol lists of the kernels before 6.6 do not name; the times of a file on squashfs or erofs from the root of that partition (the fork gives those of the real file); its faster name checks and rule additions, which know nothing of this fork's rules for single uids below a replaced folder; the check that keeps a folder in use after its real folder was replaced by another (the fork looks it up again).
 - nm: not taken from upstream after v2.4.0: its faster module walk, a second walk of a module that visits only its unresolved links, and rules sent in requests of 1 MiB. The fork walks a module again as long as links come to life.
 - webui/: French and Ukrainian.
+
+### Fork fixes after v2.4.1-1335
+- kernel/: from upstream after v2.4.1: a file or subfolder in a module's folder on ext4 or f2fs with the case folding feature (as on `/data` of many devices) is checked without a lookup in the module's folder, so the kernel's fast path walk no longer stops there. A folder that folds case itself is looked up as before. The rest of that upstream change belongs to the lookup of ACLs, which this fork does not take.
+- CI: the release job ends the processes that the build left running; its `kill` was refused and the error hidden. A `kill` that fails stops the release now.
