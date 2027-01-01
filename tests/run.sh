@@ -4183,7 +4183,7 @@ fi
 
 # build step (module-ci.sh build): whatever the build user started is killed after the build,
 # failed or not. setpriv and chown are stubs: the stub records a kill and never runs it (here the
-# test user may well be the build uid, and `kill -9 -1` would end this session).
+# test user may well be the build uid, and `kill -9 -- -1` would end this session).
 # This run may itself be a step of a runner: the build steps below never see that runner's command files.
 for k in ENV PATH OUTPUT STATE STEP_SUMMARY ACTIONS; do unset "GITHUB_$k" "FORGEJO_$k"; done
 if ! command -v bash >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
@@ -4223,7 +4223,7 @@ EOF
         else _want=1; grep -q "stub build failed" "$_b/out.log" && grep -q "^ERROR: module-ci.sh line [0-9]*: .* exited 1\$" "$_b/out.log" &&
             _res=stub-failure || _res=missing; fi
         if [ "$([ "$_rc" = 0 ] && echo 0 || echo 1)" = "$_want" ] && [ "$_res" != missing ] \
-            && ! grep -q "unbound variable" "$_b/out.log" && grep -q 'kill-requested .*--reuid=1000 .*kill -9 -1' "$_b/setpriv.log"; then
+            && ! grep -q "unbound variable" "$_b/out.log" && grep -q 'kill-requested .*--reuid=1000 .*kill -9 -- -1' "$_b/setpriv.log"; then
             ok "module-ci.sh build step $1: exit as expected (a failed build() is named in the log), build user's processes killed$([ "$1" = ok ] && echo ', no cache dir or signing variables in its environment')"
         else
             bad "module-ci.sh build step $1 (rc=$_rc, $_res, kills: $(grep -c kill-requested "$_b/setpriv.log")) $_envbad: $(tail -n 2 "$_b/out.log" | tr '\n' ' ')"
